@@ -4,6 +4,7 @@
 #include "il2cpp_bridge.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <set>
 #include <unordered_set>
 
@@ -75,6 +76,7 @@ int   g_last_applied_team = -1;
 int   g_last_skinless = -1;
 bool  g_force_refresh_all = false;
 bool  g_force_refresh_self = false;
+bool  g_auto_preload_tried = false;
 uint32_t g_frame_div = 0;
 
 std::vector<SkinEntry> g_catalog;
@@ -464,7 +466,75 @@ void select_skin(int id, int equip_type) {
     bob_cfg::save();
 }
 
+static std::vector<int> parse_fav_ids() {
+    std::vector<int> out;
+    const std::string& s = bob_cfg::get().fav_skins;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t comma = s.find(',', pos);
+        std::string tok = (comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
+        int id = atoi(tok.c_str());
+        if (id > 0) out.push_back(id);
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
+bool is_favorite(int id) {
+    if (id <= 0) return false;
+    for (int f : parse_fav_ids()) {
+        if (f == id) return true;
+    }
+    return false;
+}
+
+void toggle_favorite(int id) {
+    if (id <= 0) return;
+    auto ids = parse_fav_ids();
+    auto it = std::find(ids.begin(), ids.end(), id);
+    if (it != ids.end()) {
+        ids.erase(it);
+    } else {
+        ids.insert(ids.begin(), id);
+        if (ids.size() > 32) ids.resize(32);
+    }
+    std::string joined;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (i > 0) joined.push_back(',');
+        joined += std::to_string(ids[i]);
+    }
+    bob_cfg::get().fav_skins = joined;
+    bob_cfg::save();
+}
+
+bool pick_random_skin(int cat_filter, SkinEntry* out_picked) {
+    if (g_catalog.empty()) refresh_catalog();
+    std::vector<const SkinEntry*> pool;
+    for (const auto& e : g_catalog) {
+        if (cat_filter == -2) {
+            if (!is_favorite(e.id)) continue;
+        } else if (cat_filter >= 0 && e.equip_type != cat_filter) {
+            continue;
+        }
+        pool.push_back(&e);
+    }
+    if (pool.empty()) return false;
+    static uint32_t rng = 0x2468ace1u;
+    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+    const SkinEntry* picked = pool[rng % pool.size()];
+    select_skin(picked->id, picked->equip_type);
+    if (out_picked) *out_picked = *picked;
+    return true;
+}
+
 void tick_apply(bool in_match, void* core_inst, uint64_t self_pid64) {
+    // 进入游戏就绪后静默预载皮肤库一次，点开皮肤列表零等待
+    if (!g_auto_preload_tried && g_f_equip_dict && ((g_frame_div & 0x3f) == 0)) {
+        if (refresh_catalog()) {
+            g_auto_preload_tried = true;
+        }
+    }
     const auto& cfg = bob_cfg::get();
 
     // 1. 去皮（支持静态/实例双布局 + 敌方去皮与自身美化共存）

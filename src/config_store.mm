@@ -23,8 +23,14 @@ void reset_defaults() {
 void load() {
     FILE* fp = fopen(config_path().UTF8String, "r");
     if (!fp) return;
-    char line[256];
+    char line[512];
     while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "fav_skins=", 10) == 0) {
+            std::string val(line + 10);
+            while (!val.empty() && (val.back() == '\n' || val.back() == '\r')) val.pop_back();
+            g_settings.fav_skins = val;
+            continue;
+        }
         char k[64] = {0};
         float fv = 0.0f;
         if (sscanf(line, "%63[^=]=%f", k, &fv) == 2) {
@@ -65,7 +71,10 @@ void load() {
             else if (!strcmp(k, "show_fab_split16")) g_settings.show_fab_split16 = (iv != 0);
             else if (!strcmp(k, "show_fab_combo"))   g_settings.show_fab_combo = (iv != 0);
             else if (!strcmp(k, "fab_lock_pos"))     g_settings.fab_lock_pos = (iv != 0);
+            else if (!strcmp(k, "haptic_feedback"))  g_settings.haptic_feedback = (iv != 0);
+            else if (!strcmp(k, "last_tab"))         g_settings.last_tab = iv;
             else if (!strcmp(k, "fab_scale"))        g_settings.fab_scale = fv;
+            else if (!strcmp(k, "fab_alpha"))        g_settings.fab_alpha = fv;
             else if (!strcmp(k, "fab_main_rx"))      g_settings.fab_main_rx = fv;
             else if (!strcmp(k, "fab_main_ry"))      g_settings.fab_main_ry = fv;
             else if (!strcmp(k, "fab_spit_rx"))      g_settings.fab_spit_rx = fv;
@@ -118,7 +127,10 @@ void save() {
     fprintf(fp, "show_fab_split16=%d\n",  g_settings.show_fab_split16 ? 1 : 0);
     fprintf(fp, "show_fab_combo=%d\n",    g_settings.show_fab_combo ? 1 : 0);
     fprintf(fp, "fab_lock_pos=%d\n",      g_settings.fab_lock_pos ? 1 : 0);
+    fprintf(fp, "haptic_feedback=%d\n",   g_settings.haptic_feedback ? 1 : 0);
+    fprintf(fp, "last_tab=%d\n",          g_settings.last_tab);
     fprintf(fp, "fab_scale=%.2f\n",       g_settings.fab_scale);
+    fprintf(fp, "fab_alpha=%.2f\n",       g_settings.fab_alpha);
     fprintf(fp, "fab_main_rx=%.4f\n",     g_settings.fab_main_rx);
     fprintf(fp, "fab_main_ry=%.4f\n",     g_settings.fab_main_ry);
     fprintf(fp, "fab_spit_rx=%.4f\n",     g_settings.fab_spit_rx);
@@ -127,6 +139,7 @@ void save() {
     fprintf(fp, "fab_split16_ry=%.4f\n",  g_settings.fab_split16_ry);
     fprintf(fp, "fab_combo_rx=%.4f\n",    g_settings.fab_combo_rx);
     fprintf(fp, "fab_combo_ry=%.4f\n",    g_settings.fab_combo_ry);
+    fprintf(fp, "fav_skins=%s\n",         g_settings.fav_skins.c_str());
     fclose(fp);
 }
 

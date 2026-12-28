@@ -22,6 +22,9 @@ const std::vector<SkinEntry>& get_catalog();
 std::vector<int> get_categories();
 std::string category_name(int equip_type);
 void select_skin(int id, int equip_type);
+bool is_favorite(int id);
+void toggle_favorite(int id);
+bool pick_random_skin(int cat_filter, SkinEntry* out_picked = nullptr);
 
 // Tick called on main thread: handles instant skinless refresh, merge_anim,
 // real-time local PlayerBase skin override, and big-FOV ball name scaling.

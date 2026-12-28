@@ -4,6 +4,7 @@
 #include "il2cpp_bridge.h"
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 
 namespace spit_mod {
 
@@ -29,6 +30,7 @@ std::atomic<uint32_t> g_sent_count{0};
 uint64_t              g_last_fire_ms = 0;
 uint32_t              g_rng_state = 0x13579bdfu;
 bool                  g_was_auto_spit = false;
+const char*           g_mode_name = "NONE";
 
 int next_jitter(int max_jitter) {
     if (max_jitter <= 0) return 0;
@@ -52,13 +54,13 @@ void init_symbols() {
             static const char* kSpit0[] = { "SendSpit", "SendSpiting", "SendSpitingMin", "OnFeed", "Feed", "SendFeed" };
             for (const char* name : kSpit0) {
                 g_m_send_spit_0 = il2cpp::find_method(g_cls_core, name, 0);
-                if (g_m_send_spit_0) break;
+                if (g_m_send_spit_0) { g_mode_name = name; break; }
             }
             if (!g_m_send_spit_0) {
                 static const char* kSpit1[] = { "SendSpit", "SendSpiting", "SendSpitingMin", "OnFeed" };
                 for (const char* name : kSpit1) {
                     g_m_send_spit_1 = il2cpp::find_method(g_cls_core, name, 1);
-                    if (g_m_send_spit_1) break;
+                    if (g_m_send_spit_1) { g_mode_name = name; break; }
                 }
             }
             g_off_last_spit     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "lastSendSpiting"));
@@ -66,18 +68,20 @@ void init_symbols() {
             g_off_spit_dt       = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "SpitingDeltaTime"));
             g_off_auto_spit     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "AutoSpiting"));
             g_off_player_spit   = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "PlayerSpiting"));
+            if (!g_m_send_spit_0 && !g_m_send_spit_1) {
+                if (g_off_auto_spit || g_off_player_spit) g_mode_name = "AutoSpit";
+                else if (g_fn_send_scene_cmd) g_mode_name = "CMD";
+            }
         }
+    }
+    if (strcmp(g_mode_name, "NONE") == 0 && g_fn_send_scene_cmd) {
+        g_mode_name = "CMD";
     }
 }
 
-bool is_ready() { return g_m_send_spit_0 != nullptr || g_m_send_spit_1 != nullptr || g_fn_send_scene_cmd != nullptr; }
+bool is_ready() { return g_m_send_spit_0 != nullptr || g_m_send_spit_1 != nullptr || g_off_auto_spit != 0 || g_off_player_spit != 0 || g_fn_send_scene_cmd != nullptr; }
 
-const char* mode_tag() {
-    if (g_m_send_spit_0) return "CS0";
-    if (g_m_send_spit_1) return "CS1";
-    if (g_fn_send_scene_cmd) return "CMD";
-    return "NONE";
-}
+const char* mode_tag() { return g_mode_name; }
 
 void set_holding(bool holding) { g_holding.store(holding); }
 bool is_holding() { return g_holding.load(); }

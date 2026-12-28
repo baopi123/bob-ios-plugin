@@ -111,6 +111,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 @property (nonatomic, strong) UIScrollView *skinCatScroll;
 @property (nonatomic, strong) UITableView *skinTableView;
 @property (nonatomic, strong) UILabel *skinCountLabel;
+@property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, strong) UILabel *statusBar;
 @property (nonatomic, strong) UILabel *diagLabel;
 @property (nonatomic, assign) BOOL installed;
@@ -127,11 +128,69 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     return inst;
 }
 
+- (void)triggerHaptic:(UIImpactFeedbackStyle)style {
+    if (!bob_cfg::get().haptic_feedback) return;
+    UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:style];
+    [gen prepare];
+    [gen impactOccurred];
+}
+
+- (void)showToast:(NSString *)msg {
+    if (!msg.length || !self.uiHostView) return;
+    if (!self.toastLabel) {
+        self.toastLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        self.toastLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.82];
+        self.toastLabel.textColor = [UIColor whiteColor];
+        self.toastLabel.font = [UIFont boldSystemFontOfSize:12.5];
+        self.toastLabel.textAlignment = NSTextAlignmentCenter;
+        self.toastLabel.layer.cornerRadius = 14;
+        self.toastLabel.layer.masksToBounds = YES;
+        self.toastLabel.layer.borderWidth = 1.0;
+        self.toastLabel.layer.borderColor = [[UIColor systemTealColor] colorWithAlphaComponent:0.75].CGColor;
+        self.toastLabel.userInteractionEnabled = NO;
+        self.toastLabel.alpha = 0.0;
+        [self.uiHostView addSubview:self.toastLabel];
+    }
+    self.toastLabel.text = [NSString stringWithFormat:@"  %@  ", msg];
+    [self.toastLabel sizeToFit];
+    CGSize sz = self.uiHostView.bounds.size;
+    CGFloat w = MAX(120.0, MIN(sz.width - 60.0, self.toastLabel.bounds.size.width + 20.0));
+    self.toastLabel.frame = CGRectMake((sz.width - w) / 2.0, 18.0, w, 28.0);
+    [self.uiHostView bringSubviewToFront:self.toastLabel];
+    [UIView animateWithDuration:0.15 animations:^{ self.toastLabel.alpha = 1.0; }];
+    __weak BobOverlayController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [UIView animateWithDuration:0.25 animations:^{ weakSelf.toastLabel.alpha = 0.0; }];
+    });
+}
+
+- (void)applyFabAlpha {
+    CGFloat a = clampf_ui(bob_cfg::get().fab_alpha, 0.25f, 1.0f);
+    UIButton *fabs[4] = { self.mainFab, self.spitFab, self.split16Fab, self.comboFab };
+    for (int i = 0; i < 4; i++) {
+        if (fabs[i]) fabs[i].alpha = a;
+    }
+}
+
+- (void)onFabPressDown:(UIButton *)b {
+    [self triggerHaptic:UIImpactFeedbackStyleLight];
+    [UIView animateWithDuration:0.08 animations:^{
+        b.transform = CGAffineTransformMakeScale(0.90, 0.90);
+    }];
+}
+
+- (void)onFabPressUp:(UIButton *)b {
+    [UIView animateWithDuration:0.10 animations:^{
+        b.transform = CGAffineTransformIdentity;
+    }];
+}
+
 - (UIButton *)makeFab:(NSString *)title baseSize:(CGFloat)baseSize color:(UIColor *)borderColor tag:(NSInteger)tag {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.tag = tag;
     b.frame = CGRectMake(0, 0, baseSize, baseSize);
     b.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.76];
+    b.alpha = clampf_ui(bob_cfg::get().fab_alpha, 0.25f, 1.0f);
     b.layer.cornerRadius = baseSize / 2.0;
     b.layer.borderWidth = 1.8;
     b.layer.borderColor = borderColor.CGColor;
@@ -140,6 +199,8 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     b.titleLabel.minimumScaleFactor = 0.6;
     [b setTitle:title forState:UIControlStateNormal];
     [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [b addTarget:self action:@selector(onFabPressDown:) forControlEvents:UIControlEventTouchDown];
+    [b addTarget:self action:@selector(onFabPressUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)];
     pan.cancelsTouchesInView = YES;
     pan.enabled = !bob_cfg::get().fab_lock_pos;
@@ -277,6 +338,9 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 
     self.comboFab = [self makeFab:@"原地" baseSize:52.0 color:[UIColor systemPinkColor] tag:904];
     [self.comboFab addTarget:self action:@selector(onTriggerActiveCombo) forControlEvents:UIControlEventTouchUpInside];
+    UILongPressGestureRecognizer *comboLP = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onComboLongPress:)];
+    comboLP.minimumPressDuration = 0.42;
+    [self.comboFab addGestureRecognizer:comboLP];
     [self refreshComboFabTitle];
     [host addSubview:self.comboFab];
 
@@ -296,12 +360,12 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.joyHudBg addSubview:self.joyHudDot];
     [host addSubview:self.joyHudBg];
 
-    // 3. 毛玻璃 5-Tab 主悬浮窗
-    CGFloat pw = 356, ph = 304;
+    // 3. 毛玻璃 5-Tab 主悬浮窗 (380x316 横屏黄金比例)
+    CGFloat pw = 380, ph = 316;
     self.panelView = [[UIView alloc] initWithFrame:CGRectMake((vw - pw) / 2.0, (vh - ph) / 2.0, pw, ph)];
     self.panelView.layer.cornerRadius = 14;
     self.panelView.layer.borderWidth = 1.0;
-    self.panelView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.2].CGColor;
+    self.panelView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.22].CGColor;
     self.panelView.clipsToBounds = YES;
     self.panelView.hidden = YES;
 
@@ -310,39 +374,42 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.panelView addSubview:blur];
 
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, pw, 36)];
-    header.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.06];
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, pw, 38)];
+    header.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.07];
     UIPanGestureRecognizer *panelPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanelDrag:)];
     [header addGestureRecognizer:panelPan];
     [self.panelView addSubview:header];
 
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 7, 260, 22)];
-    title.text = @"Bob iOS Ultra v2.9 (19.6.4+)";
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 280, 22)];
+    title.text = @"Bob iOS Ultra v3.0 Pro (19.6.4+)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:14];
     [header addSubview:title];
 
     UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    closeBtn.frame = CGRectMake(pw - 38, 3, 32, 30);
+    closeBtn.frame = CGRectMake(pw - 44, 3, 38, 32);
+    closeBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10];
+    closeBtn.layer.cornerRadius = 8;
     [closeBtn setTitle:@"×" forState:UIControlStateNormal];
-    [closeBtn setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
-    closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:22];
+    [closeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:20];
     [closeBtn addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:closeBtn];
 
     self.tabControl = [[UISegmentedControl alloc] initWithItems:@[@"视野", @"吐球", @"分身摇杆", @"去皮美化", @"系统按钮"]];
-    self.tabControl.frame = CGRectMake(10, 42, pw - 20, 28);
-    self.tabControl.selectedSegmentIndex = 0;
+    self.tabControl.frame = CGRectMake(10, 44, pw - 20, 28);
+    int savedTab = bob_cfg::get().last_tab;
+    self.tabControl.selectedSegmentIndex = (savedTab >= 0 && savedTab <= 4) ? savedTab : 0;
     self.tabControl.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12];
     if (@available(iOS 13.0, *)) {
         self.tabControl.selectedSegmentTintColor = [UIColor systemTealColor];
     }
     [self.tabControl setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightMedium]} forState:UIControlStateNormal];
     [self.tabControl setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:12]} forState:UIControlStateSelected];
-    [self.tabControl addTarget:self action:@selector(rebuildTabContent) forControlEvents:UIControlEventValueChanged];
+    [self.tabControl addTarget:self action:@selector(onMainTabChanged) forControlEvents:UIControlEventValueChanged];
     [self.panelView addSubview:self.tabControl];
 
-    self.contentScroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 76, pw, ph - 102)];
+    self.contentScroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 78, pw, ph - 104)];
     self.contentScroll.delaysContentTouches = NO;
     self.contentScroll.canCancelContentTouches = NO;
     [self.panelView addSubview:self.contentScroll];
@@ -408,13 +475,13 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 }
 
 - (void)addSwitchRow:(NSString *)label y:(CGFloat)y on:(BOOL)on tag:(NSInteger)tag {
-    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 240, 28)];
+    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 270, 28)];
     lbl.text = label;
     lbl.textColor = [UIColor whiteColor];
     lbl.font = [UIFont systemFontOfSize:13];
     [self.contentScroll addSubview:lbl];
 
-    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(288, y - 2, 51, 31)];
+    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(312, y - 2, 51, 31)];
     sw.on = on;
     sw.tag = tag;
     [sw addTarget:self action:@selector(onSwitchChanged:) forControlEvents:UIControlEventValueChanged];
@@ -422,14 +489,14 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 }
 
 - (void)addSliderRow:(NSString *)label y:(CGFloat)y min:(float)min max:(float)max val:(float)val tag:(NSInteger)tag {
-    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 326, 18)];
+    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 352, 18)];
     lbl.text = label;
     lbl.textColor = [UIColor lightGrayColor];
     lbl.font = [UIFont systemFontOfSize:12];
     lbl.tag = tag + 1000;
     [self.contentScroll addSubview:lbl];
 
-    UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(14, y + 18, 326, 26)];
+    UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(14, y + 18, 352, 26)];
     sl.minimumValue = min;
     sl.maximumValue = max;
     sl.value = clampf_ui(val, min, max);
@@ -464,7 +531,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         [self addSliderRow:[NSString stringWithFormat:@"视野倍率: %.2fx (标杆1.80x · 最大全图)", cfg.view_scale] y:y min:1.00f max:2.40f val:cfg.view_scale tag:201]; y += 48;
 
         NSArray<NSString *> *presetTitles = @[@"1.30x 轻微", @"1.60x 舒适", @"1.80x 标杆", @"2.35x 全图"];
-        CGFloat bw = 76.0, gap = 7.3;
+        CGFloat bw = 82.0, gap = 8.0;
         for (int i = 0; i < 4; i++) {
             UIButton *pb = [self addActionButton:presetTitles[i]
                                            frame:CGRectMake(14 + i * (bw + gap), y, bw, 28)
@@ -534,25 +601,39 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         NSString *pickerTitle = catCount > 0
             ? [NSString stringWithFormat:@"打开皮肤分类列表 (已载入 %zu 款 · 当前:%d)", catCount, cfg.custom_icon_id]
             : [NSString stringWithFormat:@"打开皮肤分类列表 (点击自动载入全量皮肤)"];
-        [self addActionButton:pickerTitle frame:CGRectMake(14, y, 326, 34) bg:[UIColor systemTealColor] action:@selector(onOpenSkinPicker)]; y += 42;
+        [self addActionButton:pickerTitle frame:CGRectMake(14, y, 352, 34) bg:[UIColor systemTealColor] action:@selector(onOpenSkinPicker)]; y += 42;
 
-        [self addActionButton:@"手动输入皮肤ID" frame:CGRectMake(14, y, 158, 30) bg:[UIColor systemIndigoColor] action:@selector(onPromptSkinID)];
-        [self addActionButton:@"还原默认皮肤" frame:CGRectMake(182, y, 158, 30) bg:[UIColor darkGrayColor] action:@selector(onRestoreSkin)];
+        [self addActionButton:@"随机换肤" frame:CGRectMake(14,  y, 112, 30) bg:[UIColor systemPurpleColor] action:@selector(onRandomSkin)];
+        [self addActionButton:@"手输ID"   frame:CGRectMake(134, y, 112, 30) bg:[UIColor systemIndigoColor] action:@selector(onPromptSkinID)];
+        [self addActionButton:@"还原原皮" frame:CGRectMake(254, y, 112, 30) bg:[UIColor darkGrayColor] action:@selector(onRestoreSkin)];
         y += 38;
         [self addSwitchRow:@"解除语音禁言 (BanVoice=0)" y:y on:cfg.unban_voice tag:115]; y += 36;
-    } else { // 系统/按钮布局（持久化）
-        [self addSliderRow:[NSString stringWithFormat:@"悬浮按钮大小: %.0f%% (拖动按钮自动记住位置)", cfg.fab_scale * 100.0f] y:y min:0.65f max:1.65f val:cfg.fab_scale tag:211]; y += 48;
+    } else { // 系统/按钮布局（一键场景预设 + 透明度 + 震动 + 持久化）
+        UILabel *pLbl = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 352, 16)];
+        pLbl.text = @"一键战斗场景预设 (点击自动配齐全部参数):";
+        pLbl.textColor = [UIColor systemTealColor];
+        pLbl.font = [UIFont boldSystemFontOfSize:11.5];
+        [self.contentScroll addSubview:pLbl]; y += 20;
+
+        [self addActionButton:@"团战冲分" frame:CGRectMake(14,  y, 112, 28) bg:[UIColor systemOrangeColor] action:@selector(onPresetTeamRush)];
+        [self addActionButton:@"无痕演戏" frame:CGRectMake(134, y, 112, 28) bg:[UIColor systemBlueColor] action:@selector(onPresetStealth)];
+        [self addActionButton:@"主播隐身" frame:CGRectMake(254, y, 112, 28) bg:[UIColor systemPurpleColor] action:@selector(onPresetStreamer)];
+        y += 36;
+
+        [self addSliderRow:[NSString stringWithFormat:@"悬浮按钮大小: %.0f%% (拖动自动记位置)", cfg.fab_scale * 100.0f] y:y min:0.65f max:1.65f val:cfg.fab_scale tag:211]; y += 48;
+        [self addSliderRow:[NSString stringWithFormat:@"悬浮按钮透明度: %.0f%% (越低越隐形)", cfg.fab_alpha * 100.0f] y:y min:0.25f max:1.00f val:cfg.fab_alpha tag:212]; y += 48;
         [self addSwitchRow:@"锁定悬浮按钮位置 (防激战误拖)" y:y on:cfg.fab_lock_pos tag:124]; y += 36;
+        [self addSwitchRow:@"按键轻触震动反馈 (盲按手感)" y:y on:cfg.haptic_feedback tag:125]; y += 36;
         [self addSwitchRow:@"去强制更新 (云端伪装最新版本号)" y:y on:cfg.block_update tag:116]; y += 36;
         [self addSwitchRow:@"系统级防录屏隐身 (实时热切换)" y:y on:cfg.anti_record tag:111]; y += 36;
         [self addSwitchRow:@"仅对局显示快捷球 (大厅隐身)" y:y on:cfg.fab_match_only tag:123]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"时间流速: %.2fx", cfg.time_scale] y:y min:0.5f max:2.0f val:cfg.time_scale tag:206]; y += 48;
 
-        [self addActionButton:@"重置按钮位置/大小" frame:CGRectMake(14, y, 158, 30) bg:[UIColor systemTealColor] action:@selector(onResetFabLayout)];
-        [self addActionButton:@"恢复全部默认" frame:CGRectMake(182, y, 158, 30) bg:[UIColor darkGrayColor] action:@selector(onResetConfig)];
+        [self addActionButton:@"重置按钮位置/大小" frame:CGRectMake(14, y, 170, 30) bg:[UIColor systemTealColor] action:@selector(onResetFabLayout)];
+        [self addActionButton:@"恢复全部默认" frame:CGRectMake(196, y, 170, 30) bg:[UIColor darkGrayColor] action:@selector(onResetConfig)];
         y += 38;
 
-        self.diagLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 326, 62)];
+        self.diagLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 352, 62)];
         self.diagLabel.numberOfLines = 0;
         self.diagLabel.textColor = [UIColor lightGrayColor];
         self.diagLabel.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
@@ -560,7 +641,64 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         [self.contentScroll addSubview:self.diagLabel];
         y += 68;
     }
-    self.contentScroll.contentSize = CGSizeMake(356, y + 10);
+    self.contentScroll.contentSize = CGSizeMake(380, y + 10);
+}
+
+- (void)onMainTabChanged {
+    bob_cfg::get().last_tab = (int)self.tabControl.selectedSegmentIndex;
+    bob_cfg::save();
+    [self rebuildTabContent];
+}
+
+- (void)onPresetTeamRush {
+    auto &cfg = bob_cfg::get();
+    cfg.view_enabled = true; cfg.desktop_view = false; cfg.view_scale = 1.80f; cfg.view_smooth = true;
+    cfg.skinless = true; cfg.skinless_in_match = false; cfg.merge_anim = 0.02f;
+    cfg.joy_boost = true; cfg.joy_curve_mode = 1; cfg.joy_sensitivity = 1.75f;
+    cfg.spit_ms = 35; cfg.spit_jitter_ms = 3; cfg.show_fab_spit = true; cfg.show_fab_split16 = true; cfg.show_fab_combo = true;
+    bob_cfg::save();
+    [self updateFabVisibility:scene_ctrl::get_status().in_match];
+    [self triggerHaptic:UIImpactFeedbackStyleMedium];
+    [self showToast:@"已应用「团战冲分」方案 (1.8x+去皮+极速合球)"];
+    [self rebuildTabContent];
+}
+
+- (void)onPresetStealth {
+    auto &cfg = bob_cfg::get();
+    cfg.view_enabled = true; cfg.desktop_view = false; cfg.view_scale = 1.35f; cfg.view_smooth = true;
+    cfg.joy_boost = true; cfg.joy_curve_mode = 1; cfg.joy_sensitivity = 1.40f;
+    cfg.spit_ms = 48; cfg.spit_jitter_ms = 6; cfg.fab_match_only = true; cfg.fab_alpha = 0.55f;
+    bob_cfg::save();
+    [self applyFabAlpha];
+    [self updateFabVisibility:scene_ctrl::get_status().in_match];
+    [self triggerHaptic:UIImpactFeedbackStyleMedium];
+    [self showToast:@"已应用「无痕演戏」方案 (1.35x+随机抖动)"];
+    [self rebuildTabContent];
+}
+
+- (void)onPresetStreamer {
+    auto &cfg = bob_cfg::get();
+    cfg.anti_record = true; cfg.fab_alpha = 0.30f; cfg.fab_lock_pos = true;
+    bob_cfg::save();
+    [self applyAntiRecordState:YES];
+    [self applyFabAlpha];
+    [self applyFabLockState];
+    [self triggerHaptic:UIImpactFeedbackStyleMedium];
+    [self showToast:@"已应用「主播隐身」方案 (防录屏+30%透明+锁定)"];
+    [self rebuildTabContent];
+}
+
+- (void)onComboLongPress:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    auto &cfg = bob_cfg::get();
+    int next = cfg.active_combo + 1;
+    if (next < 3 || next > 8) next = 3;
+    cfg.active_combo = next;
+    bob_cfg::save();
+    [self refreshComboFabTitle];
+    [self triggerHaptic:UIImpactFeedbackStyleMedium];
+    NSString *nm = [NSString stringWithUTF8String:split_macro::macro_name(static_cast<split_macro::MacroType>(next))];
+    [self showToast:[NSString stringWithFormat:@"连招已切换: %@合球", nm]];
 }
 
 - (void)onFovPreset:(UIButton *)btn {
@@ -596,7 +734,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [backBtn addTarget:self action:@selector(onCloseSkinPicker) forControlEvents:UIControlEventTouchUpInside];
     [self.skinPickerView addSubview:backBtn];
 
-    self.skinSearchField = [[UITextField alloc] initWithFrame:CGRectMake(66, 6, 224, 28)];
+    self.skinSearchField = [[UITextField alloc] initWithFrame:CGRectMake(66, 6, 198, 28)];
     self.skinSearchField.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12];
     self.skinSearchField.textColor = [UIColor whiteColor];
     self.skinSearchField.font = [UIFont systemFontOfSize:12];
@@ -611,8 +749,18 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.skinSearchField addTarget:self action:@selector(onSkinSearchChanged) forControlEvents:UIControlEventEditingChanged];
     [self.skinPickerView addSubview:self.skinSearchField];
 
+    UIButton *rndBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    rndBtn.frame = CGRectMake(270, 6, 48, 28);
+    rndBtn.backgroundColor = [UIColor systemPurpleColor];
+    rndBtn.layer.cornerRadius = 6;
+    rndBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [rndBtn setTitle:@"随机" forState:UIControlStateNormal];
+    [rndBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [rndBtn addTarget:self action:@selector(onRandomSkin) forControlEvents:UIControlEventTouchUpInside];
+    [self.skinPickerView addSubview:rndBtn];
+
     UIButton *refBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    refBtn.frame = CGRectMake(296, 6, 50, 28);
+    refBtn.frame = CGRectMake(324, 6, 48, 28);
     refBtn.backgroundColor = [UIColor systemTealColor];
     refBtn.layer.cornerRadius = 6;
     refBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
@@ -663,6 +811,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     };
 
     addChip(@"全部", -1);
+    addChip(@"★收藏", -2);
     for (int c : cats) {
         std::string cname = skin_mod::category_name(c);
         addChip([NSString stringWithUTF8String:cname.c_str()], c);
@@ -677,7 +826,11 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     std::string qstr = q.length > 0 ? std::string(q.UTF8String) : std::string();
 
     for (const auto &e : all) {
-        if (_selectedSkinCat >= 0 && e.equip_type != _selectedSkinCat) continue;
+        if (_selectedSkinCat == -2) {
+            if (!skin_mod::is_favorite(e.id)) continue;
+        } else if (_selectedSkinCat >= 0 && e.equip_type != _selectedSkinCat) {
+            continue;
+        }
         if (!qstr.empty()) {
             std::string idStr = std::to_string(e.id);
             NSString *nLow = [NSString stringWithUTF8String:e.name.c_str()].lowercaseString;
@@ -759,8 +912,42 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         cell.textLabel.textColor = active ? [UIColor systemGreenColor] : [UIColor whiteColor];
         cell.detailTextLabel.text = [NSString stringWithUTF8String:cn.c_str()];
         cell.detailTextLabel.textColor = [UIColor lightGrayColor];
+
+        BOOL fav = skin_mod::is_favorite(e.id);
+        UIButton *star = [UIButton buttonWithType:UIButtonTypeSystem];
+        star.frame = CGRectMake(0, 0, 30, 30);
+        star.tag = e.id;
+        star.titleLabel.font = [UIFont systemFontOfSize:16];
+        [star setTitle:fav ? @"★" : @"☆" forState:UIControlStateNormal];
+        [star setTitleColor:fav ? [UIColor systemYellowColor] : [UIColor grayColor] forState:UIControlStateNormal];
+        [star addTarget:self action:@selector(onToggleFavSkin:) forControlEvents:UIControlEventTouchUpInside];
+        cell.accessoryView = star;
     }
     return cell;
+}
+
+- (void)onToggleFavSkin:(UIButton *)btn {
+    int sid = (int)btn.tag;
+    skin_mod::toggle_favorite(sid);
+    [self triggerHaptic:UIImpactFeedbackStyleLight];
+    [self reloadFilteredSkins];
+}
+
+- (void)onRandomSkin {
+    skin_mod::SkinEntry picked;
+    int filter = (self.skinPickerView && !self.skinPickerView.hidden) ? _selectedSkinCat : -1;
+    if (skin_mod::pick_random_skin(filter, &picked)) {
+        [self triggerHaptic:UIImpactFeedbackStyleMedium];
+        NSString *nm = [NSString stringWithUTF8String:picked.name.c_str()] ?: @"未知";
+        [self showToast:[NSString stringWithFormat:@"已随机换装: [%d] %@", picked.id, nm]];
+        if (self.skinPickerView && !self.skinPickerView.hidden) {
+            [self reloadFilteredSkins];
+        } else {
+            [self rebuildTabContent];
+        }
+    } else {
+        [self showToast:@"皮肤库尚未载入，请进大厅/对局后重试"];
+    }
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -770,6 +957,9 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     if (idx < _filteredSkins.size()) {
         const auto &e = _filteredSkins[idx];
         skin_mod::select_skin(e.id, e.equip_type);
+        [self triggerHaptic:UIImpactFeedbackStyleMedium];
+        NSString *nm = [NSString stringWithUTF8String:e.name.c_str()] ?: @"皮肤";
+        [self showToast:[NSString stringWithFormat:@"已换装: %@", nm]];
         [self reloadFilteredSkins];
     }
 }
@@ -807,7 +997,9 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         case 122: cfg.skin_override = sw.isOn; break;
         case 123: cfg.fab_match_only = sw.isOn; break;
         case 124: cfg.fab_lock_pos = sw.isOn; [self applyFabLockState]; break;
+        case 125: cfg.haptic_feedback = sw.isOn; break;
     }
+    [self triggerHaptic:UIImpactFeedbackStyleLight];
     [self updateFabVisibility:scene_ctrl::get_status().in_match];
     bob_cfg::save();
 }
@@ -849,8 +1041,13 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         case 210: cfg.joy_force_angle = sl.value; lbl.text = [NSString stringWithFormat:@"转向强发包阈值: %.1f°", sl.value]; break;
         case 211:
             cfg.fab_scale = sl.value;
-            lbl.text = [NSString stringWithFormat:@"悬浮按钮大小: %.0f%% (拖动按钮自动记住位置)", sl.value * 100.0f];
+            lbl.text = [NSString stringWithFormat:@"悬浮按钮大小: %.0f%% (拖动自动记位置)", sl.value * 100.0f];
             [self applyAllFabGeometry:self.uiHostView.bounds.size];
+            break;
+        case 212:
+            cfg.fab_alpha = sl.value;
+            lbl.text = [NSString stringWithFormat:@"悬浮按钮透明度: %.0f%% (越低越隐形)", sl.value * 100.0f];
+            [self applyFabAlpha];
             break;
     }
 }
@@ -889,6 +1086,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 - (void)onResetFabLayout {
     auto &cfg = bob_cfg::get();
     cfg.fab_scale = 1.00f;
+    cfg.fab_alpha = 0.78f;
     cfg.fab_lock_pos = false;
     cfg.fab_main_rx = cfg.fab_main_ry = -1.0f;
     cfg.fab_spit_rx = cfg.fab_spit_ry = -1.0f;
@@ -896,7 +1094,9 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     cfg.fab_combo_rx = cfg.fab_combo_ry = -1.0f;
     bob_cfg::save();
     [self applyFabLockState];
+    [self applyFabAlpha];
     [self applyAllFabGeometry:self.uiHostView.bounds.size];
+    [self showToast:@"悬浮按钮位置与大小已重置"];
     [self rebuildTabContent];
 }
 
@@ -905,8 +1105,10 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self applyAntiRecordState:NO];
     [self refreshComboFabTitle];
     [self applyFabLockState];
+    [self applyFabAlpha];
     [self applyAllFabGeometry:self.uiHostView.bounds.size];
     [self updateFabVisibility:scene_ctrl::get_status().in_match];
+    [self showToast:@"全部设置已恢复默认"];
     [self rebuildTabContent];
 }
 

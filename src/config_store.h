@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 
 namespace bob_cfg {
 
@@ -48,12 +49,15 @@ struct Settings {
     bool  unban_voice       = false;
     float time_scale        = 1.00f;
 
-    // 7. 快捷球显示、大小与位置持久化（<0 表示默认位置）
+    // 7. 快捷球显示、大小、透明度与位置持久化（<0 表示默认位置）
     bool  show_fab_spit     = true;
     bool  show_fab_split16  = false;
     bool  show_fab_combo    = false;
     bool  fab_lock_pos      = false;
+    bool  haptic_feedback   = true;   // 按键轻触震动反馈
+    int   last_tab          = 0;      // 记住上次打开的菜单页
     float fab_scale         = 1.00f;
+    float fab_alpha         = 0.78f;  // 悬浮按钮透明度 (0.25~1.0)
     float fab_main_rx       = -1.0f;
     float fab_main_ry       = -1.0f;
     float fab_spit_rx       = -1.0f;
@@ -62,6 +66,7 @@ struct Settings {
     float fab_split16_ry    = -1.0f;
     float fab_combo_rx      = -1.0f;
     float fab_combo_ry      = -1.0f;
+    std::string fav_skins   = "";     // 收藏皮肤 ID 列表 (逗号分隔)
 };
 
 Settings& get();
