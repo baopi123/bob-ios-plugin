@@ -8,8 +8,8 @@ struct Settings {
     bool  view_enabled      = false;
     bool  desktop_view      = false;
     bool  view_smooth       = true;   // 镜头平滑拉远/还原（超越天枢）
-    float view_scale        = 1.60f;
-    float desktop_scale     = 2.35f;
+    float view_scale        = 1.50f;
+    float desktop_scale     = 2.20f;
     float name_size         = 1.00f;  // 大视野同步放大球体名字 (1.0~2.5x)
 
     // 2. 吐球
@@ -48,11 +48,20 @@ struct Settings {
     bool  unban_voice       = false;
     float time_scale        = 1.00f;
 
-    // 7. 快捷球显示
+    // 7. 快捷球显示、大小与位置持久化（<0 表示默认位置）
     bool  show_fab_spit     = true;
-    bool  show_fab_fov      = true;
     bool  show_fab_split16  = false;
     bool  show_fab_combo    = false;
+    bool  fab_lock_pos      = false;
+    float fab_scale         = 1.00f;
+    float fab_main_rx       = -1.0f;
+    float fab_main_ry       = -1.0f;
+    float fab_spit_rx       = -1.0f;
+    float fab_spit_ry       = -1.0f;
+    float fab_split16_rx    = -1.0f;
+    float fab_split16_ry    = -1.0f;
+    float fab_combo_rx      = -1.0f;
+    float fab_combo_ry      = -1.0f;
 };
 
 Settings& get();

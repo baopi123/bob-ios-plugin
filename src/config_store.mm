@@ -62,9 +62,18 @@ void load() {
             else if (!strcmp(k, "unban_voice"))      g_settings.unban_voice = (iv != 0);
             else if (!strcmp(k, "time_scale"))       g_settings.time_scale = fv;
             else if (!strcmp(k, "show_fab_spit"))    g_settings.show_fab_spit = (iv != 0);
-            else if (!strcmp(k, "show_fab_fov"))     g_settings.show_fab_fov = (iv != 0);
             else if (!strcmp(k, "show_fab_split16")) g_settings.show_fab_split16 = (iv != 0);
             else if (!strcmp(k, "show_fab_combo"))   g_settings.show_fab_combo = (iv != 0);
+            else if (!strcmp(k, "fab_lock_pos"))     g_settings.fab_lock_pos = (iv != 0);
+            else if (!strcmp(k, "fab_scale"))        g_settings.fab_scale = fv;
+            else if (!strcmp(k, "fab_main_rx"))      g_settings.fab_main_rx = fv;
+            else if (!strcmp(k, "fab_main_ry"))      g_settings.fab_main_ry = fv;
+            else if (!strcmp(k, "fab_spit_rx"))      g_settings.fab_spit_rx = fv;
+            else if (!strcmp(k, "fab_spit_ry"))      g_settings.fab_spit_ry = fv;
+            else if (!strcmp(k, "fab_split16_rx"))   g_settings.fab_split16_rx = fv;
+            else if (!strcmp(k, "fab_split16_ry"))   g_settings.fab_split16_ry = fv;
+            else if (!strcmp(k, "fab_combo_rx"))     g_settings.fab_combo_rx = fv;
+            else if (!strcmp(k, "fab_combo_ry"))     g_settings.fab_combo_ry = fv;
         }
     }
     fclose(fp);
@@ -106,9 +115,18 @@ void save() {
     fprintf(fp, "unban_voice=%d\n",       g_settings.unban_voice ? 1 : 0);
     fprintf(fp, "time_scale=%.2f\n",      g_settings.time_scale);
     fprintf(fp, "show_fab_spit=%d\n",     g_settings.show_fab_spit ? 1 : 0);
-    fprintf(fp, "show_fab_fov=%d\n",      g_settings.show_fab_fov ? 1 : 0);
     fprintf(fp, "show_fab_split16=%d\n",  g_settings.show_fab_split16 ? 1 : 0);
     fprintf(fp, "show_fab_combo=%d\n",    g_settings.show_fab_combo ? 1 : 0);
+    fprintf(fp, "fab_lock_pos=%d\n",      g_settings.fab_lock_pos ? 1 : 0);
+    fprintf(fp, "fab_scale=%.2f\n",       g_settings.fab_scale);
+    fprintf(fp, "fab_main_rx=%.4f\n",     g_settings.fab_main_rx);
+    fprintf(fp, "fab_main_ry=%.4f\n",     g_settings.fab_main_ry);
+    fprintf(fp, "fab_spit_rx=%.4f\n",     g_settings.fab_spit_rx);
+    fprintf(fp, "fab_spit_ry=%.4f\n",     g_settings.fab_spit_ry);
+    fprintf(fp, "fab_split16_rx=%.4f\n",  g_settings.fab_split16_rx);
+    fprintf(fp, "fab_split16_ry=%.4f\n",  g_settings.fab_split16_ry);
+    fprintf(fp, "fab_combo_rx=%.4f\n",    g_settings.fab_combo_rx);
+    fprintf(fp, "fab_combo_ry=%.4f\n",    g_settings.fab_combo_ry);
     fclose(fp);
 }
 

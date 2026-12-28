@@ -16,6 +16,12 @@ static uint64_t monotonic_ms() {
     return (mach_absolute_time() * tb.numer / tb.denom) / 1000000ULL;
 }
 
+static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
 @interface BobOverlayVC : UIViewController
 @property (nonatomic, copy) void (^onLayout)(CGSize size);
 @end
@@ -35,50 +41,51 @@ static uint64_t monotonic_ms() {
 }
 @end
 
+// 纯白名单防录屏容器：绝不成为 FirstResponder，绝不弹键盘，空白处触摸直接返回 nil 穿透给游戏
 @interface BobAntiRecordField : UITextField
+@property (nonatomic, copy) NSArray<UIView *> *interactiveViews;
 @end
 
 @implementation BobAntiRecordField
 - (BOOL)canBecomeFirstResponder { return NO; }
 - (BOOL)becomeFirstResponder { return NO; }
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    for (UIView *v in self.interactiveViews) {
+        if (!v || v.hidden || !v.userInteractionEnabled || v.alpha < 0.01) continue;
+        CGPoint localPt = [self convertPoint:point toView:v];
+        UIView *hit = [v hitTest:localPt withEvent:event];
+        if (hit) return hit;
+    }
+    return nil;
+}
 @end
 
 @interface BobPassThroughWindow : UIWindow
-@property (nonatomic, weak) UIView *secureHost;
-@property (nonatomic, weak) UIView *antiRecordField;
+@property (nonatomic, weak) BobAntiRecordField *antiRecordField;
 @end
 
 @implementation BobPassThroughWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    UIView *hit = [super hitTest:point withEvent:event];
-    if (!hit || hit == self || hit == self.rootViewController.view ||
-        hit == self.secureHost || hit == self.antiRecordField) {
-        return nil;
+    // 若已弹出系统输入框弹窗（如皮肤 ID 输入框），正常响应弹窗交互
+    if (self.rootViewController.presentedViewController) {
+        return [super hitTest:point withEvent:event];
     }
-    // 放行已弹出的弹窗（如皮肤 ID 输入框）
-    if (self.rootViewController.presentedViewController &&
-        [hit isDescendantOfView:self.rootViewController.presentedViewController.view]) {
-        return hit;
+    if (self.antiRecordField) {
+        CGPoint p = [self convertPoint:point toView:self.antiRecordField];
+        return [self.antiRecordField hitTest:p withEvent:event];
     }
-    // 仅屏蔽防录屏 UITextField 自身产生的私有背景子视图，其余菜单/悬浮按钮正常响应
-    if (self.antiRecordField && [hit isDescendantOfView:self.antiRecordField]) {
-        NSString *clsName = NSStringFromClass([hit class]);
-        if ([clsName hasPrefix:@"_UIText"] || [clsName hasPrefix:@"UITextField"]) {
-            return nil;
-        }
-    }
-    return hit;
+    return nil;
 }
 @end
 
 @interface BobOverlayController : NSObject
 @property (nonatomic, strong) BobPassThroughWindow *overlayWindow;
-@property (nonatomic, strong) UITextField *antiRecordField;
+@property (nonatomic, strong) BobAntiRecordField *antiRecordField;
 @property (nonatomic, strong) UIView *uiHostView;
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, strong) UIButton *mainFab;
 @property (nonatomic, strong) UIButton *spitFab;
-@property (nonatomic, strong) UIButton *fovFab;
 @property (nonatomic, strong) UIButton *split16Fab;
 @property (nonatomic, strong) UIButton *comboFab;
 @property (nonatomic, strong) UIView *joyHudBg;
@@ -102,20 +109,47 @@ static uint64_t monotonic_ms() {
     return inst;
 }
 
-- (UIButton *)makeFab:(NSString *)title frame:(CGRect)frame color:(UIColor *)borderColor {
+- (UIButton *)makeFab:(NSString *)title baseSize:(CGFloat)baseSize color:(UIColor *)borderColor tag:(NSInteger)tag {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-    b.frame = frame;
-    b.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.75];
-    b.layer.cornerRadius = frame.size.width / 2.0;
+    b.tag = tag;
+    b.frame = CGRectMake(0, 0, baseSize, baseSize);
+    b.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.76];
+    b.layer.cornerRadius = baseSize / 2.0;
     b.layer.borderWidth = 1.8;
     b.layer.borderColor = borderColor.CGColor;
     b.titleLabel.font = [UIFont boldSystemFontOfSize:12.5];
+    b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    b.titleLabel.minimumScaleFactor = 0.6;
     [b setTitle:title forState:UIControlStateNormal];
     [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)];
-    pan.cancelsTouchesInView = NO;
+    pan.cancelsTouchesInView = YES;
     [b addGestureRecognizer:pan];
     return b;
+}
+
+- (void)applyFab:(UIButton *)btn baseSize:(CGFloat)baseSize rx:(float)rx ry:(float)ry defX:(CGFloat)defX defY:(CGFloat)defY container:(CGSize)sz {
+    if (!btn || sz.width < 100 || sz.height < 100) return;
+    float scale = clampf_ui(bob_cfg::get().fab_scale, 0.65f, 1.65f);
+    CGFloat d = round(baseSize * scale);
+    CGFloat cx = (rx >= 0.0f && rx <= 1.0f) ? (rx * sz.width) : defX;
+    CGFloat cy = (ry >= 0.0f && ry <= 1.0f) ? (ry * sz.height) : defY;
+    CGFloat half = d / 2.0;
+    cx = clampf_ui(cx, half + 6.0, sz.width - half - 6.0);
+    cy = clampf_ui(cy, half + 6.0, sz.height - half - 6.0);
+    btn.bounds = CGRectMake(0, 0, d, d);
+    btn.center = CGPointMake(cx, cy);
+    btn.layer.cornerRadius = half;
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:clampf_ui(12.5 * scale, 9.5, 19.0)];
+}
+
+- (void)applyAllFabGeometry:(CGSize)sz {
+    if (sz.width < 100 || sz.height < 100) return;
+    const auto& cfg = bob_cfg::get();
+    [self applyFab:self.mainFab    baseSize:48.0 rx:cfg.fab_main_rx    ry:cfg.fab_main_ry    defX:48.0            defY:68.0             container:sz];
+    [self applyFab:self.spitFab    baseSize:58.0 rx:cfg.fab_spit_rx    ry:cfg.fab_spit_ry    defX:sz.width - 58.0 defY:sz.height - 115.0 container:sz];
+    [self applyFab:self.split16Fab baseSize:54.0 rx:cfg.fab_split16_rx ry:cfg.fab_split16_ry defX:sz.width - 126.0 defY:sz.height - 115.0 container:sz];
+    [self applyFab:self.comboFab   baseSize:52.0 rx:cfg.fab_combo_rx   ry:cfg.fab_combo_ry   defX:sz.width - 126.0 defY:sz.height - 182.0 container:sz];
 }
 
 - (void)applyAntiRecordState:(BOOL)enabled {
@@ -146,9 +180,9 @@ static uint64_t monotonic_ms() {
     }
     if (activeScene) {
         self.overlayWindow = [[BobPassThroughWindow alloc] initWithWindowScene:activeScene];
-        self.overlayWindow.frame = activeScene.coordinateSpace.bounds;
+        self.overlayWindow.frame = CGRectMake(0, 0, W, H);
     } else {
-        self.overlayWindow = [[BobPassThroughWindow alloc] initWithFrame:bounds];
+        self.overlayWindow = [[BobPassThroughWindow alloc] initWithFrame:CGRectMake(0, 0, W, H)];
     }
     self.overlayWindow.windowLevel = UIWindowLevelAlert + 200;
     self.overlayWindow.backgroundColor = [UIColor clearColor];
@@ -161,62 +195,59 @@ static uint64_t monotonic_ms() {
     __weak BobOverlayController *weakSelf = self;
     vc.onLayout = ^(CGSize sz) {
         if (sz.width < 100 || sz.height < 100) return;
-        // Keep panel centered when rotating to landscape
         if (weakSelf.panelView && weakSelf.panelView.hidden) {
             CGRect pf = weakSelf.panelView.frame;
             pf.origin.x = (sz.width - pf.size.width) / 2.0;
             pf.origin.y = (sz.height - pf.size.height) / 2.0;
             weakSelf.panelView.frame = pf;
         }
-        if (weakSelf.spitFab)    weakSelf.spitFab.frame    = CGRectMake(sz.width - 88,  sz.height - 140, 58, 58);
-        if (weakSelf.fovFab)     weakSelf.fovFab.frame     = CGRectMake(sz.width - 88,  sz.height - 206, 50, 50);
-        if (weakSelf.split16Fab) weakSelf.split16Fab.frame = CGRectMake(sz.width - 152, sz.height - 140, 54, 54);
-        if (weakSelf.comboFab)   weakSelf.comboFab.frame   = CGRectMake(sz.width - 152, sz.height - 206, 52, 52);
+        [weakSelf applyAllFabGeometry:sz];
     };
 
-    // Hot-toggleable iOS system-level anti-record secure canvas (never becomes first responder / never opens keyboard)
+    // 防录屏画布（先设为 YES 确保系统创建安全子层，拿完 host 再恢复用户配置；永久禁键盘 + 白名单穿透）
     self.antiRecordField = [[BobAntiRecordField alloc] initWithFrame:vc.view.bounds];
     self.antiRecordField.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    self.antiRecordField.secureTextEntry = bob_cfg::get().anti_record;
+    self.antiRecordField.secureTextEntry = YES;
     self.antiRecordField.userInteractionEnabled = YES;
     self.antiRecordField.inputView = [[UIView alloc] initWithFrame:CGRectZero];
+    for (UIGestureRecognizer *gr in self.antiRecordField.gestureRecognizers) {
+        gr.enabled = NO;
+    }
     [vc.view addSubview:self.antiRecordField];
 
     UIView *host = self.antiRecordField.subviews.firstObject ?: vc.view;
+    self.antiRecordField.secureTextEntry = bob_cfg::get().anti_record;
     host.userInteractionEnabled = YES;
     host.frame = vc.view.bounds;
     host.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.uiHostView = host;
-    self.overlayWindow.secureHost = host;
     self.overlayWindow.antiRecordField = self.antiRecordField;
 
     CGFloat vw = host.bounds.size.width > 100 ? host.bounds.size.width : W;
     CGFloat vh = host.bounds.size.height > 100 ? host.bounds.size.height : H;
 
-    // 1. Floating Action Buttons
-    self.mainFab = [self makeFab:@"菜单" frame:CGRectMake(24, 52, 48, 48) color:[UIColor systemTealColor]];
+    // 1. 4 个可拖动、可调大小、持久化记忆的悬浮快捷按钮（已移除单独视野按钮，视野在悬浮窗内滑块调节）
+    self.mainFab = [self makeFab:@"菜单" baseSize:48.0 color:[UIColor systemTealColor] tag:901];
     [self.mainFab addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     [host addSubview:self.mainFab];
 
-    self.spitFab = [self makeFab:@"吐球" frame:CGRectMake(vw - 88, vh - 150, 58, 58) color:[UIColor systemOrangeColor]];
+    self.spitFab = [self makeFab:@"吐球" baseSize:58.0 color:[UIColor systemOrangeColor] tag:902];
     [self.spitFab addTarget:self action:@selector(onSpitDown) forControlEvents:UIControlEventTouchDown];
     [self.spitFab addTarget:self action:@selector(onSpitUp) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     [host addSubview:self.spitFab];
 
-    self.fovFab = [self makeFab:@"视野" frame:CGRectMake(vw - 88, vh - 218, 50, 50) color:[UIColor systemBlueColor]];
-    [self.fovFab addTarget:self action:@selector(onToggleDesktopFov) forControlEvents:UIControlEventTouchUpInside];
-    [host addSubview:self.fovFab];
-
-    self.split16Fab = [self makeFab:@"16分" frame:CGRectMake(vw - 152, vh - 150, 54, 54) color:[UIColor systemPurpleColor]];
+    self.split16Fab = [self makeFab:@"16分" baseSize:54.0 color:[UIColor systemPurpleColor] tag:903];
     [self.split16Fab addTarget:self action:@selector(onTriggerSplit16) forControlEvents:UIControlEventTouchUpInside];
     [host addSubview:self.split16Fab];
 
-    self.comboFab = [self makeFab:@"原地" frame:CGRectMake(vw - 152, vh - 216, 52, 52) color:[UIColor systemPinkColor]];
+    self.comboFab = [self makeFab:@"原地" baseSize:52.0 color:[UIColor systemPinkColor] tag:904];
     [self.comboFab addTarget:self action:@selector(onTriggerActiveCombo) forControlEvents:UIControlEventTouchUpInside];
     [self refreshComboFabTitle];
     [host addSubview:self.comboFab];
 
-    // 2. Real-time Joystick HUD Disc
+    [self applyAllFabGeometry:CGSizeMake(vw, vh)];
+
+    // 2. 实时摇杆向量 HUD（纯展示，不拦截触摸）
     self.joyHudBg = [[UIView alloc] initWithFrame:CGRectMake(86, 52, 52, 52)];
     self.joyHudBg.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.5];
     self.joyHudBg.layer.cornerRadius = 26;
@@ -226,11 +257,12 @@ static uint64_t monotonic_ms() {
     self.joyHudDot = [[UIView alloc] initWithFrame:CGRectMake(21, 21, 10, 10)];
     self.joyHudDot.backgroundColor = [UIColor systemTealColor];
     self.joyHudDot.layer.cornerRadius = 5;
+    self.joyHudDot.userInteractionEnabled = NO;
     [self.joyHudBg addSubview:self.joyHudDot];
     [host addSubview:self.joyHudBg];
 
-    // 3. Glassmorphism 5-Tab Main Panel
-    CGFloat pw = 356, ph = 300;
+    // 3. 毛玻璃 5-Tab 主悬浮窗
+    CGFloat pw = 356, ph = 304;
     self.panelView = [[UIView alloc] initWithFrame:CGRectMake((vw - pw) / 2.0, (vh - ph) / 2.0, pw, ph)];
     self.panelView.layer.cornerRadius = 14;
     self.panelView.layer.borderWidth = 1.0;
@@ -250,7 +282,7 @@ static uint64_t monotonic_ms() {
     [self.panelView addSubview:header];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 7, 260, 22)];
-    title.text = @"Bob iOS Ultra v2.4 (19.6.4+)";
+    title.text = @"Bob iOS Ultra v2.5 (19.6.4+)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:14];
     [header addSubview:title];
@@ -263,7 +295,7 @@ static uint64_t monotonic_ms() {
     [closeBtn addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:closeBtn];
 
-    self.tabControl = [[UISegmentedControl alloc] initWithItems:@[@"视野", @"吐球", @"分身摇杆", @"去皮美化", @"系统检测"]];
+    self.tabControl = [[UISegmentedControl alloc] initWithItems:@[@"视野", @"吐球", @"分身摇杆", @"去皮美化", @"系统按钮"]];
     self.tabControl.frame = CGRectMake(10, 42, pw - 20, 28);
     self.tabControl.selectedSegmentIndex = 0;
     [self.tabControl addTarget:self action:@selector(rebuildTabContent) forControlEvents:UIControlEventValueChanged];
@@ -281,6 +313,10 @@ static uint64_t monotonic_ms() {
     [self.panelView addSubview:self.statusBar];
 
     [host addSubview:self.panelView];
+
+    // 注册白名单交互视图（面板优先于悬浮球，其余一切空白穿透给游戏）
+    self.antiRecordField.interactiveViews = @[self.panelView, self.mainFab, self.spitFab, self.split16Fab, self.comboFab];
+
     [self rebuildTabContent];
     [self updateFabVisibility:NO];
 
@@ -316,7 +352,6 @@ static uint64_t monotonic_ms() {
     const auto& cfg = bob_cfg::get();
     BOOL allow = (!cfg.fab_match_only) || inMatch;
     self.spitFab.hidden    = !(allow && cfg.show_fab_spit);
-    self.fovFab.hidden     = !(allow && cfg.show_fab_fov);
     self.split16Fab.hidden = !(allow && cfg.show_fab_split16);
     self.comboFab.hidden   = !(allow && cfg.show_fab_combo);
     self.joyHudBg.hidden   = !(allow && cfg.joy_hud);
@@ -355,9 +390,10 @@ static uint64_t monotonic_ms() {
     UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(14, y + 18, 326, 26)];
     sl.minimumValue = min;
     sl.maximumValue = max;
-    sl.value = val;
+    sl.value = clampf_ui(val, min, max);
     sl.tag = tag;
     [sl addTarget:self action:@selector(onSliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [sl addTarget:self action:@selector(onSliderSave) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     [self.contentScroll addSubview:sl];
 }
 
@@ -381,14 +417,26 @@ static uint64_t monotonic_ms() {
     NSInteger tab = self.tabControl.selectedSegmentIndex;
     CGFloat y = 6;
 
-    if (tab == 0) { // 视野
+    if (tab == 0) { // 视野（纯悬浮窗内滑块+快捷档位，无多余悬浮球）
         [self addSwitchRow:@"全局视野开关 (关闭平滑还原)" y:y on:cfg.view_enabled tag:101]; y += 36;
+        [self addSliderRow:[NSString stringWithFormat:@"视野倍率: %.2fx (滑动实时调节)", cfg.view_scale] y:y min:1.00f max:3.20f val:cfg.view_scale tag:201]; y += 48;
+
+        // 4 档常用视野预设，一点即生效并自动保存
+        NSArray<NSString *> *presetTitles = @[@"1.3x 舒适", @"1.6x 推荐", @"2.0x 宽阔", @"2.5x 全局"];
+        CGFloat bw = 76.0, gap = 7.3;
+        for (int i = 0; i < 4; i++) {
+            UIButton *pb = [self addActionButton:presetTitles[i]
+                                           frame:CGRectMake(14 + i * (bw + gap), y, bw, 28)
+                                              bg:[[UIColor systemBlueColor] colorWithAlphaComponent:0.75]
+                                          action:@selector(onFovPreset:)];
+            pb.tag = 400 + i;
+        }
+        y += 36;
+
         [self addSwitchRow:@"一键桌面宽视野" y:y on:cfg.desktop_view tag:102]; y += 36;
+        [self addSliderRow:[NSString stringWithFormat:@"桌面视野倍率: %.2fx", cfg.desktop_scale] y:y min:1.50f max:3.80f val:cfg.desktop_scale tag:202]; y += 48;
         [self addSwitchRow:@"视野平滑过渡 (Smooth Lerp)" y:y on:cfg.view_smooth tag:120]; y += 36;
-        [self addSliderRow:[NSString stringWithFormat:@"视野倍率: %.2fx (越大越远)", cfg.view_scale] y:y min:0.6f max:3.5f val:cfg.view_scale tag:201]; y += 48;
-        [self addSliderRow:[NSString stringWithFormat:@"桌面视野倍率: %.2fx", cfg.desktop_scale] y:y min:1.2f max:4.0f val:cfg.desktop_scale tag:202]; y += 48;
-        [self addSliderRow:[NSString stringWithFormat:@"大视野名字同步放大: %.2fx", cfg.name_size] y:y min:0.8f max:2.5f val:cfg.name_size tag:208]; y += 48;
-        [self addSwitchRow:@"显示视野快捷球" y:y on:cfg.show_fab_fov tag:108]; y += 36;
+        [self addSliderRow:[NSString stringWithFormat:@"大视野名字同步放大: %.2fx", cfg.name_size] y:y min:0.80f max:2.50f val:cfg.name_size tag:208]; y += 48;
     } else if (tab == 1) { // 吐球
         [self addSwitchRow:@"持续自动吐球 (SendSceneCmd=8)" y:y on:cfg.spit_enabled tag:103]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"吐球间隔: %d ms", cfg.spit_ms] y:y min:12 max:150 val:(float)cfg.spit_ms tag:203]; y += 48;
@@ -436,14 +484,16 @@ static uint64_t monotonic_ms() {
         [self addActionButton:skinBtnTitle frame:CGRectMake(14, y, 326, 30) bg:[UIColor systemIndigoColor] action:@selector(onPromptSkinID)]; y += 38;
         [self addSwitchRow:@"解除语音禁言 (BanVoice=0)" y:y on:cfg.unban_voice tag:115]; y += 36;
         [self addActionButton:@"一键还原默认皮肤与动画" frame:CGRectMake(14, y, 326, 30) bg:[UIColor darkGrayColor] action:@selector(onRestoreSkin)]; y += 38;
-    } else { // 系统/检测
+    } else { // 系统/按钮布局（持久化）
+        [self addSliderRow:[NSString stringWithFormat:@"悬浮按钮大小: %.0f%% (拖动按钮自动记住位置)", cfg.fab_scale * 100.0f] y:y min:0.65f max:1.65f val:cfg.fab_scale tag:211]; y += 48;
+        [self addSwitchRow:@"锁定悬浮按钮位置 (防激战误拖)" y:y on:cfg.fab_lock_pos tag:124]; y += 36;
         [self addSwitchRow:@"去强制更新 (云端伪装最新版本号)" y:y on:cfg.block_update tag:116]; y += 36;
         [self addSwitchRow:@"系统级防录屏隐身 (实时热切换)" y:y on:cfg.anti_record tag:111]; y += 36;
         [self addSwitchRow:@"仅对局显示快捷球 (大厅隐身)" y:y on:cfg.fab_match_only tag:123]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"时间流速: %.2fx", cfg.time_scale] y:y min:0.5f max:2.0f val:cfg.time_scale tag:206]; y += 48;
 
-        [self addActionButton:@"保存配置" frame:CGRectMake(14, y, 158, 30) bg:[UIColor systemTealColor] action:@selector(onSaveConfig)];
-        [self addActionButton:@"恢复默认" frame:CGRectMake(182, y, 158, 30) bg:[UIColor darkGrayColor] action:@selector(onResetConfig)];
+        [self addActionButton:@"重置按钮位置/大小" frame:CGRectMake(14, y, 158, 30) bg:[UIColor systemTealColor] action:@selector(onResetFabLayout)];
+        [self addActionButton:@"恢复全部默认" frame:CGRectMake(182, y, 158, 30) bg:[UIColor darkGrayColor] action:@selector(onResetConfig)];
         y += 38;
 
         self.diagLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 326, 62)];
@@ -455,6 +505,18 @@ static uint64_t monotonic_ms() {
         y += 68;
     }
     self.contentScroll.contentSize = CGSizeMake(356, y + 10);
+}
+
+- (void)onFovPreset:(UIButton *)btn {
+    static const float kPresets[4] = { 1.30f, 1.60f, 2.00f, 2.50f };
+    NSInteger idx = btn.tag - 400;
+    if (idx < 0 || idx > 3) return;
+    auto &cfg = bob_cfg::get();
+    cfg.view_scale = kPresets[idx];
+    cfg.view_enabled = true;
+    cfg.desktop_view = false;
+    bob_cfg::save();
+    [self rebuildTabContent];
 }
 
 - (void)onSegChanged:(UISegmentedControl *)seg {
@@ -478,7 +540,6 @@ static uint64_t monotonic_ms() {
         case 105: cfg.joy_boost = sw.isOn; break;
         case 106: cfg.joy_break = sw.isOn; break;
         case 107: cfg.show_fab_spit = sw.isOn; break;
-        case 108: cfg.show_fab_fov = sw.isOn; break;
         case 109: cfg.show_fab_split16 = sw.isOn; break;
         case 110: cfg.skinless = sw.isOn; break;
         case 111: cfg.anti_record = sw.isOn; [self applyAntiRecordState:sw.isOn]; break;
@@ -490,6 +551,7 @@ static uint64_t monotonic_ms() {
         case 121: cfg.skinless_in_match = sw.isOn; break;
         case 122: cfg.skin_override = sw.isOn; break;
         case 123: cfg.fab_match_only = sw.isOn; break;
+        case 124: cfg.fab_lock_pos = sw.isOn; break;
     }
     [self updateFabVisibility:scene_ctrl::get_status().in_match];
     bob_cfg::save();
@@ -499,7 +561,7 @@ static uint64_t monotonic_ms() {
     auto &cfg = bob_cfg::get();
     UILabel *lbl = (UILabel *)[self.contentScroll viewWithTag:sl.tag + 1000];
     switch (sl.tag) {
-        case 201: cfg.view_scale = sl.value; lbl.text = [NSString stringWithFormat:@"视野倍率: %.2fx (越大越远)", sl.value]; break;
+        case 201: cfg.view_scale = sl.value; lbl.text = [NSString stringWithFormat:@"视野倍率: %.2fx (滑动实时调节)", sl.value]; break;
         case 202: cfg.desktop_scale = sl.value; lbl.text = [NSString stringWithFormat:@"桌面视野倍率: %.2fx", sl.value]; break;
         case 203: cfg.spit_ms = (int)sl.value; lbl.text = [NSString stringWithFormat:@"吐球间隔: %d ms", cfg.spit_ms]; break;
         case 204: cfg.joy_sensitivity = sl.value; lbl.text = [NSString stringWithFormat:@"摇杆灵敏度: %.2fx", sl.value]; break;
@@ -509,7 +571,16 @@ static uint64_t monotonic_ms() {
         case 208: cfg.name_size = sl.value; lbl.text = [NSString stringWithFormat:@"大视野名字同步放大: %.2fx", sl.value]; break;
         case 209: cfg.spit_jitter_ms = (int)sl.value; lbl.text = [NSString stringWithFormat:@"防风控微抖动: ±%d ms (防周期检测)", cfg.spit_jitter_ms]; break;
         case 210: cfg.joy_force_angle = sl.value; lbl.text = [NSString stringWithFormat:@"转向强发包阈值: %.1f°", sl.value]; break;
+        case 211:
+            cfg.fab_scale = sl.value;
+            lbl.text = [NSString stringWithFormat:@"悬浮按钮大小: %.0f%% (拖动按钮自动记住位置)", sl.value * 100.0f];
+            [self applyAllFabGeometry:self.uiHostView.bounds.size];
+            break;
     }
+}
+
+- (void)onSliderSave {
+    bob_cfg::save();
 }
 
 - (void)onPromptSkinID {
@@ -538,8 +609,29 @@ static uint64_t monotonic_ms() {
 }
 
 - (void)onBurstSpit5  { scene_ctrl::fire_spit_burst(5); }
-- (void)onSaveConfig  { bob_cfg::save(); }
-- (void)onResetConfig { bob_cfg::reset_defaults(); [self applyAntiRecordState:NO]; [self refreshComboFabTitle]; [self rebuildTabContent]; }
+
+- (void)onResetFabLayout {
+    auto &cfg = bob_cfg::get();
+    cfg.fab_scale = 1.00f;
+    cfg.fab_lock_pos = false;
+    cfg.fab_main_rx = cfg.fab_main_ry = -1.0f;
+    cfg.fab_spit_rx = cfg.fab_spit_ry = -1.0f;
+    cfg.fab_split16_rx = cfg.fab_split16_ry = -1.0f;
+    cfg.fab_combo_rx = cfg.fab_combo_ry = -1.0f;
+    bob_cfg::save();
+    [self applyAllFabGeometry:self.uiHostView.bounds.size];
+    [self rebuildTabContent];
+}
+
+- (void)onResetConfig {
+    bob_cfg::reset_defaults();
+    [self applyAntiRecordState:NO];
+    [self refreshComboFabTitle];
+    [self applyAllFabGeometry:self.uiHostView.bounds.size];
+    [self updateFabVisibility:scene_ctrl::get_status().in_match];
+    [self rebuildTabContent];
+}
+
 - (void)onRestoreSkin {
     skin_mod::restore_default();
     bob_cfg::get().skinless = false;
@@ -548,27 +640,51 @@ static uint64_t monotonic_ms() {
     bob_cfg::save();
     [self rebuildTabContent];
 }
-- (void)togglePanel   { self.panelView.hidden = !self.panelView.hidden; }
-- (void)onSpitDown    { scene_ctrl::set_spit_holding(true); }
-- (void)onSpitUp      { scene_ctrl::set_spit_holding(false); }
-- (void)onToggleDesktopFov {
-    bob_cfg::get().desktop_view = !bob_cfg::get().desktop_view;
-    self.fovFab.layer.borderColor = bob_cfg::get().desktop_view ? [UIColor systemGreenColor].CGColor : [UIColor systemBlueColor].CGColor;
-}
+
+- (void)togglePanel          { self.panelView.hidden = !self.panelView.hidden; }
+- (void)onSpitDown           { scene_ctrl::set_spit_holding(true); }
+- (void)onSpitUp             { scene_ctrl::set_spit_holding(false); }
 - (void)onTriggerSplit16     { scene_ctrl::trigger_macro((int)split_macro::MacroType::Split16); }
 - (void)onTriggerActiveCombo { scene_ctrl::trigger_macro(bob_cfg::get().active_combo); }
 
 - (void)handleDrag:(UIPanGestureRecognizer *)gr {
+    auto &cfg = bob_cfg::get();
+    if (cfg.fab_lock_pos) return;
     UIView *v = gr.view;
-    CGPoint t = [gr translationInView:v.superview];
-    v.center = CGPointMake(v.center.x + t.x, v.center.y + t.y);
-    [gr setTranslation:CGPointZero inView:v.superview];
+    UIView *sup = v.superview;
+    if (!v || !sup || sup.bounds.size.width < 100 || sup.bounds.size.height < 100) return;
+
+    CGPoint t = [gr translationInView:sup];
+    CGFloat halfW = v.bounds.size.width / 2.0;
+    CGFloat halfH = v.bounds.size.height / 2.0;
+    CGFloat nx = clampf_ui(v.center.x + t.x, halfW + 6.0, sup.bounds.size.width - halfW - 6.0);
+    CGFloat ny = clampf_ui(v.center.y + t.y, halfH + 6.0, sup.bounds.size.height - halfH - 6.0);
+    v.center = CGPointMake(nx, ny);
+    [gr setTranslation:CGPointZero inView:sup];
+
+    if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
+        float rx = (float)(nx / sup.bounds.size.width);
+        float ry = (float)(ny / sup.bounds.size.height);
+        switch (v.tag) {
+            case 901: cfg.fab_main_rx    = rx; cfg.fab_main_ry    = ry; break;
+            case 902: cfg.fab_spit_rx    = rx; cfg.fab_spit_ry    = ry; break;
+            case 903: cfg.fab_split16_rx = rx; cfg.fab_split16_ry = ry; break;
+            case 904: cfg.fab_combo_rx   = rx; cfg.fab_combo_ry   = ry; break;
+        }
+        bob_cfg::save();
+    }
 }
 
 - (void)handlePanelDrag:(UIPanGestureRecognizer *)gr {
-    CGPoint t = [gr translationInView:self.panelView.superview];
-    self.panelView.center = CGPointMake(self.panelView.center.x + t.x, self.panelView.center.y + t.y);
-    [gr setTranslation:CGPointZero inView:self.panelView.superview];
+    UIView *sup = self.panelView.superview;
+    if (!sup) return;
+    CGPoint t = [gr translationInView:sup];
+    CGFloat halfW = self.panelView.bounds.size.width / 2.0;
+    CGFloat halfH = self.panelView.bounds.size.height / 2.0;
+    CGFloat nx = clampf_ui(self.panelView.center.x + t.x, halfW, sup.bounds.size.width - halfW);
+    CGFloat ny = clampf_ui(self.panelView.center.y + t.y, halfH, sup.bounds.size.height - halfH);
+    self.panelView.center = CGPointMake(nx, ny);
+    [gr setTranslation:CGPointZero inView:sup];
 }
 
 @end
@@ -583,7 +699,7 @@ static void bob_plugin_entry(void) {
     __block id obs = nil;
     obs = [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                             object:nil
-                                                             queue:[NSOperationQueue mainQueue]
+                                                              queue:[NSOperationQueue mainQueue]
                                                         usingBlock:^(NSNotification * _Nonnull note) {
         if (obs) {
             [[NSNotificationCenter defaultCenter] removeObserver:obs];
