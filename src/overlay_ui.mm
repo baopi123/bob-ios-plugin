@@ -551,6 +551,7 @@ static uint64_t monotonic_ms() {
 
 __attribute__((constructor))
 static void bob_plugin_entry(void) {
+    compat_guard::install_sdk_guards();
     bob_cfg::load();
     cloud_upd::load_cached();
     cloud_upd::fetch_async(kCloudManifestURL);
