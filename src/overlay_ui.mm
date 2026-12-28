@@ -327,8 +327,9 @@ static void bob_plugin_entry(void) {
     bob_cfg::load();
     cloud_upd::load_cached();
     cloud_upd::fetch_async(kCloudManifestURL);
-    scene_ctrl::start_background_loop();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // Delay UI & IL2CPP worker until Unity & HybridCLR finish initializing (fixes startup crash)
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [[BobOverlayController shared] installOnKeyWindow];
+        scene_ctrl::start_background_loop();
     });
 }
