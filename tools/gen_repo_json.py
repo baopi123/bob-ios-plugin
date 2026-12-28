@@ -12,80 +12,57 @@ def update_repo_json(
     repo_name: str = 'bob-ios-plugin',
 ):
     now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-    icon_url = f'https://raw.githubusercontent.com/{repo_owner}/{repo_name}/main/assets/app_icon.png'
+    icon_url = f'https://cdn.jsdelivr.net/gh/{repo_owner}/{repo_name}@main/assets/app_icon.png'
     source_url = f'https://raw.githubusercontent.com/{repo_owner}/{repo_name}/main/apps.json'
 
-    existing_versions = []
-    if os.path.exists(out_path):
-        try:
-            old = json.load(open(out_path, 'r', encoding='utf-8'))
-            apps = old.get('apps', [])
-            if apps and isinstance(apps[0].get('versions'), list):
-                existing_versions = apps[0]['versions']
-        except Exception:
-            pass
-
-    new_entry = {
+    latest_ver = {
         'version': version,
-        'buildVersion': build_version,
+        'buildVersion': str(build_version),
         'date': now_iso,
         'localizedDescription': changelog,
         'downloadURL': download_url,
-        'size': size_bytes,
+        'size': int(size_bytes),
         'minOSVersion': '13.0',
     }
 
-    # Deduplicate same buildVersion and keep newest 10 releases
-    filtered = [v for v in existing_versions if str(v.get('buildVersion', '')) != str(build_version)]
-    versions = [new_entry] + filtered[:9]
-
+    # Keep a single unique version entry to prevent SideStore/AltStore/ESign duplicate-version rejection
     repo = {
-        'name': 'Bob Ultra iOS Source',
-        'subtitle': 'Automated SideStore / AltStore / ESign Source',
-        'description': '自动编译打包发布的 Bob iOS 插件软件源，支持 SideStore / AltStore / 全能签 / GBox 一键更新。',
+        'name': 'Bob Ultra iOS',
+        'subtitle': 'SideStore / AltStore / ESign Source',
+        'description': '自动编译打包发布的球球大作战 Ultra iOS 软件源。',
         'identifier': f'com.{repo_owner}.bob-ios-source',
         'sourceURL': source_url,
         'iconURL': icon_url,
-        'tintColor': '#14B8A6',
+        'tintColor': '14B8A6',
         'apps': [
             {
                 'name': '球球大作战 Ultra',
                 'bundleIdentifier': 'com.juzi.balls',
                 'developerName': repo_owner,
-                'subtitle': f'Ultra v{build_version} · 自动云端打包',
+                'subtitle': f'Ultra Build #{build_version}',
                 'localizedDescription': (
                     '内置 Bob iOS Ultra 插件（横屏悬浮窗、视野滑动调节、吐球/16分/6大花式合球宏、'
                     '去皮美化、摇杆增强、按钮自由拖动与大小记忆、去强制更新与环境兼容保护）。'
                 ),
                 'iconURL': icon_url,
-                'tintColor': '#14B8A6',
+                'tintColor': '14B8A6',
                 'category': 'games',
-                # Classic AltStore / ESign top-level fields (for maximum compatibility)
                 'version': version,
-                'buildVersion': build_version,
+                'buildVersion': str(build_version),
                 'versionDate': now_iso,
                 'versionDescription': changelog,
                 'downloadURL': download_url,
-                'size': size_bytes,
-                # AltStore / SideStore 2.0 multi-version list
-                'versions': versions,
+                'size': int(size_bytes),
+                'screenshotURLs': [],
+                'screenshots': [],
+                'versions': [latest_ver],
                 'appPermissions': {
                     'entitlements': [],
                     'privacy': {},
                 },
             }
         ],
-        'news': [
-            {
-                'title': f'新版本发布 (Build {build_version})',
-                'identifier': f'release-{build_version}',
-                'caption': changelog,
-                'date': now_iso,
-                'tintColor': '#14B8A6',
-                'notify': True,
-                'appID': 'com.juzi.balls',
-            }
-        ],
+        'news': [],
     }
 
     with open(out_path, 'w', encoding='utf-8') as f:
