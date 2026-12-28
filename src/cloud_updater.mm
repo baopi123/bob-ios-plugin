@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #include "cloud_updater.h"
+#include "compat_guard.h"
 
 namespace cloud_upd {
 
@@ -63,7 +64,12 @@ void fetch_async(const char* manifest_url) {
             NSDictionary* d = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             if ([d isKindOfClass:[NSDictionary class]]) {
                 [data writeToFile:cache_path() atomically:YES];
-                apply_json_dict(d);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    apply_json_dict(d);
+                    if (!g_sym.spoof_version.empty()) {
+                        compat_guard::set_spoof_version(g_sym.spoof_version.c_str());
+                    }
+                });
             }
         }];
     [task resume];

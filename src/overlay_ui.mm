@@ -50,6 +50,16 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 - (BOOL)canBecomeFirstResponder { return NO; }
 - (BOOL)becomeFirstResponder { return NO; }
 
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    // 防止 UITextField 系统布局将内部安全画布压扁为单行高度而裁剪按钮
+    for (UIView *sub in self.subviews) {
+        sub.frame = self.bounds;
+        sub.clipsToBounds = NO;
+        sub.userInteractionEnabled = YES;
+    }
+}
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     for (UIView *v in self.interactiveViews) {
         if (!v || v.hidden || !v.userInteractionEnabled || v.alpha < 0.01) continue;
@@ -124,8 +134,23 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)];
     pan.cancelsTouchesInView = YES;
+    pan.enabled = !bob_cfg::get().fab_lock_pos;
     [b addGestureRecognizer:pan];
     return b;
+}
+
+- (void)applyFabLockState {
+    BOOL canDrag = !bob_cfg::get().fab_lock_pos;
+    UIButton *fabs[4] = { self.mainFab, self.spitFab, self.split16Fab, self.comboFab };
+    for (int i = 0; i < 4; i++) {
+        UIButton *b = fabs[i];
+        if (!b) continue;
+        for (UIGestureRecognizer *gr in b.gestureRecognizers) {
+            if ([gr isKindOfClass:[UIPanGestureRecognizer class]]) {
+                gr.enabled = canDrag;
+            }
+        }
+    }
 }
 
 - (void)applyFab:(UIButton *)btn baseSize:(CGFloat)baseSize rx:(float)rx ry:(float)ry defX:(CGFloat)defX defY:(CGFloat)defY container:(CGSize)sz {
@@ -214,8 +239,10 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         gr.enabled = NO;
     }
     [vc.view addSubview:self.antiRecordField];
+    [self.antiRecordField layoutIfNeeded];
 
     UIView *host = self.antiRecordField.subviews.firstObject ?: vc.view;
+    host.clipsToBounds = NO;
     self.antiRecordField.secureTextEntry = bob_cfg::get().anti_record;
     host.userInteractionEnabled = YES;
     host.frame = vc.view.bounds;
@@ -282,7 +309,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.panelView addSubview:header];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 7, 260, 22)];
-    title.text = @"Bob iOS Ultra v2.5 (19.6.4+)";
+    title.text = @"Bob iOS Ultra v2.6.1 (19.6.4+)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:14];
     [header addSubview:title];
@@ -551,7 +578,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         case 121: cfg.skinless_in_match = sw.isOn; break;
         case 122: cfg.skin_override = sw.isOn; break;
         case 123: cfg.fab_match_only = sw.isOn; break;
-        case 124: cfg.fab_lock_pos = sw.isOn; break;
+        case 124: cfg.fab_lock_pos = sw.isOn; [self applyFabLockState]; break;
     }
     [self updateFabVisibility:scene_ctrl::get_status().in_match];
     bob_cfg::save();
@@ -561,8 +588,24 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     auto &cfg = bob_cfg::get();
     UILabel *lbl = (UILabel *)[self.contentScroll viewWithTag:sl.tag + 1000];
     switch (sl.tag) {
-        case 201: cfg.view_scale = sl.value; lbl.text = [NSString stringWithFormat:@"视野倍率: %.2fx (滑动实时调节)", sl.value]; break;
-        case 202: cfg.desktop_scale = sl.value; lbl.text = [NSString stringWithFormat:@"桌面视野倍率: %.2fx", sl.value]; break;
+        case 201:
+            cfg.view_scale = sl.value;
+            if (!cfg.view_enabled && sl.value > 1.02f) {
+                cfg.view_enabled = true;
+                UISwitch *sw = (UISwitch *)[self.contentScroll viewWithTag:101];
+                if ([sw isKindOfClass:[UISwitch class]]) sw.on = YES;
+            }
+            lbl.text = [NSString stringWithFormat:@"视野倍率: %.2fx (滑动实时调节)", sl.value];
+            break;
+        case 202:
+            cfg.desktop_scale = sl.value;
+            if (!cfg.desktop_view && sl.value > 1.52f) {
+                cfg.desktop_view = true;
+                UISwitch *sw = (UISwitch *)[self.contentScroll viewWithTag:102];
+                if ([sw isKindOfClass:[UISwitch class]]) sw.on = YES;
+            }
+            lbl.text = [NSString stringWithFormat:@"桌面视野倍率: %.2fx", sl.value];
+            break;
         case 203: cfg.spit_ms = (int)sl.value; lbl.text = [NSString stringWithFormat:@"吐球间隔: %d ms", cfg.spit_ms]; break;
         case 204: cfg.joy_sensitivity = sl.value; lbl.text = [NSString stringWithFormat:@"摇杆灵敏度: %.2fx", sl.value]; break;
         case 205: cfg.split16_ms = (int)sl.value; lbl.text = [NSString stringWithFormat:@"16分/合球间隔: %d ms", cfg.split16_ms]; break;
@@ -619,6 +662,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     cfg.fab_split16_rx = cfg.fab_split16_ry = -1.0f;
     cfg.fab_combo_rx = cfg.fab_combo_ry = -1.0f;
     bob_cfg::save();
+    [self applyFabLockState];
     [self applyAllFabGeometry:self.uiHostView.bounds.size];
     [self rebuildTabContent];
 }
@@ -627,6 +671,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     bob_cfg::reset_defaults();
     [self applyAntiRecordState:NO];
     [self refreshComboFabTitle];
+    [self applyFabLockState];
     [self applyAllFabGeometry:self.uiHostView.bounds.size];
     [self updateFabVisibility:scene_ctrl::get_status().in_match];
     [self rebuildTabContent];
@@ -642,8 +687,16 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 }
 
 - (void)togglePanel          { self.panelView.hidden = !self.panelView.hidden; }
-- (void)onSpitDown           { scene_ctrl::set_spit_holding(true); }
-- (void)onSpitUp             { scene_ctrl::set_spit_holding(false); }
+- (void)onSpitDown {
+    scene_ctrl::set_spit_holding(true);
+    self.spitFab.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.82];
+    self.spitFab.transform = CGAffineTransformMakeScale(0.92, 0.92);
+}
+- (void)onSpitUp {
+    scene_ctrl::set_spit_holding(false);
+    self.spitFab.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.76];
+    self.spitFab.transform = CGAffineTransformIdentity;
+}
 - (void)onTriggerSplit16     { scene_ctrl::trigger_macro((int)split_macro::MacroType::Split16); }
 - (void)onTriggerActiveCombo { scene_ctrl::trigger_macro(bob_cfg::get().active_combo); }
 
