@@ -13,6 +13,7 @@ using fn_class_from_name_t         = Class* (*)(const Image*, const char*, const
 using fn_class_get_parent_t        = Class* (*)(Class*);
 using fn_object_get_class_t        = Class* (*)(void*);
 using fn_class_get_field_t         = FieldInfo* (*)(Class*, const char*);
+using fn_field_get_flags_t         = int (*)(FieldInfo*);
 using fn_field_get_offset_t        = size_t (*)(FieldInfo*);
 using fn_field_static_get_t        = void (*)(FieldInfo*, void*);
 using fn_field_static_set_t        = void (*)(FieldInfo*, void*);
@@ -34,6 +35,7 @@ fn_class_from_name_t       p_class_from_name = nullptr;
 fn_class_get_parent_t      p_class_get_parent = nullptr;
 fn_object_get_class_t      p_object_get_class = nullptr;
 fn_class_get_field_t       p_class_get_field = nullptr;
+fn_field_get_flags_t       p_field_get_flags = nullptr;
 fn_field_get_offset_t      p_field_get_offset = nullptr;
 fn_field_static_get_t      p_field_static_get = nullptr;
 fn_field_static_set_t      p_field_static_set = nullptr;
@@ -97,6 +99,7 @@ bool init() {
     p_class_get_parent      = (fn_class_get_parent_t)resolve_symbol_with_va("il2cpp_class_get_parent", 0x1711e10);
     p_object_get_class      = (fn_object_get_class_t)resolve_symbol_with_va("il2cpp_object_get_class", 0x1712814);
     p_class_get_field       = (fn_class_get_field_t)resolve_symbol_with_va("il2cpp_class_get_field_from_name", 0x1711dfc);
+    p_field_get_flags       = (fn_field_get_flags_t)resolve_symbol_with_va("il2cpp_field_get_flags", 0x17125e8);
     p_field_get_offset      = (fn_field_get_offset_t)resolve_symbol_with_va("il2cpp_field_get_offset", 0x17125f0);
     p_field_static_get      = (fn_field_static_get_t)resolve_symbol_with_va("il2cpp_field_static_get_value", 0x171260c);
     p_field_static_set      = (fn_field_static_set_t)resolve_symbol_with_va("il2cpp_field_static_set_value", 0x1712610);
@@ -240,6 +243,11 @@ const MethodInfo* find_singleton_getter(Class* klass) {
         if (mi) return mi;
     }
     return nullptr;
+}
+
+bool field_is_static(FieldInfo* field) {
+    if (!g_ready || !field || !p_field_get_flags) return true;
+    return (p_field_get_flags(field) & 0x0010) != 0; // FIELD_ATTRIBUTE_STATIC
 }
 
 size_t get_field_offset(FieldInfo* field) {

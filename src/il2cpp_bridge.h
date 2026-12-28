@@ -30,6 +30,7 @@ std::string read_string(void* str_obj);
 FieldInfo* find_field(Class* klass, const char* field_name);
 FieldInfo* find_singleton_field(Class* klass);
 const MethodInfo* find_singleton_getter(Class* klass);
+bool field_is_static(FieldInfo* field);
 size_t get_field_offset(FieldInfo* field);
 const MethodInfo* find_method(Class* klass, const char* method_name, int args_count);
 

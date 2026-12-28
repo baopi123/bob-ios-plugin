@@ -10,30 +10,42 @@
 namespace skin_mod {
 
 namespace {
-il2cpp::Class*     g_cls_res = nullptr;
-il2cpp::FieldInfo* g_f_disable_skin = nullptr;
+il2cpp::Class*            g_cls_res = nullptr;
+il2cpp::FieldInfo*        g_f_res_inst = nullptr;
+const il2cpp::MethodInfo* g_m_res_inst = nullptr;
+il2cpp::FieldInfo*        g_f_disable_skin = nullptr;
+bool                      g_disable_skin_is_static = true;
+size_t                    g_off_disable_skin = 0;
 
-il2cpp::Class*     g_cls_draw = nullptr;
-il2cpp::FieldInfo* g_f_atime = nullptr;
+il2cpp::Class*            g_cls_draw = nullptr;
+il2cpp::FieldInfo*        g_f_atime = nullptr;
+bool                      g_atime_is_static = true;
+size_t                    g_off_atime = 0;
 
-il2cpp::Class*     g_cls_snay = nullptr;
-il2cpp::FieldInfo* g_f_radius_ani = nullptr;
+il2cpp::Class*            g_cls_snay = nullptr;
+il2cpp::FieldInfo*        g_f_radius_ani = nullptr;
 
-il2cpp::Class*     g_cls_core = nullptr;
-size_t             g_off_ball_list = 0; // GameCoreCenter.BallUpdateList
+il2cpp::Class*            g_cls_core = nullptr;
+size_t                    g_off_ball_list = 0; // GameCoreCenter.BallUpdateList
 
-il2cpp::Class*     g_cls_ctrl = nullptr;
-size_t             g_off_ctrl_pid = 0;    // ControlBase.PlayerID (uint64)
-size_t             g_off_ctrl_player = 0; // ControlBase.Player (PlayerBase*)
+il2cpp::Class*            g_cls_ctrl = nullptr;
+size_t                    g_off_ctrl_pid = 0;    // ControlBase.PlayerID (uint64)
+size_t                    g_off_ctrl_player = 0; // ControlBase.Player (PlayerBase*)
+size_t                    g_off_ctrl_dc = 0;     // ControlBase.SelfDC (DrawCircle*)
 
-il2cpp::Class*     g_cls_ctrl_player = nullptr;
-size_t             g_off_tname = 0;       // ControlPlayerBase.TName
+il2cpp::Class*            g_cls_ctrl_player = nullptr;
+size_t                    g_off_tname = 0;       // ControlPlayerBase.TName
 const il2cpp::MethodInfo* g_m_set_icon = nullptr; // ControlPlayerBase.SetIcon()
 
-il2cpp::Class*     g_cls_player = nullptr;
-size_t             g_off_icon_id = 0;     // PlayerBase.IconID
-size_t             g_off_morph_id = 0;    // PlayerBase.MorphKeySkinID
-size_t             g_off_team_id = 0;     // PlayerBase.BallTeamKeySkinID
+il2cpp::Class*            g_cls_player = nullptr;
+size_t                    g_off_icon_id = 0;     // PlayerBase.IconID
+size_t                    g_off_morph_id = 0;    // PlayerBase.MorphKeySkinID
+size_t                    g_off_team_id = 0;     // PlayerBase.BallTeamKeySkinID
+size_t                    g_off_baozi_list = 0;  // PlayerBase.BallBaoZiList
+size_t                    g_off_key_list = 0;    // PlayerBase.BallKeySkinList
+size_t                    g_off_peishi_list = 0; // PlayerBase.BallPeiShiIDList
+size_t                    g_off_yinhen_list = 0; // PlayerBase.BallYinHenIDList
+size_t                    g_off_wuqi_list = 0;   // PlayerBase.BallMoingWuQiList
 
 il2cpp::Class*     g_cls_name_scale = nullptr;
 size_t             g_off_name_text = 0;   // TargetNameScale2.NameText
@@ -66,8 +78,37 @@ bool  g_force_refresh_self = false;
 uint32_t g_frame_div = 0;
 
 std::vector<SkinEntry> g_catalog;
+int g_selected_equip_type = -1;
 
-void iterate_balls(void* core_inst, uint64_t self_pid64, bool do_skin, bool do_name_scale, float name_scale, bool refresh_all_icons) {
+// Write ResManager.IsDisableGameSkin supporting both static and singleton-instance layouts
+bool write_disable_skin_raw(bool enabled) {
+    if (!g_f_disable_skin) return false;
+    uint8_t flag = enabled ? 1 : 0;
+    if (g_disable_skin_is_static) {
+        return il2cpp::set_static_field_value(g_f_disable_skin, &flag);
+    }
+    void* res = nullptr;
+    if (g_f_res_inst) il2cpp::get_static_field_value(g_f_res_inst, &res);
+    if (!il2cpp::is_valid_ptr(res) && g_m_res_inst) res = il2cpp::runtime_invoke(g_m_res_inst, nullptr, nullptr);
+    if (il2cpp::is_valid_ptr(res) && g_off_disable_skin) {
+        return il2cpp::write_field<uint8_t>(res, g_off_disable_skin, flag);
+    }
+    return false;
+}
+
+// Helper: replace element [0] of a List<int32> if valid & non-empty
+void overwrite_int_list_head(void* player, size_t list_off, int32_t new_id) {
+    if (!il2cpp::is_valid_ptr(player) || !list_off || new_id <= 0) return;
+    void* list_obj = nullptr;
+    if (!il2cpp::read_field(player, list_off, list_obj) || !il2cpp::is_valid_ptr(list_obj)) return;
+    void* items_arr = nullptr;
+    int32_t cnt = 0;
+    if (!il2cpp::read_field(list_obj, 0x10, items_arr) || !il2cpp::is_valid_ptr(items_arr)) return;
+    if (!il2cpp::read_field(list_obj, 0x18, cnt) || cnt <= 0 || cnt > 64) return;
+    il2cpp::write_field<int32_t>(items_arr, 0x20, new_id);
+}
+
+void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, bool do_skin, bool do_name_scale, float name_scale, bool refresh_all_icons) {
     if (!il2cpp::is_valid_ptr(core_inst) || !g_off_ball_list) return;
     void* list_obj = nullptr;
     if (!il2cpp::read_field(core_inst, g_off_ball_list, list_obj) || !il2cpp::is_valid_ptr(list_obj)) return;
@@ -78,7 +119,7 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool do_skin, bool do_n
     if (!il2cpp::read_field(list_obj, 0x18, count) || count <= 0 || count > 512) return;
 
     const auto& cfg = bob_cfg::get();
-    bool skin_changed = g_force_refresh_self ||
+    bool skin_changed = g_force_refresh_self || refresh_all_icons ||
                         (cfg.custom_icon_id != g_last_applied_icon ||
                          cfg.custom_morph_id != g_last_applied_morph ||
                          cfg.custom_team_id != g_last_applied_team);
@@ -87,29 +128,49 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool do_skin, bool do_n
         void* ball = nullptr;
         if (!il2cpp::read_field(items_arr, 0x20 + (size_t)i * 8, ball) || !il2cpp::is_valid_ptr(ball)) continue;
 
-        // 0. Instant mid-match skinless toggle refresh on all active balls
-        if (refresh_all_icons && g_m_set_icon) {
+        uint64_t pid = 0;
+        bool is_self = (g_off_ctrl_pid && self_pid64 != 0 &&
+                        il2cpp::read_field(ball, g_off_ctrl_pid, pid) && pid == self_pid64);
+
+        // Per-ball DrawCircle.ATime merge speed if ATime is an instance field
+        if (!g_atime_is_static && g_off_ctrl_dc && g_off_atime && cfg.merge_anim > 0.005f && cfg.merge_anim < 0.145f) {
+            void* dc = nullptr;
+            if (il2cpp::read_field(ball, g_off_ctrl_dc, dc) && il2cpp::is_valid_ptr(dc)) {
+                il2cpp::write_field<float>(dc, g_off_atime, cfg.merge_anim);
+            }
+        }
+
+        // 0. Instant mid-match skinless refresh on other players (or all balls when self override is off)
+        if (refresh_all_icons && g_m_set_icon && !(is_self && do_skin)) {
             il2cpp::runtime_invoke(g_m_set_icon, ball, nullptr);
         }
 
         // 1. Real-time local PlayerBase skin override for own balls
-        if (do_skin && g_off_ctrl_pid && g_off_ctrl_player && self_pid64 != 0) {
-            uint64_t pid = 0;
-            if (il2cpp::read_field(ball, g_off_ctrl_pid, pid) && pid == self_pid64) {
-                void* player = nullptr;
-                if (il2cpp::read_field(ball, g_off_ctrl_player, player) && il2cpp::is_valid_ptr(player)) {
-                    if (cfg.custom_icon_id > 0 && g_off_icon_id) {
-                        il2cpp::write_field<int32_t>(player, g_off_icon_id, cfg.custom_icon_id);
+        //    Coexists with skinless: enemy balls stay solid/clean while YOUR ball keeps your chosen skin!
+        if (do_skin && is_self && g_off_ctrl_player) {
+            void* player = nullptr;
+            if (il2cpp::read_field(ball, g_off_ctrl_player, player) && il2cpp::is_valid_ptr(player)) {
+                if (cfg.custom_icon_id > 0 && g_off_icon_id) {
+                    il2cpp::write_field<int32_t>(player, g_off_icon_id, cfg.custom_icon_id);
+                    if (g_selected_equip_type == 2)      overwrite_int_list_head(player, g_off_baozi_list, cfg.custom_icon_id);
+                    else if (g_selected_equip_type == 3) overwrite_int_list_head(player, g_off_yinhen_list, cfg.custom_icon_id);
+                    else if (g_selected_equip_type == 5) overwrite_int_list_head(player, g_off_key_list, cfg.custom_icon_id);
+                    else if (g_selected_equip_type == 7 || g_selected_equip_type == 8 || g_selected_equip_type == 9) {
+                        overwrite_int_list_head(player, g_off_peishi_list, cfg.custom_icon_id);
+                    } else if (g_selected_equip_type == 1 || g_selected_equip_type == 4 || g_selected_equip_type == 6) {
+                        overwrite_int_list_head(player, g_off_wuqi_list, cfg.custom_icon_id);
                     }
-                    if (cfg.custom_morph_id > 0 && g_off_morph_id) {
-                        il2cpp::write_field<int32_t>(player, g_off_morph_id, cfg.custom_morph_id);
-                    }
-                    if (cfg.custom_team_id > 0 && g_off_team_id) {
-                        il2cpp::write_field<int32_t>(player, g_off_team_id, cfg.custom_team_id);
-                    }
-                    if (skin_changed && g_m_set_icon) {
-                        il2cpp::runtime_invoke(g_m_set_icon, ball, nullptr);
-                    }
+                }
+                if (cfg.custom_morph_id > 0 && g_off_morph_id) {
+                    il2cpp::write_field<int32_t>(player, g_off_morph_id, cfg.custom_morph_id);
+                }
+                if (cfg.custom_team_id > 0 && g_off_team_id) {
+                    il2cpp::write_field<int32_t>(player, g_off_team_id, cfg.custom_team_id);
+                }
+                if (skin_changed && g_m_set_icon) {
+                    if (want_skinless) write_disable_skin_raw(false);
+                    il2cpp::runtime_invoke(g_m_set_icon, ball, nullptr);
+                    if (want_skinless) write_disable_skin_raw(true);
                 }
             }
         }
@@ -142,11 +203,25 @@ void init_symbols() {
     const auto& sym = cloud_upd::symbols();
     if (!g_cls_res) {
         g_cls_res = il2cpp::find_class("", sym.res_mgr_class.c_str());
-        if (g_cls_res) g_f_disable_skin = il2cpp::find_field(g_cls_res, sym.disable_skin_field.c_str());
+        if (g_cls_res) {
+            g_f_res_inst     = il2cpp::find_singleton_field(g_cls_res);
+            g_m_res_inst     = il2cpp::find_singleton_getter(g_cls_res);
+            g_f_disable_skin = il2cpp::find_field(g_cls_res, sym.disable_skin_field.c_str());
+            if (g_f_disable_skin) {
+                g_disable_skin_is_static = il2cpp::field_is_static(g_f_disable_skin);
+                g_off_disable_skin       = il2cpp::get_field_offset(g_f_disable_skin);
+            }
+        }
     }
     if (!g_cls_draw) {
         g_cls_draw = il2cpp::find_class("", "DrawCircle");
-        if (g_cls_draw) g_f_atime = il2cpp::find_field(g_cls_draw, "ATime");
+        if (g_cls_draw) {
+            g_f_atime = il2cpp::find_field(g_cls_draw, "ATime");
+            if (g_f_atime) {
+                g_atime_is_static = il2cpp::field_is_static(g_f_atime);
+                g_off_atime       = il2cpp::get_field_offset(g_f_atime);
+            }
+        }
     }
     if (!g_cls_snay) {
         g_cls_snay = il2cpp::find_class("Config.ConfigObj", "SnayBallConfig");
@@ -161,6 +236,7 @@ void init_symbols() {
         if (g_cls_ctrl) {
             g_off_ctrl_pid    = il2cpp::get_field_offset(il2cpp::find_field(g_cls_ctrl, "PlayerID"));
             g_off_ctrl_player = il2cpp::get_field_offset(il2cpp::find_field(g_cls_ctrl, "Player"));
+            g_off_ctrl_dc     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_ctrl, "SelfDC"));
         }
     }
     if (!g_cls_ctrl_player) {
@@ -173,9 +249,14 @@ void init_symbols() {
     if (!g_cls_player) {
         g_cls_player = il2cpp::find_class("", "PlayerBase");
         if (g_cls_player) {
-            g_off_icon_id  = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "IconID"));
-            g_off_morph_id = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "MorphKeySkinID"));
-            g_off_team_id  = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "BallTeamKeySkinID"));
+            g_off_icon_id     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "IconID"));
+            g_off_morph_id    = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "MorphKeySkinID"));
+            g_off_team_id     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "BallTeamKeySkinID"));
+            g_off_baozi_list  = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "BallBaoZiList"));
+            g_off_key_list    = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "BallKeySkinList"));
+            g_off_peishi_list = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "BallPeiShiIDList"));
+            g_off_yinhen_list = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "BallYinHenIDList"));
+            g_off_wuqi_list   = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "BallMoingWuQiList"));
         }
     }
     if (!g_cls_name_scale) {
@@ -213,10 +294,9 @@ void apply_skinless(bool enabled) {
     if (!g_f_disable_skin) return;
     int flag_int = enabled ? 1 : 0;
     if (flag_int == g_last_skinless) return;
-    uint8_t flag = enabled ? 1 : 0;
-    if (il2cpp::set_static_field_value(g_f_disable_skin, &flag)) {
+    if (write_disable_skin_raw(enabled)) {
         g_last_skinless = flag_int;
-        g_force_refresh_all = true; // Trigger immediate SetIcon() on active match balls
+        g_force_refresh_all = true;
     }
 }
 
@@ -224,8 +304,9 @@ void restore_default() {
     g_last_skinless = -1;
     apply_skinless(false);
     g_last_applied_icon = g_last_applied_morph = g_last_applied_team = -1;
+    g_selected_equip_type = -1;
     g_force_refresh_all = true;
-    if (g_f_atime && g_has_orig_atime) {
+    if (g_f_atime && g_atime_is_static && g_has_orig_atime) {
         float v = g_orig_atime;
         il2cpp::set_static_field_value(g_f_atime, &v);
     }
@@ -370,9 +451,9 @@ std::string category_name(int equip_type) {
 
 void select_skin(int id, int equip_type) {
     auto& cfg = bob_cfg::get();
-    cfg.skinless = false;
+    // 保留用户的去皮设置（去皮敌方 + 美化自身完美共存！）
     cfg.skin_override = true;
-    // IconID is the universal primary skin slot; morph/team skins also populate dedicated slots
+    g_selected_equip_type = equip_type;
     cfg.custom_icon_id = id;
     if (equip_type == 12) {
         cfg.custom_morph_id = id;
@@ -380,19 +461,18 @@ void select_skin(int id, int equip_type) {
         cfg.custom_team_id = id;
     }
     g_force_refresh_self = true;
-    apply_skinless(false);
     bob_cfg::save();
 }
 
 void tick_apply(bool in_match, void* core_inst, uint64_t self_pid64) {
     const auto& cfg = bob_cfg::get();
 
-    // 1. 去皮（支持即时生效 + 可选仅对局去皮）
+    // 1. 去皮（支持静态/实例双布局 + 敌方去皮与自身美化共存）
     bool want_skinless = cfg.skinless && (!cfg.skinless_in_match || in_match);
     apply_skinless(want_skinless);
 
-    // 2. 合球动画时长
-    if (g_f_atime) {
+    // 2. 合球动画时长（静态字段直接写；实例字段在 iterate_balls 里逐球写）
+    if (g_f_atime && g_atime_is_static) {
         if (!g_has_orig_atime && il2cpp::get_static_field_value(g_f_atime, &g_orig_atime) && g_orig_atime > 0.0f) {
             g_has_orig_atime = true;
         }
@@ -420,13 +500,14 @@ void tick_apply(bool in_match, void* core_inst, uint64_t self_pid64) {
     // 3. 球表刷新：去皮切换/选新皮肤立刻触发，其余每 6 帧扫描一次
     bool need_now = g_force_refresh_all || g_force_refresh_self;
     if (in_match && (need_now || ((++g_frame_div % 6) == 0))) {
-        bool do_skin = cfg.skin_override && !want_skinless &&
+        bool do_skin = cfg.skin_override &&
                        (cfg.custom_icon_id > 0 || cfg.custom_morph_id > 0 || cfg.custom_team_id > 0);
         bool do_name = (cfg.name_size > 1.02f || cfg.name_size < 0.98f);
-        if (g_force_refresh_all || do_skin || do_name) {
+        bool do_inst_atime = (!g_atime_is_static && g_off_ctrl_dc && g_off_atime && cfg.merge_anim < 0.145f);
+        if (g_force_refresh_all || do_skin || do_name || do_inst_atime) {
             bool refresh_all = g_force_refresh_all;
             g_force_refresh_all = false;
-            iterate_balls(core_inst, self_pid64, do_skin, do_name, cfg.name_size, refresh_all);
+            iterate_balls(core_inst, self_pid64, want_skinless, do_skin, do_name, cfg.name_size, refresh_all);
         }
     }
 }

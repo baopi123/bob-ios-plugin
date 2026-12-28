@@ -4,12 +4,12 @@
 namespace bob_cfg {
 
 struct Settings {
-    // 1. 视野（黄金无痕区间：默认 1.20x，桌面默认 1.45x）
+    // 1. 视野（标杆默认 1.80x，最大 2.40x 严格全图不超边界）
     bool  view_enabled      = false;
     bool  desktop_view      = false;
     bool  view_smooth       = true;   // 镜头平滑无痕跟手
-    float view_scale        = 1.20f;
-    float desktop_scale     = 1.45f;
+    float view_scale        = 1.80f;
+    float desktop_scale     = 2.35f;
     float name_size         = 1.00f;  // 大视野同步放大球体名字 (1.0~2.5x)
 
     // 2. 吐球

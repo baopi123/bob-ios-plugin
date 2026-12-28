@@ -49,13 +49,13 @@ void init_symbols() {
         g_cls_core = il2cpp::find_class("", sym.core_center_class.c_str());
         if (g_cls_core) {
             // Try 0-arg native match spit methods first
-            static const char* kSpit0[] = { "SendSpit", "SendSpiting", "SendSpitingMin", "Feed", "SendFeed" };
+            static const char* kSpit0[] = { "SendSpit", "SendSpiting", "SendSpitingMin", "OnFeed", "Feed", "SendFeed" };
             for (const char* name : kSpit0) {
                 g_m_send_spit_0 = il2cpp::find_method(g_cls_core, name, 0);
                 if (g_m_send_spit_0) break;
             }
             if (!g_m_send_spit_0) {
-                static const char* kSpit1[] = { "SendSpit", "SendSpiting", "SendSpitingMin" };
+                static const char* kSpit1[] = { "SendSpit", "SendSpiting", "SendSpitingMin", "OnFeed" };
                 for (const char* name : kSpit1) {
                     g_m_send_spit_1 = il2cpp::find_method(g_cls_core, name, 1);
                     if (g_m_send_spit_1) break;

@@ -181,15 +181,17 @@ void tick_main_thread(uint64_t now_ms) {
                     }
                 } else {
                     float scale = cfg.desktop_view ? cfg.desktop_scale : cfg.view_scale;
-                    if (scale < 0.85f) scale = 0.85f;
-                    if (scale > 2.60f) scale = 2.60f;
+                    if (scale < 1.00f) scale = 1.00f;
+                    if (scale > 2.40f) scale = 2.40f;
                     float base = (g_has_baseline_cam && g_baseline_div > 0.5f) ? g_baseline_div : 8.0f;
                     float target = base * scale;
-                    if (target > 24.0f) target = 24.0f;
+                    // 严格全图封顶：最大就是刚好完整显示整个地图边缘，绝不超过地图拉成黑边
+                    constexpr float kFullMapMaxDiv = 19.5f;
+                    if (target > kFullMapMaxDiv) target = kFullMapMaxDiv;
                     if (g_off_view_max_div) {
                         float cur_max = 0.0f;
-                        if (il2cpp::read_field(cam, g_off_view_max_div, cur_max) && cur_max < target * 1.08f) {
-                            il2cpp::write_field<float>(cam, g_off_view_max_div, target * 1.15f);
+                        if (il2cpp::read_field(cam, g_off_view_max_div, cur_max) && cur_max < target * 1.05f) {
+                            il2cpp::write_field<float>(cam, g_off_view_max_div, target * 1.08f);
                         }
                     }
                     if (cfg.view_smooth && g_smooth_div > 0.5f) {
