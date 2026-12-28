@@ -6,7 +6,7 @@
 #include "split_macro.h"
 
 // 替换为你自己的静态托管地址（GitHub Raw / OSS / 自建 HTTPS），即可免重编译热更新符号表
-static const char* kCloudManifestURL = "https://HOST/bob/cloud_manifest.json";
+static const char* kCloudManifestURL = "https://raw.githubusercontent.com/baopi123/bob-ios-plugin/main/cloud_manifest.example.json";
 
 @interface BobOverlayController : NSObject
 @property (nonatomic, strong) UIView *rootContainer;
