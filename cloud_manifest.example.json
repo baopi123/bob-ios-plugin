@@ -1,0 +1,16 @@
+{
+  "version": "cloud-2026.12.28",
+  "notice": "已同步最新 19.6.4+ 符号表，免重编译热更新生效",
+  "camera_class": "CameraFollow",
+  "view_divisor_field": "viewScale_divisor",
+  "core_center_class": "GameCoreCenter",
+  "joy_dir_field": "_JostickDir",
+  "last_nonzero_joy_field": "lastNonZeroJoystickDir",
+  "send_devide_method": "SendDevide",
+  "force_send_move_method": "ForceSendMove",
+  "res_mgr_class": "ResManager",
+  "disable_skin_field": "IsDisableGameSkin",
+  "ext_dll_class": "ExternDllManager",
+  "send_scene_cmd_method": "SendSceneCmd",
+  "spit_cmd_id": 2
+}

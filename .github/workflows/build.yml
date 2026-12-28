@@ -1,0 +1,32 @@
+name: Build iOS Plugin Dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile libbob_plugin.dylib (arm64)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p build
+          clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 \
+            -dynamiclib -fobjc-arc -O2 -std=c++17 \
+            -install_name "@executable_path/Frameworks/libbob_plugin.dylib" \
+            -framework UIKit -framework Foundation -framework QuartzCore \
+            src/il2cpp_bridge.mm src/config_store.mm src/cloud_updater.mm \
+            src/spit_module.mm src/split_macro.mm src/skin_module.mm \
+            src/scene_controller.mm src/overlay_ui.mm \
+            -o build/libbob_plugin.dylib
+          file build/libbob_plugin.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libbob_plugin-arm64
+          path: build/libbob_plugin.dylib
