@@ -2,7 +2,6 @@
 #include "config_store.h"
 #include "cloud_updater.h"
 #include "il2cpp_bridge.h"
-#include <atomic>
 
 namespace skin_mod {
 
@@ -10,14 +9,16 @@ namespace {
 il2cpp::Class*     g_cls_res = nullptr;
 il2cpp::FieldInfo* g_f_disable_skin = nullptr;
 
-il2cpp::Class*     g_cls_player = nullptr;
-size_t             g_off_icon_id = 0;
-size_t             g_off_morph_id = 0;
-size_t             g_off_team_key_id = 0;
+il2cpp::Class*     g_cls_draw = nullptr;
+il2cpp::FieldInfo* g_f_atime = nullptr;
 
-std::atomic<int32_t> g_icon_id{0};
-std::atomic<int32_t> g_morph_id{0};
-std::atomic<int32_t> g_team_key_id{0};
+il2cpp::Class*     g_cls_snay = nullptr;
+il2cpp::FieldInfo* g_f_radius_ani = nullptr;
+
+bool  g_has_orig_atime = false;
+float g_orig_atime = 0.0f;
+bool  g_has_orig_snay = false;
+float g_orig_snay = 0.0f;
 } // namespace
 
 void init_symbols() {
@@ -28,15 +29,21 @@ void init_symbols() {
             g_f_disable_skin = il2cpp::find_field(g_cls_res, sym.disable_skin_field.c_str());
         }
     }
-    if (!g_cls_player) {
-        g_cls_player = il2cpp::find_class("", "PlayerBase");
-        if (g_cls_player) {
-            g_off_icon_id     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "IconID"));
-            g_off_morph_id    = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "MorphKeySkinID"));
-            g_off_team_key_id = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "BallTeamKeySkinID"));
+    if (!g_cls_draw) {
+        g_cls_draw = il2cpp::find_class("", "DrawCircle");
+        if (g_cls_draw) {
+            g_f_atime = il2cpp::find_field(g_cls_draw, "ATime");
+        }
+    }
+    if (!g_cls_snay) {
+        g_cls_snay = il2cpp::find_class("Config.ConfigObj", "SnayBallConfig");
+        if (g_cls_snay) {
+            g_f_radius_ani = il2cpp::find_field(g_cls_snay, "radiusanitimeFen");
         }
     }
 }
+
+bool is_ready() { return g_f_disable_skin != nullptr; }
 
 void apply_skinless(bool enabled) {
     init_symbols();
@@ -45,21 +52,51 @@ void apply_skinless(bool enabled) {
     il2cpp::set_static_field_value(g_f_disable_skin, &flag);
 }
 
-void set_custom_skin_ids(int32_t icon_id, int32_t morph_id, int32_t team_key_id) {
-    g_icon_id.store(icon_id);
-    g_morph_id.store(morph_id);
-    g_team_key_id.store(team_key_id);
-}
-
 void restore_default() {
-    g_icon_id.store(0);
-    g_morph_id.store(0);
-    g_team_key_id.store(0);
     apply_skinless(false);
+    if (g_f_atime && g_has_orig_atime) {
+        float v = g_orig_atime;
+        il2cpp::set_static_field_value(g_f_atime, &v);
+    }
+    if (g_f_radius_ani && g_has_orig_snay) {
+        float v = g_orig_snay;
+        il2cpp::set_static_field_value(g_f_radius_ani, &v);
+    }
 }
 
 void tick_apply() {
-    apply_skinless(bob_cfg::get().skinless);
+    const auto& cfg = bob_cfg::get();
+    apply_skinless(cfg.skinless);
+
+    // Optional merge animation speed tweak (only modify when user changed from default 0.15)
+    if (g_f_atime) {
+        if (!g_has_orig_atime) {
+            if (il2cpp::get_static_field_value(g_f_atime, &g_orig_atime) && g_orig_atime > 0.0f) {
+                g_has_orig_atime = true;
+            }
+        }
+        if (cfg.merge_anim > 0.005f && cfg.merge_anim < 0.145f) {
+            float v = cfg.merge_anim;
+            il2cpp::set_static_field_value(g_f_atime, &v);
+        } else if (g_has_orig_atime && cfg.merge_anim >= 0.145f) {
+            float v = g_orig_atime;
+            il2cpp::set_static_field_value(g_f_atime, &v);
+        }
+    }
+    if (g_f_radius_ani) {
+        if (!g_has_orig_snay) {
+            if (il2cpp::get_static_field_value(g_f_radius_ani, &g_orig_snay) && g_orig_snay > 0.0f) {
+                g_has_orig_snay = true;
+            }
+        }
+        if (cfg.merge_anim > 0.005f && cfg.merge_anim < 0.145f) {
+            float v = cfg.merge_anim;
+            il2cpp::set_static_field_value(g_f_radius_ani, &v);
+        } else if (g_has_orig_snay && cfg.merge_anim >= 0.145f) {
+            float v = g_orig_snay;
+            il2cpp::set_static_field_value(g_f_radius_ani, &v);
+        }
+    }
 }
 
 } // namespace skin_mod

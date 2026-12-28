@@ -18,7 +18,7 @@ struct SymbolMap {
     std::string disable_skin_field     = "IsDisableGameSkin";
     std::string ext_dll_class          = "ExternDllManager";
     std::string send_scene_cmd_method  = "SendSceneCmd";
-    int         spit_cmd_id            = 2;
+    int         spit_cmd_id            = 8; // Verified from libts_core & UnityFramework _SendSceneCmd
 };
 
 const SymbolMap& symbols();

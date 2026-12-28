@@ -3,48 +3,52 @@
 #include "cloud_updater.h"
 #include "il2cpp_bridge.h"
 #include <atomic>
-#include <unistd.h>
 
 namespace spit_mod {
 
 namespace {
-std::atomic<bool> g_holding{false};
-il2cpp::Class* g_cls_ext = nullptr;
-const il2cpp::MethodInfo* g_m_send_cmd = nullptr;
+// Verified from iOS UnityFramework _SendSceneCmd @ 0x27dd08 (ext=True):
+// int SendSceneCmd(uint32_t userid, int cmd, int power, int way)
+// Verified from libts_core_3.10.so @ 0x3bd060: cmd = 8, power = 0, way = 0
+using fn_send_scene_cmd_t = int (*)(uint32_t, int, int, int);
+
+fn_send_scene_cmd_t g_fn_send_scene_cmd = nullptr;
+std::atomic<bool>     g_holding{false};
+std::atomic<uint32_t> g_sent_count{0};
+uint64_t              g_last_fire_ms = 0;
 } // namespace
 
 void init_symbols() {
-    if (!g_cls_ext) {
-        const auto& sym = cloud_upd::symbols();
-        g_cls_ext = il2cpp::find_class("", sym.ext_dll_class.c_str());
-        if (g_cls_ext) {
-            g_m_send_cmd = il2cpp::find_method(g_cls_ext, sym.send_scene_cmd_method.c_str(), 3);
-        }
+    if (!g_fn_send_scene_cmd) {
+        g_fn_send_scene_cmd = (fn_send_scene_cmd_t)il2cpp::resolve_uf_symbol("SendSceneCmd");
     }
 }
 
+bool is_ready() { return g_fn_send_scene_cmd != nullptr; }
 void set_holding(bool holding) { g_holding.store(holding); }
 bool is_holding() { return g_holding.load(); }
+uint32_t sent_count() { return g_sent_count.load(); }
 
-void fire_once() {
+bool fire_once(uint32_t self_pid) {
     init_symbols();
-    if (!g_m_send_cmd) return;
-    const auto& sym = cloud_upd::symbols();
-    int cmd   = sym.spit_cmd_id;
-    int power = 1;
-    int way   = 0;
-    void* args[3] = { &cmd, &power, &way };
-    il2cpp::runtime_invoke(g_m_send_cmd, nullptr, args);
+    if (!g_fn_send_scene_cmd) return false;
+    int cmd = cloud_upd::symbols().spit_cmd_id; // default 8
+    g_fn_send_scene_cmd(self_pid, cmd, 0, 0);
+    g_sent_count.fetch_add(1);
+    return true;
 }
 
-void tick_step() {
+void tick_frame(uint64_t now_ms, uint32_t self_pid) {
     const auto& cfg = bob_cfg::get();
     if (!g_holding.load() && !cfg.spit_enabled) return;
 
-    fire_once();
-    int delay_ms = (cfg.spit_ms > 0) ? cfg.spit_ms : (1000 / (cfg.spit_rate > 0 ? cfg.spit_rate : 10));
-    if (delay_ms < 10) delay_ms = 10;
-    usleep(delay_ms * 1000);
+    int delay_ms = (cfg.spit_ms > 0) ? cfg.spit_ms : (1000 / (cfg.spit_rate > 0 ? cfg.spit_rate : 15));
+    if (delay_ms < 12) delay_ms = 12;
+
+    if (now_ms - g_last_fire_ms >= (uint64_t)delay_ms) {
+        g_last_fire_ms = now_ms;
+        fire_once(self_pid);
+    }
 }
 
 } // namespace spit_mod

@@ -12,5 +12,5 @@
   "disable_skin_field": "IsDisableGameSkin",
   "ext_dll_class": "ExternDllManager",
   "send_scene_cmd_method": "SendSceneCmd",
-  "spit_cmd_id": 2
+  "spit_cmd_id": 8
 }

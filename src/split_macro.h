@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 
 namespace split_macro {
 
@@ -12,8 +13,9 @@ enum class MacroType : int {
 };
 
 void init_symbols();
+bool is_ready();
 void trigger(MacroType type);
 void cancel();
-void tick_step();
+void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid);
 
 } // namespace split_macro
