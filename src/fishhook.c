@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <mach/mach.h>
+#include <mach/vm_map.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
@@ -46,6 +48,28 @@ static int prepend_rebindings(struct rebindings_entry **rebindings_head,
     return 0;
 }
 
+static vm_prot_t get_protection(void *section_start) {
+    mach_port_t task = mach_task_self();
+    vm_size_t size = 0;
+    vm_address_t address = (vm_address_t)section_start;
+    memory_object_name_t object;
+#if __LP64__
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    vm_region_basic_info_data_64_t info;
+    kern_return_t info_ret = vm_region_64(task, &address, &size, VM_REGION_BASIC_INFO_64,
+                                          (vm_region_info_64_t)&info, &count, &object);
+#else
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT;
+    vm_region_basic_info_data_t info;
+    kern_return_t info_ret = vm_region(task, &address, &size, VM_REGION_BASIC_INFO,
+                                       (vm_region_info_t)&info, &count, &object);
+#endif
+    if (info_ret == KERN_SUCCESS) {
+        return info.protection;
+    }
+    return VM_PROT_READ;
+}
+
 static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
                                            section_t *section,
                                            intptr_t slide,
@@ -54,6 +78,21 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
                                            uint32_t *indirect_symtab) {
     uint32_t *indirect_symbol_indices = indirect_symtab + section->reserved1;
     void **indirect_symbol_bindings = (void **)((uintptr_t)slide + section->addr);
+    if (!indirect_symbol_bindings || section->size == 0) return;
+
+    vm_prot_t old_prot = get_protection(indirect_symbol_bindings);
+    int need_protect = !(old_prot & VM_PROT_WRITE);
+    if (need_protect) {
+        kern_return_t kr = vm_protect(mach_task_self(),
+                                      (vm_address_t)indirect_symbol_bindings,
+                                      (vm_size_t)section->size,
+                                      0,
+                                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+        if (kr != KERN_SUCCESS) {
+            return;
+        }
+    }
+
     for (uint32_t i = 0; i < section->size / sizeof(void *); i++) {
         uint32_t symtab_index = indirect_symbol_indices[i];
         if (symtab_index == INDIRECT_SYMBOL_ABS || symtab_index == INDIRECT_SYMBOL_LOCAL ||
@@ -68,6 +107,7 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
             for (size_t j = 0; j < cur->rebindings_nel; j++) {
                 if (strcmp(&symbol_name[1], cur->rebindings[j].name) == 0) {
                     if (cur->rebindings[j].replaced != NULL &&
+                        *(cur->rebindings[j].replaced) == NULL &&
                         indirect_symbol_bindings[i] != cur->rebindings[j].replacement) {
                         *(cur->rebindings[j].replaced) = indirect_symbol_bindings[i];
                     }
@@ -79,6 +119,14 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
         }
     symbol_loop:;
     }
+
+    if (need_protect) {
+        vm_protect(mach_task_self(),
+                   (vm_address_t)indirect_symbol_bindings,
+                   (vm_size_t)section->size,
+                   0,
+                   old_prot);
+    }
 }
 
 static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
@@ -86,6 +134,16 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
                                      intptr_t slide) {
     Dl_info info;
     if (dladdr(header, &info) == 0) return;
+
+    // Skip our own plugin image and system shared cache images to avoid recursion or unnecessary faults.
+    if (info.dli_fname) {
+        if (strstr(info.dli_fname, "libbob_plugin") != NULL) return;
+        if (strncmp(info.dli_fname, "/System/", 8) == 0 ||
+            strncmp(info.dli_fname, "/usr/lib/", 9) == 0) {
+            return;
+        }
+    }
+
     segment_command_t *cur_seg_cmd;
     segment_command_t *linkedit_segment = NULL;
     struct symtab_command *symtab_cmd = NULL;
@@ -108,6 +166,7 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
     nlist_t *symtab = (nlist_t *)(linkedit_base + symtab_cmd->symoff);
     char *strtab = (char *)(linkedit_base + symtab_cmd->stroff);
     uint32_t *indirect_symtab = (uint32_t *)(linkedit_base + dysymtab_cmd->indirectsymoff);
+
     cur = (uintptr_t)header + sizeof(mach_header_t);
     for (uint32_t i = 0; i < header->ncmds; i++, cur += cur_seg_cmd->cmdsize) {
         cur_seg_cmd = (segment_command_t *)cur;
