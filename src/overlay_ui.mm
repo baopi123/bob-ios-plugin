@@ -252,7 +252,7 @@ static const char* kCloudManifestURL = "https://raw.githubusercontent.com/baopi1
 
 - (void)onSliderChanged:(UISlider *)sl {
     auto &cfg = bob_cfg::get();
-    UILabel *lbl = [self.contentScroll viewWithTag:sl.tag + 1000];
+    UILabel *lbl = (UILabel *)[self.contentScroll viewWithTag:sl.tag + 1000];
     switch (sl.tag) {
         case 201: cfg.view_scale = sl.value; lbl.text = [NSString stringWithFormat:@"视野倍率: %.2fx", sl.value]; break;
         case 202: cfg.desktop_scale = sl.value; lbl.text = [NSString stringWithFormat:@"桌面视野倍率: %.2fx", sl.value]; break;
