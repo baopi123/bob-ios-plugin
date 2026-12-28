@@ -1,15 +1,24 @@
-name: Build iOS Plugin Dylib
+name: Build & Auto-Release iOS IPA
 
 on:
   workflow_dispatch:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'apps.json'
+      - '**.md'
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  build-and-release:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Compile libbob_plugin.dylib (arm64)
         run: |
@@ -33,3 +42,71 @@ jobs:
         with:
           name: libbob_plugin-arm64
           path: build/libbob_plugin.dylib
+
+      - name: Download base decrypted IPA from Release base-ipa
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download base-ipa -p "com.juzi.balls_19.6.4_und3fined.ipa" -D build
+          ls -lh build/com.juzi.balls_19.6.4_und3fined.ipa
+
+      - name: Read spoof version and repack IPA
+        id: pack
+        run: |
+          SPOOF_VER=$(python3 -c "import json; print(json.load(open('cloud_manifest.example.json'))['spoof_version'])")
+          BUILD_NUM="${{ github.run_number }}"
+          TAG="v${SPOOF_VER}-b${BUILD_NUM}"
+          IPA_NAME="balls_ultra_${TAG}.ipa"
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+
+          python3 tools/pack_ipa.py \
+            build/com.juzi.balls_19.6.4_und3fined.ipa \
+            build/libbob_plugin.dylib \
+            "build/${IPA_NAME}" \
+            --version "${SPOOF_VER}" \
+            --build-version "${BUILD_NUM}" \
+            --strip-plugins
+
+          IPA_SIZE=$(stat -f%z "build/${IPA_NAME}")
+          echo "spoof_ver=${SPOOF_VER}" >> "$GITHUB_OUTPUT"
+          echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
+          echo "ipa_size=${IPA_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "commit_msg=${COMMIT_MSG}" >> "$GITHUB_OUTPUT"
+          ls -lh "build/${IPA_NAME}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.pack.outputs.tag }}"
+          IPA_NAME="${{ steps.pack.outputs.ipa_name }}"
+          MSG="${{ steps.pack.outputs.commit_msg }}"
+          gh release create "${TAG}" \
+            "build/${IPA_NAME}" \
+            "build/libbob_plugin.dylib" \
+            --title "Bob Ultra ${TAG}" \
+            --notes "Automated build from commit ${GITHUB_SHA::7}: ${MSG}"
+
+      - name: Update SideStore / AltStore / ESign apps.json
+        run: |
+          TAG="${{ steps.pack.outputs.tag }}"
+          IPA_NAME="${{ steps.pack.outputs.ipa_name }}"
+          DL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${IPA_NAME}"
+          python3 tools/gen_repo_json.py \
+            --out apps.json \
+            --version "${{ steps.pack.outputs.spoof_ver }}" \
+            --build-version "${{ steps.pack.outputs.build_num }}" \
+            --download-url "${DL_URL}" \
+            --size "${{ steps.pack.outputs.ipa_size }}" \
+            --changelog "Build #${{ steps.pack.outputs.build_num }} (${GITHUB_SHA::7}): ${{ steps.pack.outputs.commit_msg }}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin main || true
+          git add apps.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(source): update apps.json for ${TAG} [skip ci]"
+            git push origin main
+          fi
