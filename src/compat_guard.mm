@@ -13,6 +13,7 @@ static IMP g_orig_bundleIdentifier = nullptr;
 static IMP g_orig_infoDictionary   = nullptr;
 static IMP g_orig_objectForInfoKey = nullptr;
 static IMP g_orig_openURLOptions   = nullptr;
+static IMP g_orig_fileExists       = nullptr;
 
 static NSString* hooked_bundleIdentifier(id self, SEL _cmd) {
     NSString* orig = ((NSString* (*)(id, SEL))g_orig_bundleIdentifier)(self, _cmd);
@@ -58,12 +59,28 @@ static void hooked_openURLOptions(id self, SEL _cmd, NSURL* url, NSDictionary* o
             [s containsString:@"apps.apple.com"] ||
             [s hasPrefix:@"itms-apps://"] ||
             [s hasPrefix:@"itms-appss://"]) {
-            // Silently block forced App Store update redirect
             if (completion) completion(NO);
             return;
         }
     }
     ((void (*)(id, SEL, NSURL*, NSDictionary*, void (^)(BOOL)))g_orig_openURLOptions)(self, _cmd, url, options, completion);
+}
+
+static BOOL hooked_fileExists(id self, SEL _cmd, NSString* path) {
+    if (path) {
+        NSString* low = path.lowercaseString;
+        if ([low containsString:@"cydia"] ||
+            [low containsString:@"substrate"] ||
+            [low containsString:@"ellekit"] ||
+            [low containsString:@"frida"] ||
+            [low containsString:@"libbob_plugin"] ||
+            [low isEqualToString:@"/usr/sbin/sshd"] ||
+            [low isEqualToString:@"/bin/bash"] ||
+            [low isEqualToString:@"/etc/apt"]) {
+            return NO;
+        }
+    }
+    return ((BOOL (*)(id, SEL, NSString*))g_orig_fileExists)(self, _cmd, path);
 }
 
 namespace compat_guard {
@@ -82,7 +99,6 @@ void install_guards(const char* orig_bundle_id) {
         if (orig_bundle_id && orig_bundle_id[0]) {
             g_orig_bundle_id = [NSString stringWithUTF8String:orig_bundle_id];
         }
-        // Load cached cloud version & config early before Unity reads Info.plist!
         bob_cfg::load();
         cloud_upd::load_cached();
         g_block_update = bob_cfg::get().block_update ? YES : NO;
@@ -103,6 +119,10 @@ void install_guards(const char* orig_bundle_id) {
         Class appCls = [UIApplication class];
         Method m4 = class_getInstanceMethod(appCls, @selector(openURL:options:completionHandler:));
         if (m4) g_orig_openURLOptions = method_setImplementation(m4, (IMP)hooked_openURLOptions);
+
+        Class fmCls = [NSFileManager class];
+        Method m5 = class_getInstanceMethod(fmCls, @selector(fileExistsAtPath:));
+        if (m5) g_orig_fileExists = method_setImplementation(m5, (IMP)hooked_fileExists);
     });
 }
 

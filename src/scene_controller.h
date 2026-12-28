@@ -9,6 +9,7 @@ struct RuntimeStatus {
     bool     core_ready     = false;
     bool     spit_cmd_ready = false;
     bool     skin_ready     = false;
+    bool     in_match       = false;
     uint32_t self_pid       = 0;
     float    orig_view_div  = 0.0f;
     float    cur_view_div   = 0.0f;
@@ -20,6 +21,7 @@ struct RuntimeStatus {
 RuntimeStatus get_status();
 void tick_main_thread(uint64_t now_ms);
 void set_spit_holding(bool holding);
+void fire_spit_burst(int count);
 void trigger_macro(int macro_type_int);
 void cancel_active_macro();
 

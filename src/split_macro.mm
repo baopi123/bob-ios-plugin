@@ -3,6 +3,7 @@
 #include "config_store.h"
 #include "cloud_updater.h"
 #include "il2cpp_bridge.h"
+#include <cmath>
 
 namespace split_macro {
 
@@ -20,8 +21,11 @@ int       g_rem_splits = 0;
 int       g_rem_after_spits = 0;
 int       g_step_ms = 35;
 int       g_done_steps = 0;
+uint64_t  g_start_ms = 0;
 uint64_t  g_last_step_ms = 0;
-il2cpp::Vector3 g_base_dir = {1.0f, 0.0f, 0.0f};
+float     g_base_angle = 0.0f;
+
+constexpr uint64_t kWatchdogTimeoutMs = 2500; // 2.5s 看门狗防卡死
 
 bool is_player_dragging() {
     if (!g_f_is_draging) return false;
@@ -50,18 +54,36 @@ void init_symbols() {
 
 bool is_ready() { return g_m_send_devide != nullptr; }
 
+const char* macro_name(MacroType type) {
+    switch (type) {
+        case MacroType::Split4:        return "4分";
+        case MacroType::Split16:       return "16分";
+        case MacroType::StayMerge:     return "原地";
+        case MacroType::TrailMerge:    return "拖尾";
+        case MacroType::SpinMerge:     return "旋转";
+        case MacroType::LeanMerge:     return "后仰";
+        case MacroType::SnakeMerge:    return "蛇手";
+        case MacroType::TriangleMerge: return "三角";
+        default:                       return "无";
+    }
+}
+
 void trigger(MacroType type) {
     const auto& cfg = bob_cfg::get();
     g_active_type = type;
     g_done_steps = 0;
     g_rem_after_spits = 0;
+    g_start_ms = 0;
     g_last_step_ms = 0;
     switch (type) {
-        case MacroType::Split4:     g_rem_splits = 2; g_step_ms = cfg.split4_ms;  break;
-        case MacroType::Split16:    g_rem_splits = 4; g_step_ms = cfg.split16_ms; break;
-        case MacroType::StayMerge:  g_rem_splits = 3; g_step_ms = cfg.split16_ms; break;
-        case MacroType::TrailMerge: g_rem_splits = 4; g_step_ms = cfg.split4_ms;  break;
-        case MacroType::SpinMerge:  g_rem_splits = 4; g_step_ms = cfg.split16_ms; break;
+        case MacroType::Split4:        g_rem_splits = 2; g_step_ms = cfg.split4_ms;  break;
+        case MacroType::Split16:       g_rem_splits = 4; g_step_ms = cfg.split16_ms; break;
+        case MacroType::StayMerge:     g_rem_splits = 3; g_step_ms = cfg.split16_ms; break;
+        case MacroType::TrailMerge:    g_rem_splits = 4; g_step_ms = cfg.split4_ms;  break;
+        case MacroType::SpinMerge:     g_rem_splits = 4; g_step_ms = cfg.split16_ms; break;
+        case MacroType::LeanMerge:     g_rem_splits = 3; g_step_ms = cfg.split16_ms; break;
+        case MacroType::SnakeMerge:    g_rem_splits = 4; g_step_ms = cfg.split16_ms; break;
+        case MacroType::TriangleMerge: g_rem_splits = 3; g_step_ms = cfg.split16_ms; break;
         default: g_rem_splits = 0; break;
     }
     if (g_step_ms < 15) g_step_ms = 15;
@@ -77,6 +99,12 @@ void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
     if (g_rem_splits <= 0 && g_rem_after_spits <= 0) return;
     init_symbols();
 
+    if (g_start_ms == 0) g_start_ms = now_ms;
+    if (now_ms - g_start_ms > kWatchdogTimeoutMs) {
+        cancel();
+        return;
+    }
+
     const auto& cfg = bob_cfg::get();
     if (cfg.joy_break && g_done_steps > 0 && is_player_dragging()) {
         cancel();
@@ -87,19 +115,38 @@ void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
         if (!core_inst || !g_m_send_devide) { cancel(); return; }
         if (g_last_step_ms == 0 || now_ms - g_last_step_ms >= (uint64_t)g_step_ms) {
             if (g_done_steps == 0 && g_off_joy_dir) {
-                il2cpp::read_field(core_inst, g_off_joy_dir, g_base_dir);
+                il2cpp::Vector3 cur{};
+                if (il2cpp::read_field(core_inst, g_off_joy_dir, cur) && (fabsf(cur.x) + fabsf(cur.y) > 0.01f)) {
+                    g_base_angle = atan2f(cur.y, cur.x);
+                } else {
+                    g_base_angle = 0.0f;
+                }
             }
-            // Write directional vector per combo pattern
             if (g_off_joy_dir) {
+                const float kPi = 3.14159265f;
                 if (g_active_type == MacroType::StayMerge) {
-                    // Center zero-vector pulls sub-balls tightly inward on split
                     il2cpp::Vector3 zero = {0.0f, 0.0f, 0.0f};
                     il2cpp::write_field(core_inst, g_off_joy_dir, zero);
                 } else if (g_active_type == MacroType::SpinMerge) {
-                    static const float dx[4] = { 1.0f,  0.0f, -1.0f,  0.0f };
-                    static const float dy[4] = { 0.0f,  1.0f,  0.0f, -1.0f };
-                    il2cpp::Vector3 rot = { dx[g_done_steps & 3], dy[g_done_steps & 3], 0.0f };
-                    il2cpp::write_field(core_inst, g_off_joy_dir, rot);
+                    float a = g_base_angle + (g_done_steps * (kPi * 0.5f));
+                    il2cpp::Vector3 v = { cosf(a), sinf(a), 0.0f };
+                    il2cpp::write_field(core_inst, g_off_joy_dir, v);
+                } else if (g_active_type == MacroType::LeanMerge) {
+                    // 第 1 发反向后仰，第 2/3 发正向前推回拉合球
+                    float a = (g_done_steps == 0) ? (g_base_angle + kPi) : g_base_angle;
+                    il2cpp::Vector3 v = { cosf(a), sinf(a), 0.0f };
+                    il2cpp::write_field(core_inst, g_off_joy_dir, v);
+                } else if (g_active_type == MacroType::SnakeMerge) {
+                    // ±35° 左右交替蛇形摆动
+                    float offset = ((g_done_steps & 1) == 0 ? 0.61f : -0.61f);
+                    float a = g_base_angle + offset;
+                    il2cpp::Vector3 v = { cosf(a), sinf(a), 0.0f };
+                    il2cpp::write_field(core_inst, g_off_joy_dir, v);
+                } else if (g_active_type == MacroType::TriangleMerge) {
+                    // 120° 三角步进
+                    float a = g_base_angle + (g_done_steps * (kPi * 2.0f / 3.0f));
+                    il2cpp::Vector3 v = { cosf(a), sinf(a), 0.0f };
+                    il2cpp::write_field(core_inst, g_off_joy_dir, v);
                 }
             }
             g_last_step_ms = now_ms;

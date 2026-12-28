@@ -4,45 +4,55 @@
 namespace bob_cfg {
 
 struct Settings {
-    // 视野
+    // 1. 视野
     bool  view_enabled      = false;
     bool  desktop_view      = false;
+    bool  view_smooth       = true;   // 镜头平滑拉远/还原（超越天枢）
     float view_scale        = 1.60f;
     float desktop_scale     = 2.35f;
-    float name_size         = 1.00f;
+    float name_size         = 1.00f;  // 大视野同步放大球体名字 (1.0~2.5x)
 
-    // 吐球
+    // 2. 吐球
     bool  spit_enabled      = false;
     int   spit_rate         = 20;
     int   spit_ms           = 40;
+    int   spit_jitter_ms    = 3;      // 随机微抖动防服务端周期风控（超越天枢）
     bool  after_spit        = false;
 
-    // 分身与连招宏
+    // 3. 分身与 7 大花式连招宏
     int   split4_ms         = 40;
     int   split16_ms        = 30;
+    int   active_combo      = 3;      // 快捷宏按钮绑定连招: 3=原地 4=拖尾 5=旋转 6=后仰 7=蛇手 8=三角
     bool  joy_break         = true;
 
-    // 摇杆与手感（超越天枢特色模块）
+    // 4. 摇杆（3 档曲线 + HUD，超越天枢）
     bool  joy_boost         = false;
-    bool  joy_instant_full  = true;   // 超过死区立即满速转向
-    bool  joy_hud           = false;  // 屏幕实时摇杆向量指示盘
+    int   joy_curve_mode    = 1;      // 0=线性放大, 1=指数跟手(Expo), 2=瞬间满速
+    bool  joy_hud           = false;
     float joy_sensitivity   = 1.70f;
-    float joy_deadzone      = 2.0f;
+    float joy_force_angle   = 3.0f;   // 转向突变强制发包夹角阈值(度)
+
+    // 5. 去皮与美化
+    bool  skinless          = false;
+    bool  skinless_in_match = true;   // 仅对局去皮，大厅自动显示原皮肤（超越天枢）
     float merge_anim        = 0.15f;
+    bool  skin_override     = false;  // 开启本地皮肤 ID 实时替换
+    int   custom_icon_id    = 0;      // PlayerBase.IconID
+    int   custom_morph_id   = 0;      // PlayerBase.MorphKeySkinID
+    int   custom_team_id    = 0;      // PlayerBase.BallTeamKeySkinID
+
+    // 6. 检测 / 防更新 / 语音 / 系统
+    bool  block_update      = true;
+    bool  anti_record       = false;  // 实时热切换防录屏（无需重启）
+    bool  fab_match_only    = false;  // 仅对局显示快捷球
+    bool  unban_voice       = false;
     float time_scale        = 1.00f;
 
-    // 皮肤与语音
-    bool  skinless          = false;
-    bool  unban_voice       = false;  // 解除语音禁言 (BanVoice=0)
-    int   custom_skin_id    = 0;
-
-    // 防更新 / 防录屏 / 快捷球
-    bool  block_update      = true;   // 去强制更新（伪装最新版本号 + 拦截跳转商店）
-    bool  anti_record       = false;
+    // 7. 快捷球显示
     bool  show_fab_spit     = true;
     bool  show_fab_fov      = true;
     bool  show_fab_split16  = false;
-    bool  show_fab_stay     = false;  // 原地合球快捷球
+    bool  show_fab_combo    = false;
 };
 
 Settings& get();
