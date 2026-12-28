@@ -4,6 +4,11 @@
 #import <CommonCrypto/CommonCrypto.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <sys/sysctl.h>
+#import <sys/stat.h>
+#import <unistd.h>
+#import <dirent.h>
+#import <errno.h>
 #import <dlfcn.h>
 #import <vector>
 #import <string>
@@ -11,6 +16,7 @@
 #include "cloud_updater.h"
 #include "config_store.h"
 #include "orig_sig.h"
+#include "fishhook.h"
 #include "config_store.h"
 
 static NSString* g_orig_bundle_id = @"com.juzi.balls";
@@ -202,6 +208,112 @@ static void swizzle_inst_method(const char* clsName, const char* selName, IMP ne
     if (outOrig) *outOrig = old;
 }
 
+static uint32_t (*orig_dyld_image_count)(void) = nullptr;
+static const char* (*orig_dyld_get_image_name)(uint32_t) = nullptr;
+static const struct mach_header* (*orig_dyld_get_image_header)(uint32_t) = nullptr;
+static intptr_t (*orig_dyld_get_image_vmaddr_slide)(uint32_t) = nullptr;
+
+static BOOL is_plugin_idx(uint32_t i) {
+    const char* n = orig_dyld_get_image_name ? orig_dyld_get_image_name(i) : nullptr;
+    return n && strstr(n, "libbob_plugin") != nullptr;
+}
+
+static int32_t map_dyld_idx(uint32_t idx) {
+    uint32_t n = orig_dyld_image_count ? orig_dyld_image_count() : 0;
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (is_plugin_idx(i)) continue;
+        if (k == idx) return (int32_t)i;
+        k++;
+    }
+    return -1;
+}
+
+static uint32_t hooked_dyld_image_count(void) {
+    uint32_t n = orig_dyld_image_count ? orig_dyld_image_count() : 0;
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!is_plugin_idx(i)) cnt++;
+    }
+    return cnt;
+}
+
+static const char* hooked_dyld_get_image_name(uint32_t idx) {
+    int32_t r = map_dyld_idx(idx);
+    return (r >= 0 && orig_dyld_get_image_name) ? orig_dyld_get_image_name((uint32_t)r) : nullptr;
+}
+
+static const struct mach_header* hooked_dyld_get_image_header(uint32_t idx) {
+    int32_t r = map_dyld_idx(idx);
+    return (r >= 0 && orig_dyld_get_image_header) ? orig_dyld_get_image_header((uint32_t)r) : nullptr;
+}
+
+static intptr_t hooked_dyld_get_image_vmaddr_slide(uint32_t idx) {
+    int32_t r = map_dyld_idx(idx);
+    return (r >= 0 && orig_dyld_get_image_vmaddr_slide) ? orig_dyld_get_image_vmaddr_slide((uint32_t)r) : 0;
+}
+
+static int (*orig_sysctl)(int*, u_int, void*, size_t*, void*, size_t) = nullptr;
+static int hooked_sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
+    int ret = orig_sysctl ? orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen) : -1;
+    if (ret == 0 && namelen >= 3 && name[0] == CTL_KERN && name[1] == KERN_PROC && oldp && oldlenp && *oldlenp >= sizeof(struct kinfo_proc)) {
+        struct kinfo_proc* kp = (struct kinfo_proc*)oldp;
+        kp->kp_proc.p_flag &= ~P_TRACED;
+    }
+    return ret;
+}
+
+static int (*orig_isatty)(int) = nullptr;
+static int hooked_isatty(int fd) {
+    if (fd == 1) return 0;
+    return orig_isatty ? orig_isatty(fd) : 0;
+}
+
+static pid_t (*orig_getppid)(void) = nullptr;
+static pid_t hooked_getppid(void) {
+    return 1;
+}
+
+static BOOL is_jb_cpath(const char* p) {
+    if (!p) return NO;
+    return strstr(p, "Cydia") || strstr(p, "cydia") ||
+           strstr(p, "MobileSubstrate") || strstr(p, "substrate") ||
+           strstr(p, "ellekit") || strstr(p, "/var/jb") ||
+           strstr(p, "nekojb") || strstr(p, "Sileo") ||
+           strstr(p, "/etc/apt") || strstr(p, "/private/var/lib/apt") ||
+           strstr(p, "libbob_plugin") || strstr(p, "frida");
+}
+
+static int (*orig_stat)(const char*, struct stat*) = nullptr;
+static int hooked_stat(const char* p, struct stat* st) {
+    if (is_jb_cpath(p)) { errno = ENOENT; return -1; }
+    return orig_stat ? orig_stat(p, st) : -1;
+}
+
+static int (*orig_lstat)(const char*, struct stat*) = nullptr;
+static int hooked_lstat(const char* p, struct stat* st) {
+    if (is_jb_cpath(p)) { errno = ENOENT; return -1; }
+    return orig_lstat ? orig_lstat(p, st) : -1;
+}
+
+static int (*orig_access)(const char*, int) = nullptr;
+static int hooked_access(const char* p, int mode) {
+    if (is_jb_cpath(p)) { errno = ENOENT; return -1; }
+    return orig_access ? orig_access(p, mode) : -1;
+}
+
+static FILE* (*orig_fopen)(const char*, const char*) = nullptr;
+static FILE* hooked_fopen(const char* p, const char* mode) {
+    if (is_jb_cpath(p)) { errno = ENOENT; return nullptr; }
+    return orig_fopen ? orig_fopen(p, mode) : nullptr;
+}
+
+static DIR* (*orig_opendir)(const char*) = nullptr;
+static DIR* hooked_opendir(const char* p) {
+    if (is_jb_cpath(p)) { errno = ENOENT; return nullptr; }
+    return orig_opendir ? orig_opendir(p) : nullptr;
+}
+
 void install_sdk_guards() {
     static dispatch_once_t sdkOnce;
     Class ntesCls = objc_getClass("NTESRiskUniPerception");
@@ -209,6 +321,23 @@ void install_sdk_guards() {
         return; // UnityFramework 尚未加载完成，待延迟引擎启动时再调用
     }
     dispatch_once(&sdkOnce, ^{
+        // 0. L1 环境伪装（fishhook GOT/lazy_symbol_ptr，非越狱零闪退）
+        struct rebinding rebinds[] = {
+            {"_dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count},
+            {"_dyld_get_image_name", (void*)hooked_dyld_get_image_name, (void**)&orig_dyld_get_image_name},
+            {"_dyld_get_image_header", (void*)hooked_dyld_get_image_header, (void**)&orig_dyld_get_image_header},
+            {"_dyld_get_image_vmaddr_slide", (void*)hooked_dyld_get_image_vmaddr_slide, (void**)&orig_dyld_get_image_vmaddr_slide},
+            {"sysctl", (void*)hooked_sysctl, (void**)&orig_sysctl},
+            {"isatty", (void*)hooked_isatty, (void**)&orig_isatty},
+            {"getppid", (void*)hooked_getppid, (void**)&orig_getppid},
+            {"stat", (void*)hooked_stat, (void**)&orig_stat},
+            {"lstat", (void*)hooked_lstat, (void**)&orig_lstat},
+            {"access", (void*)hooked_access, (void**)&orig_access},
+            {"fopen", (void*)hooked_fopen, (void**)&orig_fopen},
+            {"opendir", (void*)hooked_opendir, (void**)&orig_opendir},
+        };
+        rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
+
         // 1. 网易易盾 NTESRiskUniPerception + AntiCheatResult
         swizzle_inst_method("NTESRiskUniPerception", "setupTimer:andTimerBlock:", (IMP)hooked_ntes_setupTimer);
         swizzle_inst_method("NTESRiskUniPerception", "registerTouchEvent:andSceneId:", (IMP)hooked_ntes_registerTouch);
