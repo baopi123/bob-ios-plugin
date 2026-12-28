@@ -75,8 +75,8 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool do_skin, bool do_n
 
         // 1. Real-time local PlayerBase skin override for own balls
         if (do_skin && g_off_ctrl_pid && g_off_ctrl_player && self_pid64 != 0) {
-            uint64_t pid = 0;
-            if (il2cpp::read_field(ball, g_off_ctrl_pid, pid) && pid == self_pid64) {
+            uint32_t pid = 0;
+            if (il2cpp::read_field(ball, g_off_ctrl_pid, pid) && (uint64_t)pid == self_pid64) {
                 void* player = nullptr;
                 if (il2cpp::read_field(ball, g_off_ctrl_player, player) && player) {
                     if (cfg.custom_icon_id > 0 && g_off_icon_id) {

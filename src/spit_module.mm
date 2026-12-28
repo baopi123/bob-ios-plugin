@@ -43,6 +43,7 @@ void fire_burst(int count) { if (count > 0) g_burst_rem.store(count); }
 uint32_t sent_count() { return g_sent_count.load(); }
 
 bool fire_once(uint32_t self_pid) {
+    if (self_pid == 0) return false;
     init_symbols();
     if (!g_fn_send_scene_cmd) return false;
     int cmd = cloud_upd::symbols().spit_cmd_id; // default 8

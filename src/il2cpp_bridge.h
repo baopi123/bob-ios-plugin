@@ -30,20 +30,23 @@ const MethodInfo* find_method(Class* klass, const char* method_name, int args_co
 bool get_static_field_value(FieldInfo* field, void* out_val);
 bool set_static_field_value(FieldInfo* field, void* val);
 
+inline bool is_valid_ptr(const void* obj) {
+    uintptr_t p = reinterpret_cast<uintptr_t>(obj);
+    return p >= 0x10000000ULL && p <= 0x00007fffffffffffULL && (p & 0x3ULL) == 0;
+}
+
 template <typename T>
 inline bool read_field(void* obj, size_t offset, T& out) {
-    if (!obj || offset == 0) return false;
+    if (!is_valid_ptr(obj) || offset == 0) return false;
     uintptr_t addr = reinterpret_cast<uintptr_t>(obj) + offset;
-    if (addr < 0x100000) return false;
     out = *reinterpret_cast<T*>(addr);
     return true;
 }
 
 template <typename T>
 inline bool write_field(void* obj, size_t offset, const T& val) {
-    if (!obj || offset == 0) return false;
+    if (!is_valid_ptr(obj) || offset == 0) return false;
     uintptr_t addr = reinterpret_cast<uintptr_t>(obj) + offset;
-    if (addr < 0x100000) return false;
     *reinterpret_cast<T*>(addr) = val;
     return true;
 }
