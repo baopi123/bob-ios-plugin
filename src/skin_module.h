@@ -9,6 +9,17 @@ struct SkinEntry {
     int         id = 0;
     int         equip_type = 0;
     std::string name;
+    int         aux_int = 0;   // Audio pack sound_id (ShopConfig.get_sounds)
+    std::string aux_str;       // Arrow FX asset name (RareSkinConfig.ballArrowFx)
+};
+
+struct RankEntry {
+    uint64_t    pid = 0;
+    int         rank = 0;
+    int         balls = 0;
+    float       score = 0.0f;
+    bool        is_self = false;
+    std::string name;
 };
 
 void init_symbols();
@@ -26,8 +37,11 @@ bool is_favorite(int id);
 void toggle_favorite(int id);
 bool pick_random_skin(int cat_filter, SkinEntry* out_picked = nullptr);
 
+// Live in-match leaderboard snapshot aggregated from BallUpdateList / DrawCircle.curScore
+std::vector<RankEntry> get_live_ranks();
+
 // Tick called on main thread: handles instant skinless refresh, merge_anim,
-// real-time local PlayerBase skin override, and big-FOV ball name scaling.
+// real-time local PlayerBase skin override, name ranking, and big-FOV ball name scaling.
 void tick_apply(bool in_match, void* core_inst, uint64_t self_pid64);
 
 } // namespace skin_mod

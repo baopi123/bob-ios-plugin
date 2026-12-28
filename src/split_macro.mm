@@ -10,6 +10,8 @@ namespace split_macro {
 namespace {
 il2cpp::Class*            g_cls_core = nullptr;
 size_t                    g_off_joy_dir = 0;
+size_t                    g_off_last_joy_dir = 0;
+size_t                    g_off_last_nonzero_dir = 0;
 const il2cpp::MethodInfo* g_m_send_devide = nullptr;
 const il2cpp::MethodInfo* g_m_force_move = nullptr;
 
@@ -39,9 +41,11 @@ void init_symbols() {
     if (!g_cls_core) {
         g_cls_core = il2cpp::find_class("", sym.core_center_class.c_str());
         if (g_cls_core) {
-            g_off_joy_dir   = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, sym.joy_dir_field.c_str()));
-            g_m_send_devide = il2cpp::find_method(g_cls_core, sym.send_devide_method.c_str(), 0);
-            g_m_force_move  = il2cpp::find_method(g_cls_core, sym.force_send_move_method.c_str(), 0);
+            g_off_joy_dir          = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, sym.joy_dir_field.c_str()));
+            g_off_last_joy_dir     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "lastJostickDir"));
+            g_off_last_nonzero_dir = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "lastNonZeroJoystickDir"));
+            g_m_send_devide        = il2cpp::find_method(g_cls_core, sym.send_devide_method.c_str(), 0);
+            g_m_force_move         = il2cpp::find_method(g_cls_core, sym.force_send_move_method.c_str(), 0);
         }
     }
     if (!g_cls_touch) {
@@ -123,30 +127,30 @@ void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
                 }
             }
             if (g_off_joy_dir) {
+                auto write_joy = [&](const il2cpp::Vector3& v, bool nonzero) {
+                    il2cpp::write_field(core_inst, g_off_joy_dir, v);
+                    if (g_off_last_joy_dir) il2cpp::write_field(core_inst, g_off_last_joy_dir, v);
+                    if (nonzero && g_off_last_nonzero_dir) il2cpp::write_field(core_inst, g_off_last_nonzero_dir, v);
+                };
                 const float kPi = 3.14159265f;
                 if (g_active_type == MacroType::StayMerge) {
-                    il2cpp::Vector3 zero = {0.0f, 0.0f, 0.0f};
-                    il2cpp::write_field(core_inst, g_off_joy_dir, zero);
+                    write_joy({0.0f, 0.0f, 0.0f}, false);
                 } else if (g_active_type == MacroType::SpinMerge) {
                     float a = g_base_angle + (g_done_steps * (kPi * 0.5f));
-                    il2cpp::Vector3 v = { cosf(a), sinf(a), 0.0f };
-                    il2cpp::write_field(core_inst, g_off_joy_dir, v);
+                    write_joy({ cosf(a), sinf(a), 0.0f }, true);
                 } else if (g_active_type == MacroType::LeanMerge) {
                     // 第 1 发反向后仰，第 2/3 发正向前推回拉合球
                     float a = (g_done_steps == 0) ? (g_base_angle + kPi) : g_base_angle;
-                    il2cpp::Vector3 v = { cosf(a), sinf(a), 0.0f };
-                    il2cpp::write_field(core_inst, g_off_joy_dir, v);
+                    write_joy({ cosf(a), sinf(a), 0.0f }, true);
                 } else if (g_active_type == MacroType::SnakeMerge) {
                     // ±35° 左右交替蛇形摆动
                     float offset = ((g_done_steps & 1) == 0 ? 0.61f : -0.61f);
                     float a = g_base_angle + offset;
-                    il2cpp::Vector3 v = { cosf(a), sinf(a), 0.0f };
-                    il2cpp::write_field(core_inst, g_off_joy_dir, v);
+                    write_joy({ cosf(a), sinf(a), 0.0f }, true);
                 } else if (g_active_type == MacroType::TriangleMerge) {
                     // 120° 三角步进
                     float a = g_base_angle + (g_done_steps * (kPi * 2.0f / 3.0f));
-                    il2cpp::Vector3 v = { cosf(a), sinf(a), 0.0f };
-                    il2cpp::write_field(core_inst, g_off_joy_dir, v);
+                    write_joy({ cosf(a), sinf(a), 0.0f }, true);
                 }
             }
             g_last_step_ms = now_ms;

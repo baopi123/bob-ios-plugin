@@ -31,6 +31,12 @@ void load() {
             g_settings.fav_skins = val;
             continue;
         }
+        if (strncmp(line, "custom_arrow_fx=", 16) == 0) {
+            std::string val(line + 16);
+            while (!val.empty() && (val.back() == '\n' || val.back() == '\r')) val.pop_back();
+            g_settings.custom_arrow_fx = val;
+            continue;
+        }
         char k[64] = {0};
         float fv = 0.0f;
         if (sscanf(line, "%63[^=]=%f", k, &fv) == 2) {
@@ -41,6 +47,7 @@ void load() {
             else if (!strcmp(k, "view_scale"))       g_settings.view_scale = fv;
             else if (!strcmp(k, "desktop_scale"))    g_settings.desktop_scale = fv;
             else if (!strcmp(k, "name_size"))        g_settings.name_size = fv;
+            else if (!strcmp(k, "name_rank"))        g_settings.name_rank = (iv != 0);
             else if (!strcmp(k, "spit_enabled"))     g_settings.spit_enabled = (iv != 0);
             else if (!strcmp(k, "spit_rate"))        g_settings.spit_rate = iv;
             else if (!strcmp(k, "spit_ms"))          g_settings.spit_ms = iv;
@@ -62,11 +69,14 @@ void load() {
             else if (!strcmp(k, "custom_icon_id"))   g_settings.custom_icon_id = iv;
             else if (!strcmp(k, "custom_morph_id"))  g_settings.custom_morph_id = iv;
             else if (!strcmp(k, "custom_team_id"))   g_settings.custom_team_id = iv;
+            else if (!strcmp(k, "custom_audio_id"))  g_settings.custom_audio_id = iv;
             else if (!strcmp(k, "block_update"))     g_settings.block_update = (iv != 0);
             else if (!strcmp(k, "anti_record"))      g_settings.anti_record = (iv != 0);
             else if (!strcmp(k, "fab_match_only"))   g_settings.fab_match_only = (iv != 0);
             else if (!strcmp(k, "unban_voice"))      g_settings.unban_voice = (iv != 0);
             else if (!strcmp(k, "time_scale"))       g_settings.time_scale = fv;
+            else if (!strcmp(k, "target_fps"))       g_settings.target_fps = iv;
+            else if (!strcmp(k, "show_fps_hud"))     g_settings.show_fps_hud = (iv != 0);
             else if (!strcmp(k, "show_fab_spit"))    g_settings.show_fab_spit = (iv != 0);
             else if (!strcmp(k, "show_fab_split16")) g_settings.show_fab_split16 = (iv != 0);
             else if (!strcmp(k, "show_fab_combo"))   g_settings.show_fab_combo = (iv != 0);
@@ -97,6 +107,7 @@ void save() {
     fprintf(fp, "view_scale=%.2f\n",      g_settings.view_scale);
     fprintf(fp, "desktop_scale=%.2f\n",   g_settings.desktop_scale);
     fprintf(fp, "name_size=%.2f\n",       g_settings.name_size);
+    fprintf(fp, "name_rank=%d\n",         g_settings.name_rank ? 1 : 0);
     fprintf(fp, "spit_enabled=%d\n",      g_settings.spit_enabled ? 1 : 0);
     fprintf(fp, "spit_rate=%d\n",         g_settings.spit_rate);
     fprintf(fp, "spit_ms=%d\n",           g_settings.spit_ms);
@@ -118,11 +129,15 @@ void save() {
     fprintf(fp, "custom_icon_id=%d\n",    g_settings.custom_icon_id);
     fprintf(fp, "custom_morph_id=%d\n",   g_settings.custom_morph_id);
     fprintf(fp, "custom_team_id=%d\n",    g_settings.custom_team_id);
+    fprintf(fp, "custom_audio_id=%d\n",   g_settings.custom_audio_id);
+    fprintf(fp, "custom_arrow_fx=%s\n",   g_settings.custom_arrow_fx.c_str());
     fprintf(fp, "block_update=%d\n",      g_settings.block_update ? 1 : 0);
     fprintf(fp, "anti_record=%d\n",       g_settings.anti_record ? 1 : 0);
     fprintf(fp, "fab_match_only=%d\n",    g_settings.fab_match_only ? 1 : 0);
     fprintf(fp, "unban_voice=%d\n",       g_settings.unban_voice ? 1 : 0);
     fprintf(fp, "time_scale=%.2f\n",      g_settings.time_scale);
+    fprintf(fp, "target_fps=%d\n",        g_settings.target_fps);
+    fprintf(fp, "show_fps_hud=%d\n",      g_settings.show_fps_hud ? 1 : 0);
     fprintf(fp, "show_fab_spit=%d\n",     g_settings.show_fab_spit ? 1 : 0);
     fprintf(fp, "show_fab_split16=%d\n",  g_settings.show_fab_split16 ? 1 : 0);
     fprintf(fp, "show_fab_combo=%d\n",    g_settings.show_fab_combo ? 1 : 0);

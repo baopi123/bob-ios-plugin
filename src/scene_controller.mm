@@ -32,6 +32,11 @@ const il2cpp::MethodInfo* g_m_force_move = nullptr;
 il2cpp::Class*            g_cls_time = nullptr;
 const il2cpp::MethodInfo* g_m_set_time_scale = nullptr;
 
+il2cpp::Class*            g_cls_app = nullptr;
+const il2cpp::MethodInfo* g_m_set_target_fps = nullptr;
+il2cpp::Class*            g_cls_quality = nullptr;
+const il2cpp::MethodInfo* g_m_set_vsync = nullptr;
+
 void*    g_last_cam_ptr = nullptr;
 bool     g_has_baseline_cam = false;
 float    g_baseline_div = 0.0f;
@@ -40,6 +45,8 @@ float    g_smooth_div = 0.0f;
 float    g_last_written_div = -1.0f;
 bool     g_was_view_active = false;
 float    g_last_time_scale = 1.0f;
+int      g_last_target_fps = -999;
+uint64_t g_last_fps_keep_ms = 0;
 uint64_t g_last_resolve_ms = 0;
 il2cpp::Vector3 g_prev_joy = {0, 0, 0};
 
@@ -80,6 +87,14 @@ void resolve_symbols_if_needed(uint64_t now_ms) {
     if (!g_cls_time) {
         g_cls_time = il2cpp::find_class("UnityEngine", "Time");
         if (g_cls_time) g_m_set_time_scale = il2cpp::find_method(g_cls_time, "set_timeScale", 1);
+    }
+    if (!g_cls_app) {
+        g_cls_app = il2cpp::find_class("UnityEngine", "Application");
+        if (g_cls_app) g_m_set_target_fps = il2cpp::find_method(g_cls_app, "set_targetFrameRate", 1);
+    }
+    if (!g_cls_quality) {
+        g_cls_quality = il2cpp::find_class("UnityEngine", "QualitySettings");
+        if (g_cls_quality) g_m_set_vsync = il2cpp::find_method(g_cls_quality, "set_vSyncCount", 1);
     }
 
     spit_mod::init_symbols();
@@ -143,18 +158,15 @@ void tick_main_thread(uint64_t now_ms) {
             float cur = 0.0f;
             if (il2cpp::read_field(cam, g_off_view_div, cur)) {
                 bool active = (cfg.view_enabled || cfg.desktop_view);
-                // 检测游戏本帧是否刷新了原生动态视野基准（吃球/分身/合球自然缩放）
-                bool game_updated = (g_last_written_div < 0.0f) || (fabsf(cur - g_last_written_div) > 0.004f);
-                if (game_updated && cur > 0.5f && cur < 35.0f) {
-                    if (!active || !g_has_baseline_cam || fabsf(cur - g_smooth_div) > 0.004f) {
-                        g_baseline_div = cur;
-                        g_has_baseline_cam = true;
-                        g_status.orig_view_div = cur;
-                        if (g_off_view_max_div && g_baseline_max_div <= 0.1f) {
-                            float mv = 0.0f;
-                            if (il2cpp::read_field(cam, g_off_view_max_div, mv) && mv > 0.5f) {
-                                g_baseline_max_div = mv;
-                            }
+                // 仅在视野关闭时记录游戏原生基准，彻底杜绝写回值污染 baseline 导致滚雪球
+                if (!active && !g_was_view_active && cur > 0.5f && cur < 12.0f) {
+                    g_baseline_div = cur;
+                    g_has_baseline_cam = true;
+                    g_status.orig_view_div = cur;
+                    if (g_off_view_max_div && g_baseline_max_div <= 0.1f) {
+                        float mv = 0.0f;
+                        if (il2cpp::read_field(cam, g_off_view_max_div, mv) && mv > 0.5f) {
+                            g_baseline_max_div = mv;
                         }
                     }
                 }
@@ -180,12 +192,12 @@ void tick_main_thread(uint64_t now_ms) {
                         g_status.cur_view_div = cur;
                     }
                 } else {
-                    // 实测校准：2.11 过近、10.4 超出地图；真实区间 3.2(1.0x原生) ~ 5.76(1.8x标杆) ~ 7.2(2.25x全图上限)
+                    // 绝对定标：1.00x=3.00(原生) · 1.80x=5.40(参考标杆) · 2.25x=6.75(全图上限不超边界)
                     float scale = cfg.desktop_view ? cfg.desktop_scale : cfg.view_scale;
                     if (scale < 1.00f) scale = 1.00f;
                     if (scale > 2.25f) scale = 2.25f;
-                    constexpr float kNativeRefDiv  = 3.20f;
-                    constexpr float kFullMapMaxDiv = 7.20f;
+                    constexpr float kNativeRefDiv  = 3.00f;
+                    constexpr float kFullMapMaxDiv = 6.75f;
                     float target = kNativeRefDiv * scale;
                     if (target > kFullMapMaxDiv) target = kFullMapMaxDiv;
                     if (g_off_view_max_div) {
@@ -194,8 +206,8 @@ void tick_main_thread(uint64_t now_ms) {
                             il2cpp::write_field<float>(cam, g_off_view_max_div, target * 1.08f);
                         }
                     }
-                    if (cfg.view_smooth && g_smooth_div > 1.0f && g_smooth_div < 12.0f) {
-                        g_smooth_div += (target - g_smooth_div) * 0.22f;
+                    if (cfg.view_smooth && g_smooth_div > 1.0f && g_smooth_div < 10.0f) {
+                        g_smooth_div += (target - g_smooth_div) * 0.25f;
                     } else {
                         g_smooth_div = target;
                     }
@@ -217,12 +229,28 @@ void tick_main_thread(uint64_t now_ms) {
         if (g_off_unban_voice) il2cpp::write_field<int64_t>(core, g_off_unban_voice, 0);
     }
 
-    // 4. 时间流速
+    // 4. 时间流速 + 高帧率解锁（支持 60/90/120/144 + 每 2s 防游戏切场景重置保活）
     if (g_m_set_time_scale && fabsf(cfg.time_scale - g_last_time_scale) > 0.01f) {
         float ts = cfg.time_scale;
         void* args[1] = { &ts };
         il2cpp::runtime_invoke(g_m_set_time_scale, nullptr, args);
         g_last_time_scale = ts;
+    }
+    if (g_m_set_target_fps) {
+        bool fps_changed = (cfg.target_fps != g_last_target_fps);
+        bool keep_alive  = (cfg.target_fps > 0 && now_ms - g_last_fps_keep_ms >= 2000);
+        if (fps_changed || keep_alive) {
+            if (cfg.target_fps > 0 && g_m_set_vsync) {
+                int32_t vs = 0;
+                void* vargs[1] = { &vs };
+                il2cpp::runtime_invoke(g_m_set_vsync, nullptr, vargs);
+            }
+            int32_t fps_val = (cfg.target_fps > 0) ? cfg.target_fps : -1;
+            void* fargs[1] = { &fps_val };
+            il2cpp::runtime_invoke(g_m_set_target_fps, nullptr, fargs);
+            g_last_target_fps = cfg.target_fps;
+            g_last_fps_keep_ms = now_ms;
+        }
     }
 
     // 5. 摇杆 3 档曲线引擎 + 角度突变强发包

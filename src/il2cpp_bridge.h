@@ -27,6 +27,7 @@ Class* find_class(const char* name_space, const char* class_name);
 Class* object_get_class(void* obj);
 Class* class_get_parent(Class* klass);
 std::string read_string(void* str_obj);
+void* new_string(const char* utf8);
 FieldInfo* find_field(Class* klass, const char* field_name);
 FieldInfo* find_singleton_field(Class* klass);
 const MethodInfo* find_singleton_getter(Class* klass);
@@ -35,10 +36,16 @@ size_t get_field_offset(FieldInfo* field);
 // Enumerate fields of klass (including parents) via il2cpp_class_get_fields
 FieldInfo* next_field(Class* klass, void** iter);
 const char* field_get_name(FieldInfo* field);
+// Resolve singleton instance via static field or getter method
+void* get_singleton(Class* klass);
+// Safely check whether [ptr, ptr+len) is readable via Mach vm_read_overwrite
+bool is_readable_mem(const void* ptr, size_t len);
 // Scan instance/static reference fields of an object to locate a member whose runtime class matches target_cls
 void* find_member_object_by_class(void* obj, Class* target_cls);
 // Scan fields of an object to locate a native IntPtr satisfying a custom predicate
 void* find_native_ptr_field(void* obj, bool (*predicate)(void*));
+// Scan static fields of a class to locate a native IntPtr satisfying a custom predicate
+void* find_static_native_ptr_field(Class* klass, bool (*predicate)(void*));
 const MethodInfo* find_method(Class* klass, const char* method_name, int args_count);
 
 bool get_static_field_value(FieldInfo* field, void* out_val);

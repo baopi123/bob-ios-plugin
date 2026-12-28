@@ -12,6 +12,7 @@ struct Settings {
     float view_scale        = 1.80f;
     float desktop_scale     = 2.25f;
     float name_size         = 1.00f;  // 大视野同步放大球体名字 (1.0~2.5x)
+    bool  name_rank         = false;  // 实时排名显示（球名 #1 前缀 + 局内战况排名小卡）
 
     // 2. 吐球
     bool  spit_enabled      = false;
@@ -41,13 +42,17 @@ struct Settings {
     int   custom_icon_id    = 0;      // PlayerBase.IconID
     int   custom_morph_id   = 0;      // PlayerBase.MorphKeySkinID
     int   custom_team_id    = 0;      // PlayerBase.BallTeamKeySkinID
+    int   custom_audio_id   = 0;      // GameCoreCenter.GetAudioGroup(sound_id)
+    std::string custom_arrow_fx = ""; // ControlPlayer.curBallArrowFx
 
-    // 6. 检测 / 防更新 / 语音 / 系统
+    // 6. 检测 / 防更新 / 语音 / 帧率 / 系统
     bool  block_update      = true;
     bool  anti_record       = false;  // 实时热切换防录屏（无需重启）
     bool  fab_match_only    = false;  // 仅对局显示快捷球
     bool  unban_voice       = false;
     float time_scale        = 1.00f;
+    int   target_fps        = 0;      // 0=原生, 60/90/120/144 解锁帧率
+    bool  show_fps_hud      = false;  // 屏幕实时 FPS 悬浮徽章
 
     // 7. 快捷球显示、大小、透明度与位置持久化（<0 表示默认位置）
     bool  show_fab_spit     = true;

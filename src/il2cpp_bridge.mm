@@ -1,6 +1,7 @@
 #include "il2cpp_bridge.h"
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <cstring>
 
 namespace il2cpp {
@@ -27,6 +28,7 @@ using fn_image_get_class_t         = Class* (*)(const Image*, size_t);
 using fn_class_get_name_t          = const char* (*)(Class*);
 using fn_string_chars_t            = const uint16_t* (*)(void*);
 using fn_string_length_t           = int32_t (*)(void*);
+using fn_string_new_t              = void* (*)(const char*);
 
 void*                      g_uf_handle = nullptr;
 uintptr_t                  g_uf_base = 0;
@@ -51,6 +53,7 @@ fn_image_get_class_t       p_image_get_class = nullptr;
 fn_class_get_name_t        p_class_get_name = nullptr;
 fn_string_chars_t          p_string_chars = nullptr;
 fn_string_length_t         p_string_length = nullptr;
+fn_string_new_t            p_string_new = nullptr;
 bool g_ready = false;
 
 void locate_unity_framework() {
@@ -90,8 +93,11 @@ void* resolve_symbol_with_va(const char* sym_name, uintptr_t fallback_va) {
 void* resolve_uf_symbol(const char* sym_name) {
     if (!sym_name) return nullptr;
     uintptr_t fallback_va = 0;
-    if (strcmp(sym_name, "SendSceneCmd") == 0) fallback_va = 0x27dd08;
-    else if (strcmp(sym_name, "UdpSendOpt") == 0) fallback_va = 0x1c3d408;
+    if (strcmp(sym_name, "SendSceneCmd") == 0)              fallback_va = 0x27dd08;
+    else if (strcmp(sym_name, "UdpSend") == 0)              fallback_va = 0x1c3d178;
+    else if (strcmp(sym_name, "UdpSendOpt") == 0)           fallback_va = 0x1c3d408;
+    else if (strcmp(sym_name, "FeedType") == 0)             fallback_va = 0x1c3dd94;
+    else if (strcmp(sym_name, "SceneMgr_sendFeedCmd") == 0) fallback_va = 0x1c41208;
     return resolve_symbol_with_va(sym_name, fallback_va);
 }
 
@@ -118,6 +124,7 @@ bool init() {
     p_class_get_name        = (fn_class_get_name_t)resolve_symbol_with_va("il2cpp_class_get_name", 0x1711e08);
     p_string_chars          = (fn_string_chars_t)resolve_symbol_with_va("il2cpp_string_chars", 0x1712888);
     p_string_length         = (fn_string_length_t)resolve_symbol_with_va("il2cpp_string_length", 0x1712884);
+    p_string_new            = (fn_string_new_t)resolve_symbol_with_va("il2cpp_string_new", 0x171288c);
 
     if (p_domain_get && p_domain_get_assemblies && p_assembly_get_image &&
         p_class_from_name && p_class_get_field && p_field_get_offset) {
@@ -185,6 +192,11 @@ std::string read_string(void* str_obj) {
         }
     }
     return out;
+}
+
+void* new_string(const char* utf8) {
+    if (!g_ready || !utf8 || !p_string_new) return nullptr;
+    return p_string_new(utf8);
 }
 
 Class* find_class(const char* name_space, const char* class_name) {
@@ -272,6 +284,39 @@ size_t get_field_offset(FieldInfo* field) {
     return p_field_get_offset(field);
 }
 
+bool is_readable_mem(const void* ptr, size_t len) {
+    if (!is_valid_ptr(ptr) || len == 0 || len > 0x4000) return false;
+    uint8_t probe[64];
+    vm_address_t addr = reinterpret_cast<vm_address_t>(ptr);
+    size_t rem = len;
+    while (rem > 0) {
+        vm_size_t chunk = rem > sizeof(probe) ? sizeof(probe) : rem;
+        vm_size_t out_sz = 0;
+        kern_return_t kr = vm_read_overwrite(mach_task_self(), addr, chunk,
+                                             reinterpret_cast<vm_address_t>(probe), &out_sz);
+        if (kr != KERN_SUCCESS || out_sz != chunk) return false;
+        addr += chunk;
+        rem -= chunk;
+    }
+    return true;
+}
+
+void* get_singleton(Class* klass) {
+    if (!g_ready || !klass) return nullptr;
+    void* inst = nullptr;
+    if (FieldInfo* f = find_singleton_field(klass)) {
+        if (field_is_static(f)) {
+            get_static_field_value(f, &inst);
+        }
+    }
+    if (!is_valid_ptr(inst)) {
+        if (const MethodInfo* m = find_singleton_getter(klass)) {
+            inst = runtime_invoke(m, nullptr, nullptr);
+        }
+    }
+    return is_valid_ptr(inst) ? inst : nullptr;
+}
+
 void* find_member_object_by_class(void* obj, Class* target_cls) {
     if (!g_ready || !is_valid_ptr(obj) || !target_cls || !p_class_get_fields || !p_object_get_class) return nullptr;
     Class* cur = p_object_get_class(obj);
@@ -285,10 +330,13 @@ void* find_member_object_by_class(void* obj, Class* target_cls) {
                 size_t off = get_field_offset(f);
                 if (off > 0 && off < 0x2000) read_field(obj, off, val);
             }
-            if (is_valid_ptr(val)) {
-                Class* vc = p_object_get_class(val);
-                if (vc && (vc == target_cls || class_get_parent(vc) == target_cls)) {
-                    return val;
+            if (is_readable_mem(val, 16)) {
+                void* klass_ptr = *reinterpret_cast<void**>(val);
+                if (is_readable_mem(klass_ptr, 16)) {
+                    Class* vc = p_object_get_class(val);
+                    if (vc && (vc == target_cls || class_get_parent(vc) == target_cls)) {
+                        return val;
+                    }
                 }
             }
         }
@@ -313,6 +361,23 @@ void* find_native_ptr_field(void* obj, bool (*predicate)(void*)) {
             if (is_valid_ptr(val) && predicate(val)) {
                 return val;
             }
+        }
+        cur = class_get_parent(cur);
+    }
+    return nullptr;
+}
+
+void* find_static_native_ptr_field(Class* klass, bool (*predicate)(void*)) {
+    if (!g_ready || !klass || !predicate || !p_class_get_fields) return nullptr;
+    Class* cur = klass;
+    for (int depth = 0; depth < 6 && cur; ++depth) {
+        void* iter = nullptr;
+        while (FieldInfo* f = p_class_get_fields(cur, &iter)) {
+            if (!field_is_static(f)) continue;
+            void* buf[2] = {nullptr, nullptr};
+            get_static_field_value(f, buf);
+            if (is_valid_ptr(buf[0]) && predicate(buf[0])) return buf[0];
+            if (is_valid_ptr(buf[1]) && predicate(buf[1])) return buf[1];
         }
         cur = class_get_parent(cur);
     }

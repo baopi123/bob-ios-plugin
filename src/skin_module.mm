@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <mutex>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace skin_mod {
@@ -22,6 +24,7 @@ il2cpp::Class*            g_cls_draw = nullptr;
 il2cpp::FieldInfo*        g_f_atime = nullptr;
 bool                      g_atime_is_static = true;
 size_t                    g_off_atime = 0;
+size_t                    g_off_cur_score = 0;   // DrawCircle.curScore (float)
 
 il2cpp::Class*            g_cls_snay = nullptr;
 il2cpp::FieldInfo*        g_f_radius_ani = nullptr;
@@ -39,6 +42,8 @@ size_t                    g_off_tname = 0;       // ControlPlayerBase.TName
 const il2cpp::MethodInfo* g_m_set_icon = nullptr; // ControlPlayerBase.SetIcon()
 
 il2cpp::Class*            g_cls_player = nullptr;
+size_t                    g_off_player_name = 0; // PlayerBase.Name (string)
+size_t                    g_off_player_ori  = 0; // PlayerBase.OriName (string)
 size_t                    g_off_icon_id = 0;     // PlayerBase.IconID
 size_t                    g_off_morph_id = 0;    // PlayerBase.MorphKeySkinID
 size_t                    g_off_team_id = 0;     // PlayerBase.BallTeamKeySkinID
@@ -57,14 +62,27 @@ size_t             g_off_self_tf = 0;     // LeLable.SelfTF
 il2cpp::Class*     g_cls_tf = nullptr;
 const il2cpp::MethodInfo* g_m_set_local_scale = nullptr;
 
-// ShopConfig catalog reflection
-il2cpp::Class*     g_cls_shop_cfg = nullptr;
-il2cpp::FieldInfo* g_f_equip_dict = nullptr;
-il2cpp::Class*     g_cls_shop_base = nullptr;
-size_t             g_off_shop_id = 0;
-size_t             g_off_shop_type = 0;
-size_t             g_off_shop_icon = 0;
+// ShopConfig & RareSkinConfig catalog reflection
+il2cpp::Class*            g_cls_shop_cfg = nullptr;
+il2cpp::FieldInfo*        g_f_equip_dict = nullptr;
+const il2cpp::MethodInfo* g_m_get_sounds = nullptr; // ShopConfig.get_sounds() -> int32
+il2cpp::Class*            g_cls_shop_base = nullptr;
+size_t                    g_off_shop_id = 0;
+size_t                    g_off_shop_type = 0;
+size_t                    g_off_shop_icon = 0;
 const il2cpp::MethodInfo* g_m_shop_name = nullptr;
+
+// RareSkinConfig (Arrow FX) & ControlPlayer arrow refresh
+il2cpp::Class*            g_cls_rare_skin = nullptr;
+il2cpp::FieldInfo*        g_f_rare_dict = nullptr;
+size_t                    g_off_rare_id = 0;
+size_t                    g_off_rare_arrow = 0;     // RareSkinConfig.ballArrowFx
+il2cpp::Class*            g_cls_ctrl_pl = nullptr;  // ControlPlayer
+size_t                    g_off_cur_arrow = 0;      // ControlPlayer.curBallArrowFx
+const il2cpp::MethodInfo* g_m_reshow_arrow = nullptr; // ControlPlayer.ReShowArrow(bool)
+
+// Audio pack switch (GameCoreCenter.GetAudioGroup)
+const il2cpp::MethodInfo* g_m_get_audio_group = nullptr;
 
 bool  g_has_orig_atime = false;
 float g_orig_atime = 0.0f;
@@ -74,6 +92,9 @@ float g_orig_snay = 0.0f;
 int   g_last_applied_icon = -1;
 int   g_last_applied_morph = -1;
 int   g_last_applied_team = -1;
+int   g_last_applied_audio = -1;
+std::string g_last_applied_arrow;
+std::unordered_set<void*> g_arrow_applied_balls;
 int   g_last_skinless = -1;
 bool  g_force_refresh_all = false;
 bool  g_force_refresh_self = false;
@@ -82,6 +103,13 @@ uint32_t g_frame_div = 0;
 
 std::vector<SkinEntry> g_catalog;
 int g_selected_equip_type = -1;
+
+// Live rank state (name_rank)
+std::mutex g_rank_mtx;
+std::vector<RankEntry> g_live_ranks;
+std::unordered_map<uint64_t, std::string> g_orig_names;
+std::unordered_map<uint64_t, int> g_applied_ranks;
+bool g_was_rank_on = false;
 
 // Write ResManager.IsDisableGameSkin supporting both static and singleton-instance layouts
 bool write_disable_skin_raw(bool enabled) {
@@ -127,19 +155,79 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, boo
                          cfg.custom_morph_id != g_last_applied_morph ||
                          cfg.custom_team_id != g_last_applied_team);
 
+    struct PlayerAgg {
+        uint64_t    pid = 0;
+        void*       player = nullptr;
+        float       score = 0.0f;
+        int         balls = 0;
+        std::string orig_name;
+    };
+    bool want_rank = cfg.name_rank;
+    bool restore_rank = (!want_rank && g_was_rank_on);
+    std::unordered_map<uint64_t, PlayerAgg> agg_map;
+    if (want_rank || restore_rank) agg_map.reserve(32);
+
     for (int32_t i = 0; i < count; ++i) {
         void* ball = nullptr;
         if (!il2cpp::read_field(items_arr, 0x20 + (size_t)i * 8, ball) || !il2cpp::is_valid_ptr(ball)) continue;
 
         uint64_t pid = 0;
-        bool is_self = (g_off_ctrl_pid && self_pid64 != 0 &&
-                        il2cpp::read_field(ball, g_off_ctrl_pid, pid) && pid == self_pid64);
+        bool has_pid = (g_off_ctrl_pid && il2cpp::read_field(ball, g_off_ctrl_pid, pid) && pid != 0);
+        bool is_self = (has_pid && self_pid64 != 0 && pid == self_pid64);
 
-        // Per-ball DrawCircle.ATime merge speed if ATime is an instance field
-        if (!g_atime_is_static && g_off_ctrl_dc && g_off_atime && cfg.merge_anim > 0.005f && cfg.merge_anim < 0.145f) {
-            void* dc = nullptr;
-            if (il2cpp::read_field(ball, g_off_ctrl_dc, dc) && il2cpp::is_valid_ptr(dc)) {
-                il2cpp::write_field<float>(dc, g_off_atime, cfg.merge_anim);
+        // Per-ball DrawCircle score & merge speed
+        void* dc = nullptr;
+        if (g_off_ctrl_dc) {
+            il2cpp::read_field(ball, g_off_ctrl_dc, dc);
+            if (!il2cpp::is_valid_ptr(dc)) dc = nullptr;
+        }
+        if (dc && !g_atime_is_static && g_off_atime && cfg.merge_anim > 0.005f && cfg.merge_anim < 0.145f) {
+            il2cpp::write_field<float>(dc, g_off_atime, cfg.merge_anim);
+        }
+
+        // Aggregate player total score & original name for name_rank
+        if ((want_rank || restore_rank) && has_pid && g_off_ctrl_player) {
+            void* player = nullptr;
+            if (il2cpp::read_field(ball, g_off_ctrl_player, player) && il2cpp::is_valid_ptr(player)) {
+                auto& pa = agg_map[pid];
+                pa.pid = pid;
+                pa.player = player;
+                pa.balls++;
+                if (dc && g_off_cur_score) {
+                    float sc = 0.0f;
+                    if (il2cpp::read_field(dc, g_off_cur_score, sc) && sc > 0.0f && sc < 1e9f) {
+                        pa.score += sc;
+                    }
+                }
+                if (pa.orig_name.empty()) {
+                    auto it = g_orig_names.find(pid);
+                    if (it != g_orig_names.end()) {
+                        pa.orig_name = it->second;
+                    } else {
+                        std::string nm;
+                        if (g_off_player_ori) {
+                            void* so = nullptr;
+                            if (il2cpp::read_field(player, g_off_player_ori, so) && il2cpp::is_valid_ptr(so)) {
+                                nm = il2cpp::read_string(so);
+                            }
+                        }
+                        if (nm.empty() && g_off_player_name) {
+                            void* so = nullptr;
+                            if (il2cpp::read_field(player, g_off_player_name, so) && il2cpp::is_valid_ptr(so)) {
+                                nm = il2cpp::read_string(so);
+                            }
+                        }
+                        // Strip any leftover [#N] prefix if present
+                        if (nm.size() > 4 && nm[0] == '[' && nm[1] == '#') {
+                            size_t rb = nm.find("] ");
+                            if (rb != std::string::npos && rb < 8) nm = nm.substr(rb + 2);
+                        }
+                        if (!nm.empty()) {
+                            g_orig_names[pid] = nm;
+                            pa.orig_name = nm;
+                        }
+                    }
+                }
             }
         }
 
@@ -154,14 +242,38 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, boo
             void* player = nullptr;
             if (il2cpp::read_field(ball, g_off_ctrl_player, player) && il2cpp::is_valid_ptr(player)) {
                 if (cfg.custom_icon_id > 0 && g_off_icon_id) {
-                    il2cpp::write_field<int32_t>(player, g_off_icon_id, cfg.custom_icon_id);
-                    if (g_selected_equip_type == 2)      overwrite_int_list_head(player, g_off_baozi_list, cfg.custom_icon_id);
-                    else if (g_selected_equip_type == 3) overwrite_int_list_head(player, g_off_yinhen_list, cfg.custom_icon_id);
-                    else if (g_selected_equip_type == 5) overwrite_int_list_head(player, g_off_key_list, cfg.custom_icon_id);
-                    else if (g_selected_equip_type == 7 || g_selected_equip_type == 8 || g_selected_equip_type == 9) {
-                        overwrite_int_list_head(player, g_off_peishi_list, cfg.custom_icon_id);
-                    } else if (g_selected_equip_type == 1 || g_selected_equip_type == 4 || g_selected_equip_type == 6) {
-                        overwrite_int_list_head(player, g_off_wuqi_list, cfg.custom_icon_id);
+                    // 按 iOS 19.6.4 shopconfig.unity3d 实证 EquipType 精准写入对应 PlayerBase 槽位
+                    switch (g_selected_equip_type) {
+                        case 3:  // 孢子
+                            overwrite_int_list_head(player, g_off_baozi_list, cfg.custom_icon_id);
+                            break;
+                        case 4:  // 残影
+                        case 63: // 印痕
+                            overwrite_int_list_head(player, g_off_yinhen_list, cfg.custom_icon_id);
+                            break;
+                        case 61: // 头饰
+                        case 62: // 腰饰
+                            overwrite_int_list_head(player, g_off_peishi_list, cfg.custom_icon_id);
+                            break;
+                        case 69: // 魔灵武器
+                            overwrite_int_list_head(player, g_off_wuqi_list, cfg.custom_icon_id);
+                            break;
+                        case 11: // 关键词
+                        case 80: // 极品关键词
+                            il2cpp::write_field<int32_t>(player, g_off_icon_id, cfg.custom_icon_id);
+                            overwrite_int_list_head(player, g_off_key_list, cfg.custom_icon_id);
+                            break;
+                        case 66: // 魔灵
+                            il2cpp::write_field<int32_t>(player, g_off_icon_id, cfg.custom_icon_id);
+                            if (g_off_morph_id) il2cpp::write_field<int32_t>(player, g_off_morph_id, cfg.custom_icon_id);
+                            break;
+                        case 208: // 团战关键词
+                            il2cpp::write_field<int32_t>(player, g_off_icon_id, cfg.custom_icon_id);
+                            if (g_off_team_id) il2cpp::write_field<int32_t>(player, g_off_team_id, cfg.custom_icon_id);
+                            break;
+                        default: // 2=光环, 6=圣衣, 13=经典球皮 及手动 ID
+                            il2cpp::write_field<int32_t>(player, g_off_icon_id, cfg.custom_icon_id);
+                            break;
                     }
                 }
                 if (cfg.custom_morph_id > 0 && g_off_morph_id) {
@@ -174,6 +286,22 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, boo
                     if (want_skinless) write_disable_skin_raw(false);
                     il2cpp::runtime_invoke(g_m_set_icon, ball, nullptr);
                     if (want_skinless) write_disable_skin_raw(true);
+                }
+            }
+            // 1.5 Real-time Arrow FX override (ControlPlayer.curBallArrowFx + ReShowArrow)
+            if (!cfg.custom_arrow_fx.empty() && g_off_cur_arrow && g_m_reshow_arrow) {
+                if (cfg.custom_arrow_fx != g_last_applied_arrow) {
+                    g_arrow_applied_balls.clear();
+                    g_last_applied_arrow = cfg.custom_arrow_fx;
+                }
+                if (g_arrow_applied_balls.find(ball) == g_arrow_applied_balls.end()) {
+                    if (void* fx_str = il2cpp::new_string(cfg.custom_arrow_fx.c_str())) {
+                        il2cpp::write_field<void*>(ball, g_off_cur_arrow, fx_str);
+                        uint8_t show_flag = 1;
+                        void* args[1] = { &show_flag };
+                        il2cpp::runtime_invoke(g_m_reshow_arrow, ball, args);
+                        g_arrow_applied_balls.insert(ball);
+                    }
                 }
             }
         }
@@ -198,6 +326,57 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, boo
         g_last_applied_morph = cfg.custom_morph_id;
         g_last_applied_team  = cfg.custom_team_id;
         g_force_refresh_self = false;
+    }
+
+    // 3. Real-time name ranking ([ #1 ] prefix on PlayerBase.Name + live Top 8 snapshot)
+    if (want_rank && !agg_map.empty()) {
+        std::vector<PlayerAgg*> ranked;
+        ranked.reserve(agg_map.size());
+        for (auto& kv : agg_map) ranked.push_back(&kv.second);
+        std::sort(ranked.begin(), ranked.end(), [](const PlayerAgg* a, const PlayerAgg* b) {
+            if (a->score != b->score) return a->score > b->score;
+            return a->balls > b->balls;
+        });
+
+        std::vector<RankEntry> snap;
+        snap.reserve(ranked.size() < 8 ? ranked.size() : 8);
+        for (size_t idx = 0; idx < ranked.size(); ++idx) {
+            PlayerAgg* pa = ranked[idx];
+            int rank_num = (int)idx + 1;
+            if (snap.size() < 8) {
+                snap.push_back({pa->pid, rank_num, pa->balls, pa->score, (pa->pid == self_pid64), pa->orig_name});
+            }
+            if (g_off_player_name && il2cpp::is_valid_ptr(pa->player) && !pa->orig_name.empty()) {
+                auto it = g_applied_ranks.find(pa->pid);
+                if (it == g_applied_ranks.end() || it->second != rank_num) {
+                    std::string tagged = "[#" + std::to_string(rank_num) + "] " + pa->orig_name;
+                    if (void* ns = il2cpp::new_string(tagged.c_str())) {
+                        il2cpp::write_field<void*>(pa->player, g_off_player_name, ns);
+                        g_applied_ranks[pa->pid] = rank_num;
+                    }
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_rank_mtx);
+            g_live_ranks = std::move(snap);
+        }
+        g_was_rank_on = true;
+    } else if (restore_rank) {
+        for (auto& kv : agg_map) {
+            const auto& pa = kv.second;
+            if (g_off_player_name && il2cpp::is_valid_ptr(pa.player) && !pa.orig_name.empty()) {
+                if (void* ns = il2cpp::new_string(pa.orig_name.c_str())) {
+                    il2cpp::write_field<void*>(pa.player, g_off_player_name, ns);
+                }
+            }
+        }
+        g_applied_ranks.clear();
+        {
+            std::lock_guard<std::mutex> lk(g_rank_mtx);
+            g_live_ranks.clear();
+        }
+        g_was_rank_on = false;
     }
 }
 } // namespace
@@ -224,6 +403,7 @@ void init_symbols() {
                 g_atime_is_static = il2cpp::field_is_static(g_f_atime);
                 g_off_atime       = il2cpp::get_field_offset(g_f_atime);
             }
+            g_off_cur_score = il2cpp::get_field_offset(il2cpp::find_field(g_cls_draw, "curScore"));
         }
     }
     if (!g_cls_snay) {
@@ -232,7 +412,10 @@ void init_symbols() {
     }
     if (!g_cls_core) {
         g_cls_core = il2cpp::find_class("", sym.core_center_class.c_str());
-        if (g_cls_core) g_off_ball_list = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "BallUpdateList"));
+        if (g_cls_core) {
+            g_off_ball_list     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "BallUpdateList"));
+            g_m_get_audio_group = il2cpp::find_method(g_cls_core, "GetAudioGroup", 1);
+        }
     }
     if (!g_cls_ctrl) {
         g_cls_ctrl = il2cpp::find_class("", "ControlBase");
@@ -252,6 +435,8 @@ void init_symbols() {
     if (!g_cls_player) {
         g_cls_player = il2cpp::find_class("", "PlayerBase");
         if (g_cls_player) {
+            g_off_player_name = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "Name"));
+            g_off_player_ori  = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "OriName"));
             g_off_icon_id     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "IconID"));
             g_off_morph_id    = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "MorphKeySkinID"));
             g_off_team_id     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_player, "BallTeamKeySkinID"));
@@ -278,6 +463,22 @@ void init_symbols() {
         g_cls_shop_cfg = il2cpp::find_class("Config.ConfigObj", "ShopConfig");
         if (g_cls_shop_cfg) {
             g_f_equip_dict = il2cpp::find_field(g_cls_shop_cfg, "EquipmentDictionary");
+            g_m_get_sounds = il2cpp::find_method(g_cls_shop_cfg, "get_sounds", 0);
+        }
+    }
+    if (!g_cls_rare_skin) {
+        g_cls_rare_skin = il2cpp::find_class("Config.ConfigObj", "RareSkinConfig");
+        if (g_cls_rare_skin) {
+            g_f_rare_dict    = il2cpp::find_field(g_cls_rare_skin, "Dictionary");
+            g_off_rare_id    = il2cpp::get_field_offset(il2cpp::find_field(g_cls_rare_skin, "id"));
+            g_off_rare_arrow = il2cpp::get_field_offset(il2cpp::find_field(g_cls_rare_skin, "ballArrowFx"));
+        }
+    }
+    if (!g_cls_ctrl_pl) {
+        g_cls_ctrl_pl = il2cpp::find_class("", "ControlPlayer");
+        if (g_cls_ctrl_pl) {
+            g_off_cur_arrow  = il2cpp::get_field_offset(il2cpp::find_field(g_cls_ctrl_pl, "curBallArrowFx"));
+            g_m_reshow_arrow = il2cpp::find_method(g_cls_ctrl_pl, "ReShowArrow", 1);
         }
     }
     if (!g_cls_shop_base) {
@@ -307,7 +508,9 @@ void apply_skinless(bool enabled) {
 void restore_default() {
     g_last_skinless = -1;
     apply_skinless(false);
-    g_last_applied_icon = g_last_applied_morph = g_last_applied_team = -1;
+    g_last_applied_icon = g_last_applied_morph = g_last_applied_team = g_last_applied_audio = -1;
+    g_last_applied_arrow.clear();
+    g_arrow_applied_balls.clear();
     g_selected_equip_type = -1;
     g_force_refresh_all = true;
     if (g_f_atime && g_atime_is_static && g_has_orig_atime) {
@@ -406,8 +609,40 @@ bool refresh_catalog() {
         if (seen_ids.count(sid)) continue;
         if (g_off_shop_type) il2cpp::read_field(val, g_off_shop_type, etype);
 
-        // 严格过滤非皮肤道具（config.unity3d 实证：0=宝箱、1=材料道具、>=15=钥匙/礼包/头像框/气泡/彩豆人）
-        if (etype < 2 || etype > 14) continue;
+        // 严格按 iOS 19.6.4 shopconfig.unity3d 实证的 13 个真实球体穿戴皮肤 EquipType 白名单过滤
+        // 彻底剔除 0=假道具, 1=彩豆/棒棒糖, 5=表情, 7=碎片, 8=魔盒, 10=入场券, 12=宝箱, 14=礼物等全部非皮肤道具
+        auto is_wearable_skin_type = [](int32_t t) -> bool {
+            switch (t) {
+                case 2:   // 光环 (B*)
+                case 3:   // 孢子 (bz_sf*)
+                case 4:   // 残影 (TW_*)
+                case 6:   // 圣衣 (guluguluLV*)
+                case 11:  // 关键词 (PiFu_*_LV3)
+                case 13:  // 经典球皮 (PiFu_*i)
+                case 61:  // 头饰 (SYTS_*)
+                case 62:  // 腰饰 (SYH_*)
+                case 63:  // 印痕 (SYYH_*)
+                case 66:  // 魔灵 (MoLing_*)
+                case 69:  // 魔灵武器 (MoLing_WuQi_*)
+                case 80:  // 极品关键词 (keyskin_*)
+                case 123: // 局内音效包 (yxb_*, 需 get_sounds > 0)
+                case 208: // 团战关键词 (PiFu_*_LV3)
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        if (!is_wearable_skin_type(etype)) continue;
+
+        int aux_int = 0;
+        if (etype == 123) {
+            if (!g_m_get_sounds) continue;
+            void* boxed = il2cpp::runtime_invoke(g_m_get_sounds, val, nullptr);
+            if (!il2cpp::is_valid_ptr(boxed)) continue;
+            int32_t snd_id = 0;
+            if (!il2cpp::read_field(boxed, 0x10, snd_id) || snd_id <= 0) continue;
+            aux_int = snd_id;
+        }
 
         // 二次按 Icon 前缀过滤任何混入的道具/宝箱/头像框
         if (g_off_shop_icon) {
@@ -433,7 +668,63 @@ bool refresh_catalog() {
         if (sname.empty()) continue;
 
         seen_ids.insert(sid);
-        loaded.push_back({sid, etype, std::move(sname)});
+        loaded.push_back({sid, etype, std::move(sname), aux_int, ""});
+    }
+
+    // Also load RareSkinConfig.Dictionary arrow FX entries into virtual category 901 ("炫彩箭头")
+    if (g_f_rare_dict && g_cls_rare_skin && g_off_rare_arrow) {
+        void* rdict = nullptr;
+        if (il2cpp::get_static_field_value(g_f_rare_dict, &rdict) && il2cpp::is_valid_ptr(rdict)) {
+            il2cpp::Class* rdc = il2cpp::object_get_class(rdict);
+            il2cpp::FieldInfo* rf_ent = rdc ? il2cpp::find_field(rdc, "_entries") : nullptr;
+            if (!rf_ent && rdc) rf_ent = il2cpp::find_field(rdc, "entries");
+            il2cpp::FieldInfo* rf_cnt = rdc ? il2cpp::find_field(rdc, "_count") : nullptr;
+            if (!rf_cnt && rdc) rf_cnt = il2cpp::find_field(rdc, "count");
+            void* r_arr = nullptr;
+            int32_t r_cnt = 0;
+            uint32_t r_len = 0;
+            if (rf_ent && rf_cnt &&
+                il2cpp::read_field(rdict, il2cpp::get_field_offset(rf_ent), r_arr) && il2cpp::is_valid_ptr(r_arr) &&
+                il2cpp::read_field(rdict, il2cpp::get_field_offset(rf_cnt), r_cnt) && r_cnt > 0 &&
+                il2cpp::read_field(r_arr, 0x18, r_len) && r_len > 0) {
+                uint32_t r_lim = (uint32_t)r_cnt < r_len ? (uint32_t)r_cnt : r_len;
+                if (r_lim > 4000) r_lim = 4000;
+                size_t rs = 0, rv = 0;
+                for (const auto& lay : kLayouts) {
+                    int h = 0;
+                    for (uint32_t i = 0; i < (r_lim < 30 ? r_lim : 30); ++i) {
+                        void* v = nullptr;
+                        if (il2cpp::read_field(r_arr, 0x20 + (size_t)i * lay.stride + lay.val_off, v) &&
+                            il2cpp::is_readable_mem(v, 16) && il2cpp::object_get_class(v) == g_cls_rare_skin) {
+                            if (++h >= 2) break;
+                        }
+                    }
+                    if (h >= 2) { rs = lay.stride; rv = lay.val_off; break; }
+                }
+                if (rs > 0) {
+                    std::unordered_map<int, std::string> id_to_name;
+                    for (const auto& e : loaded) id_to_name[e.id] = e.name;
+                    std::unordered_set<std::string> seen_fx;
+                    for (uint32_t i = 0; i < r_lim; ++i) {
+                        int32_t hc = -1;
+                        if (!il2cpp::read_field(r_arr, 0x20 + (size_t)i * rs, hc) || hc < 0) continue;
+                        void* v = nullptr;
+                        if (!il2cpp::read_field(r_arr, 0x20 + (size_t)i * rs + rv, v) || !il2cpp::is_valid_ptr(v)) continue;
+                        if (il2cpp::object_get_class(v) != g_cls_rare_skin) continue;
+                        void* fx_obj = nullptr;
+                        if (!il2cpp::read_field(v, g_off_rare_arrow, fx_obj) || !il2cpp::is_valid_ptr(fx_obj)) continue;
+                        std::string fx = il2cpp::read_string(fx_obj);
+                        if (fx.empty() || seen_fx.count(fx)) continue;
+                        seen_fx.insert(fx);
+                        int32_t rid = 0;
+                        if (g_off_rare_id) il2cpp::read_field(v, g_off_rare_id, rid);
+                        auto nit = id_to_name.find(rid);
+                        std::string title = (nit != id_to_name.end()) ? ("箭头·" + nit->second) : ("箭头·" + fx);
+                        loaded.push_back({rid > 0 ? rid : (int)(900000 + seen_fx.size()), 901, std::move(title), 0, std::move(fx)});
+                    }
+                }
+            }
+        }
     }
 
     if (loaded.empty()) return false;
@@ -455,20 +746,22 @@ std::vector<int> get_categories() {
 
 std::string category_name(int equip_type) {
     switch (equip_type) {
-        case 2:  return "光环";
-        case 3:  return "孢子";
-        case 4:  return "圣衣";
-        case 5:  return "炫光";
-        case 6:  return "残影";
-        case 7:  return "头饰";
-        case 8:  return "腰饰";
-        case 9:  return "穿戴";
-        case 10: return "吞噬";
-        case 11: return "关键词";
-        case 12: return "多形态";
-        case 13: return "团战皮肤";
-        case 14: return "特效皮肤";
-        default: return "皮肤" + std::to_string(equip_type);
+        case 2:   return "光环";
+        case 3:   return "孢子";
+        case 4:   return "残影";
+        case 6:   return "圣衣";
+        case 11:  return "关键词";
+        case 13:  return "经典球皮";
+        case 61:  return "头饰";
+        case 62:  return "腰饰";
+        case 63:  return "印痕";
+        case 66:  return "魔灵";
+        case 69:  return "魔灵武器";
+        case 80:  return "极品关键词";
+        case 123: return "音效包";
+        case 208: return "团战皮肤";
+        case 901: return "炫彩箭头";
+        default:  return "皮肤" + std::to_string(equip_type);
     }
 }
 
@@ -476,11 +769,37 @@ void select_skin(int id, int equip_type) {
     auto& cfg = bob_cfg::get();
     // 保留用户的去皮设置（去皮敌方 + 美化自身完美共存！）
     cfg.skin_override = true;
+    if (equip_type == 123) {
+        // 音效包：提取 aux_int (ShopConfig.get_sounds) -> GameCoreCenter.GetAudioGroup(sound_id)
+        for (const auto& e : g_catalog) {
+            if (e.id == id && e.equip_type == 123 && e.aux_int > 0) {
+                cfg.custom_audio_id = e.aux_int;
+                g_last_applied_audio = -1;
+                break;
+            }
+        }
+        bob_cfg::save();
+        return;
+    }
+    if (equip_type == 901) {
+        // 炫彩箭头：提取 aux_str (RareSkinConfig.ballArrowFx) -> ControlPlayer.curBallArrowFx + ReShowArrow
+        for (const auto& e : g_catalog) {
+            if (e.id == id && e.equip_type == 901 && !e.aux_str.empty()) {
+                cfg.custom_arrow_fx = e.aux_str;
+                g_last_applied_arrow.clear();
+                g_arrow_applied_balls.clear();
+                break;
+            }
+        }
+        g_force_refresh_self = true;
+        bob_cfg::save();
+        return;
+    }
     g_selected_equip_type = equip_type;
     cfg.custom_icon_id = id;
-    if (equip_type == 12) {
+    if (equip_type == 66) {
         cfg.custom_morph_id = id;
-    } else if (equip_type == 11) {
+    } else if (equip_type == 208) {
         cfg.custom_team_id = id;
     }
     g_force_refresh_self = true;
@@ -549,7 +868,31 @@ bool pick_random_skin(int cat_filter, SkinEntry* out_picked) {
     return true;
 }
 
+std::vector<RankEntry> get_live_ranks() {
+    std::lock_guard<std::mutex> lk(g_rank_mtx);
+    return g_live_ranks;
+}
+
 void tick_apply(bool in_match, void* core_inst, uint64_t self_pid64) {
+    if (!in_match && !g_orig_names.empty()) {
+        g_orig_names.clear();
+        g_applied_ranks.clear();
+        g_arrow_applied_balls.clear();
+        g_last_applied_audio = -1;
+        std::lock_guard<std::mutex> lk(g_rank_mtx);
+        g_live_ranks.clear();
+        g_was_rank_on = false;
+    }
+    // 实时应用局内音效包（GameCoreCenter.GetAudioGroup(sound_id)）
+    if (in_match && il2cpp::is_valid_ptr(core_inst) && g_m_get_audio_group) {
+        int want_audio = bob_cfg::get().skin_override ? bob_cfg::get().custom_audio_id : 0;
+        if (want_audio > 0 && want_audio != g_last_applied_audio) {
+            int32_t sid = want_audio;
+            void* args[1] = { &sid };
+            il2cpp::runtime_invoke(g_m_get_audio_group, core_inst, args);
+            g_last_applied_audio = want_audio;
+        }
+    }
     // 进入游戏就绪后静默预载皮肤库一次，点开皮肤列表零等待
     if (!g_auto_preload_tried && g_f_equip_dict && ((g_frame_div & 0x3f) == 0)) {
         if (refresh_catalog()) {
@@ -592,10 +935,11 @@ void tick_apply(bool in_match, void* core_inst, uint64_t self_pid64) {
     bool need_now = g_force_refresh_all || g_force_refresh_self;
     if (in_match && (need_now || ((++g_frame_div % 6) == 0))) {
         bool do_skin = cfg.skin_override &&
-                       (cfg.custom_icon_id > 0 || cfg.custom_morph_id > 0 || cfg.custom_team_id > 0);
+                       (cfg.custom_icon_id > 0 || cfg.custom_morph_id > 0 || cfg.custom_team_id > 0 || !cfg.custom_arrow_fx.empty());
         bool do_name = (cfg.name_size > 1.02f || cfg.name_size < 0.98f);
+        bool do_rank = (cfg.name_rank || g_was_rank_on);
         bool do_inst_atime = (!g_atime_is_static && g_off_ctrl_dc && g_off_atime && cfg.merge_anim < 0.145f);
-        if (g_force_refresh_all || do_skin || do_name || do_inst_atime) {
+        if (g_force_refresh_all || do_skin || do_name || do_rank || do_inst_atime) {
             bool refresh_all = g_force_refresh_all;
             g_force_refresh_all = false;
             iterate_balls(core_inst, self_pid64, want_skinless, do_skin, do_name, cfg.name_size, refresh_all);

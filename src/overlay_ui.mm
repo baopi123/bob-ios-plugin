@@ -92,6 +92,9 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 @interface BobOverlayController : NSObject <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate> {
     std::vector<skin_mod::SkinEntry> _filteredSkins;
     int _selectedSkinCat;
+    CFTimeInterval _fpsLastTs;
+    int _fpsFrames;
+    float _curFps;
 }
 @property (nonatomic, strong) BobPassThroughWindow *overlayWindow;
 @property (nonatomic, strong) BobAntiRecordField *antiRecordField;
@@ -103,6 +106,9 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 @property (nonatomic, strong) UIButton *comboFab;
 @property (nonatomic, strong) UIView *joyHudBg;
 @property (nonatomic, strong) UIView *joyHudDot;
+@property (nonatomic, strong) UIView *rankHudView;
+@property (nonatomic, strong) UILabel *rankHudLabel;
+@property (nonatomic, strong) UILabel *fpsHudLabel;
 @property (nonatomic, strong) UIView *panelView;
 @property (nonatomic, strong) UISegmentedControl *tabControl;
 @property (nonatomic, strong) UIScrollView *contentScroll;
@@ -360,6 +366,40 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.joyHudBg addSubview:self.joyHudDot];
     [host addSubview:self.joyHudBg];
 
+    // 2.6 局内实时排名悬浮小卡（name_rank 开启且在对局中显示，可拖动，防录屏同步隐身）
+    self.rankHudView = [[UIView alloc] initWithFrame:CGRectMake(vw - 186, 46, 174, 118)];
+    self.rankHudView.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.56];
+    self.rankHudView.layer.cornerRadius = 10;
+    self.rankHudView.layer.borderWidth = 0.8;
+    self.rankHudView.layer.borderColor = [[UIColor systemTealColor] colorWithAlphaComponent:0.65].CGColor;
+    self.rankHudView.hidden = YES;
+    UIPanGestureRecognizer *rankPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleRankHudDrag:)];
+    [self.rankHudView addGestureRecognizer:rankPan];
+    self.rankHudLabel = [[UILabel alloc] initWithFrame:CGRectMake(8, 5, 158, 108)];
+    self.rankHudLabel.numberOfLines = 0;
+    self.rankHudLabel.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightMedium];
+    self.rankHudLabel.textColor = [UIColor whiteColor];
+    self.rankHudLabel.text = @"视野战况排名\n等待对局数据...";
+    [self.rankHudView addSubview:self.rankHudLabel];
+    [host addSubview:self.rankHudView];
+
+    // 2.7 实时帧数 FPS 悬浮徽章（可拖动，防录屏同步隐身）
+    self.fpsHudLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 14, 76, 22)];
+    self.fpsHudLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.58];
+    self.fpsHudLabel.layer.cornerRadius = 8;
+    self.fpsHudLabel.layer.masksToBounds = YES;
+    self.fpsHudLabel.layer.borderWidth = 0.8;
+    self.fpsHudLabel.layer.borderColor = [[UIColor systemGreenColor] colorWithAlphaComponent:0.7].CGColor;
+    self.fpsHudLabel.textAlignment = NSTextAlignmentCenter;
+    self.fpsHudLabel.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightBold];
+    self.fpsHudLabel.textColor = [UIColor systemGreenColor];
+    self.fpsHudLabel.text = @"FPS --";
+    self.fpsHudLabel.userInteractionEnabled = YES;
+    self.fpsHudLabel.hidden = !bob_cfg::get().show_fps_hud;
+    UIPanGestureRecognizer *fpsPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleRankHudDrag:)];
+    [self.fpsHudLabel addGestureRecognizer:fpsPan];
+    [host addSubview:self.fpsHudLabel];
+
     // 3. 毛玻璃 5-Tab 主悬浮窗 (380x316 横屏黄金比例)
     CGFloat pw = 380, ph = 316;
     self.panelView = [[UIView alloc] initWithFrame:CGRectMake((vw - pw) / 2.0, (vh - ph) / 2.0, pw, ph)];
@@ -381,7 +421,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.panelView addSubview:header];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 280, 22)];
-    title.text = @"Bob iOS Ultra v3.1 Pro (19.6.4+)";
+    title.text = @"Bob iOS Ultra v3.2 Pro (19.6.4+)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:14];
     [header addSubview:title];
@@ -423,19 +463,53 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [host addSubview:self.panelView];
 
     // 注册白名单交互视图（面板优先于悬浮球，其余一切空白穿透给游戏）
-    self.antiRecordField.interactiveViews = @[self.panelView, self.mainFab, self.spitFab, self.split16Fab, self.comboFab];
+    self.antiRecordField.interactiveViews = @[self.panelView, self.mainFab, self.spitFab, self.split16Fab, self.comboFab, self.rankHudView, self.fpsHudLabel];
 
     [self rebuildTabContent];
     [self updateFabVisibility:NO];
 
-    // 4. Main-thread CADisplayLink
+    // 4. Main-thread CADisplayLink (sync preferredFrameRateRange with target_fps)
     self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrameTick:)];
+    [self applyDisplayLinkFps];
     [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 
     // 5. Diagnostics & visibility refresh
     [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
         auto st = scene_ctrl::get_status();
         [self updateFabVisibility:st.in_match];
+        if (!self.rankHudView.hidden) {
+            auto ranks = skin_mod::get_live_ranks();
+            NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] init];
+            NSDictionary *hdrAttr = @{
+                NSForegroundColorAttributeName: [UIColor systemTealColor],
+                NSFontAttributeName: [UIFont boldSystemFontOfSize:10.5]
+            };
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:@"视野实时排名 (可拖动)\n" attributes:hdrAttr]];
+            if (ranks.empty()) {
+                NSDictionary *dimAttr = @{
+                    NSForegroundColorAttributeName: [UIColor lightGrayColor],
+                    NSFontAttributeName: [UIFont systemFontOfSize:10]
+                };
+                [attr appendAttributedString:[[NSAttributedString alloc] initWithString:@"等待场上球体数据..." attributes:dimAttr]];
+            } else {
+                size_t showN = ranks.size() < 6 ? ranks.size() : 6;
+                for (size_t i = 0; i < showN; ++i) {
+                    const auto &r = ranks[i];
+                    NSString *nm = [NSString stringWithUTF8String:r.name.c_str()] ?: @"玩家";
+                    if (nm.length > 7) nm = [[nm substringToIndex:7] stringByAppendingString:@".."];
+                    NSString *line = [NSString stringWithFormat:@"#%d %@ · %.0f (%d球)%s",
+                                      r.rank, nm, r.score, r.balls, (i + 1 < showN) ? "\n" : ""];
+                    UIColor *col = r.is_self ? [UIColor systemGreenColor]
+                                             : (r.rank == 1 ? [UIColor systemYellowColor] : [UIColor whiteColor]);
+                    NSDictionary *rowAttr = @{
+                        NSForegroundColorAttributeName: col,
+                        NSFontAttributeName: [UIFont monospacedSystemFontOfSize:10 weight:(r.is_self || r.rank == 1) ? UIFontWeightBold : UIFontWeightRegular]
+                    };
+                    [attr appendAttributedString:[[NSAttributedString alloc] initWithString:line attributes:rowAttr]];
+                }
+            }
+            self.rankHudLabel.attributedText = attr;
+        }
         self.statusBar.text = [NSString stringWithFormat:@"IL:%d Cam:%d(%.1f->%.1f) Core:%d Spit:%u(%s) %@",
                                st.il2cpp_ready ? 1 : 0,
                                st.camera_ready ? 1 : 0,
@@ -464,6 +538,36 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     self.split16Fab.hidden = !(allow && cfg.show_fab_split16);
     self.comboFab.hidden   = !(allow && cfg.show_fab_combo);
     self.joyHudBg.hidden   = !(allow && cfg.joy_hud);
+    self.rankHudView.hidden = !(inMatch && cfg.name_rank);
+    self.fpsHudLabel.hidden = !cfg.show_fps_hud;
+}
+
+- (void)applyDisplayLinkFps {
+    if (!self.displayLink) return;
+    int fps = bob_cfg::get().target_fps;
+    if (@available(iOS 15.0, *)) {
+        if (fps > 0) {
+            float f = (float)(fps > 120 ? 120 : fps);
+            self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(f >= 90 ? 60 : f, f, f);
+        } else {
+            self.displayLink.preferredFrameRateRange = CAFrameRateRangeDefault;
+        }
+    } else {
+        self.displayLink.preferredFramesPerSecond = (fps > 0) ? fps : 0;
+    }
+}
+
+- (void)handleRankHudDrag:(UIPanGestureRecognizer *)gr {
+    UIView *v = gr.view;
+    if (!v || !v.superview) return;
+    CGPoint tr = [gr translationInView:v.superview];
+    CGPoint c = CGPointMake(v.center.x + tr.x, v.center.y + tr.y);
+    CGRect b = v.superview.bounds;
+    CGFloat hw = v.bounds.size.width * 0.5, hh = v.bounds.size.height * 0.5;
+    c.x = clampf_ui((float)c.x, (float)hw, (float)(b.size.width - hw));
+    c.y = clampf_ui((float)c.y, (float)hh, (float)(b.size.height - hh));
+    v.center = c;
+    [gr setTranslation:CGPointZero inView:v.superview];
 }
 
 - (void)onFrameTick:(CADisplayLink *)link {
@@ -471,6 +575,26 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     if (!self.joyHudBg.hidden) {
         auto st = scene_ctrl::get_status();
         self.joyHudDot.center = CGPointMake(26.0 + st.joy_x * 18.0, 26.0 - st.joy_y * 18.0);
+    }
+    if (!self.fpsHudLabel.hidden) {
+        CFTimeInterval ts = link.timestamp;
+        if (_fpsLastTs <= 0.0) {
+            _fpsLastTs = ts;
+            _fpsFrames = 0;
+        } else {
+            _fpsFrames++;
+            CFTimeInterval dt = ts - _fpsLastTs;
+            if (dt >= 0.45) {
+                _curFps = (float)(_fpsFrames / dt);
+                _fpsLastTs = ts;
+                _fpsFrames = 0;
+                self.fpsHudLabel.text = [NSString stringWithFormat:@"FPS %.0f", _curFps];
+                UIColor *c = (_curFps >= 85.0f) ? [UIColor systemGreenColor]
+                                                : ((_curFps >= 52.0f) ? [UIColor systemTealColor] : [UIColor systemOrangeColor]);
+                self.fpsHudLabel.textColor = c;
+                self.fpsHudLabel.layer.borderColor = [c colorWithAlphaComponent:0.7].CGColor;
+            }
+        }
     }
 }
 
@@ -544,6 +668,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         [self addSwitchRow:@"一键全图宽视野" y:y on:cfg.desktop_view tag:102]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"全图视野倍率: %.2fx (不超地图)", cfg.desktop_scale] y:y min:1.40f max:2.25f val:cfg.desktop_scale tag:202]; y += 48;
         [self addSwitchRow:@"视野平滑阻尼 (Smooth Lerp)" y:y on:cfg.view_smooth tag:120]; y += 36;
+        [self addSwitchRow:@"实时排名显示 (球名#1 + 战况小卡)" y:y on:cfg.name_rank tag:118]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"大视野名字同步放大: %.2fx", cfg.name_size] y:y min:0.80f max:2.50f val:cfg.name_size tag:208]; y += 48;
     } else if (tab == 1) { // 吐球
         [self addSwitchRow:@"持续自动吐球 (实战原生链路)" y:y on:cfg.spit_enabled tag:103]; y += 36;
@@ -599,9 +724,13 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 
         size_t catCount = skin_mod::get_catalog().size();
         NSString *pickerTitle = catCount > 0
-            ? [NSString stringWithFormat:@"打开皮肤分类列表 (已载入 %zu 款 · 当前:%d)", catCount, cfg.custom_icon_id]
-            : [NSString stringWithFormat:@"打开皮肤分类列表 (点击自动载入全量皮肤)"];
-        [self addActionButton:pickerTitle frame:CGRectMake(14, y, 352, 34) bg:[UIColor systemTealColor] action:@selector(onOpenSkinPicker)]; y += 42;
+            ? [NSString stringWithFormat:@"打开美化分类库 (皮肤/箭头/音效共 %zu 项)", catCount]
+            : [NSString stringWithFormat:@"打开美化分类库 (点击载入皮肤/箭头/音效)"];
+        [self addActionButton:pickerTitle frame:CGRectMake(14, y, 352, 34) bg:[UIColor systemTealColor] action:@selector(onOpenSkinPicker)]; y += 40;
+
+        [self addActionButton:@"炫彩箭头" frame:CGRectMake(14,  y, 170, 28) bg:[[UIColor systemBlueColor] colorWithAlphaComponent:0.85] action:@selector(onOpenArrowPicker)];
+        [self addActionButton:@"局内音效包" frame:CGRectMake(196, y, 170, 28) bg:[[UIColor systemPinkColor] colorWithAlphaComponent:0.85] action:@selector(onOpenAudioPicker)];
+        y += 36;
 
         [self addActionButton:@"随机换肤" frame:CGRectMake(14,  y, 112, 30) bg:[UIColor systemPurpleColor] action:@selector(onRandomSkin)];
         [self addActionButton:@"手输ID"   frame:CGRectMake(134, y, 112, 30) bg:[UIColor systemIndigoColor] action:@selector(onPromptSkinID)];
@@ -627,6 +756,30 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         [self addSwitchRow:@"去强制更新 (云端伪装最新版本号)" y:y on:cfg.block_update tag:116]; y += 36;
         [self addSwitchRow:@"系统级防录屏隐身 (实时热切换)" y:y on:cfg.anti_record tag:111]; y += 36;
         [self addSwitchRow:@"仅对局显示快捷球 (大厅隐身)" y:y on:cfg.fab_match_only tag:123]; y += 36;
+
+        UILabel *fpsLbl = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 352, 16)];
+        fpsLbl.text = @"高帧率解锁 (自动关 VSync + ProMotion 适配):";
+        fpsLbl.textColor = [UIColor systemTealColor];
+        fpsLbl.font = [UIFont boldSystemFontOfSize:11.5];
+        [self.contentScroll addSubview:fpsLbl]; y += 20;
+
+        UISegmentedControl *fpsSeg = [[UISegmentedControl alloc] initWithItems:@[@"原生", @"60", @"90", @"120", @"144"]];
+        fpsSeg.frame = CGRectMake(14, y, 352, 26);
+        int fIdx = 0;
+        if (cfg.target_fps == 60) fIdx = 1;
+        else if (cfg.target_fps == 90) fIdx = 2;
+        else if (cfg.target_fps == 120) fIdx = 3;
+        else if (cfg.target_fps >= 144) fIdx = 4;
+        fpsSeg.selectedSegmentIndex = fIdx;
+        fpsSeg.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12];
+        if (@available(iOS 13.0, *)) fpsSeg.selectedSegmentTintColor = [UIColor systemGreenColor];
+        [fpsSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]} forState:UIControlStateNormal];
+        [fpsSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]} forState:UIControlStateSelected];
+        fpsSeg.tag = 303;
+        [fpsSeg addTarget:self action:@selector(onSegChanged:) forControlEvents:UIControlEventValueChanged];
+        [self.contentScroll addSubview:fpsSeg]; y += 34;
+
+        [self addSwitchRow:@"屏幕左上角实时 FPS 帧率显示" y:y on:cfg.show_fps_hud tag:119]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"时间流速: %.2fx", cfg.time_scale] y:y min:0.5f max:2.0f val:cfg.time_scale tag:206]; y += 48;
 
         [self addActionButton:@"重置按钮位置/大小" frame:CGRectMake(14, y, 170, 30) bg:[UIColor systemTealColor] action:@selector(onResetFabLayout)];
@@ -860,6 +1013,26 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.panelView bringSubviewToFront:self.skinPickerView];
 }
 
+- (void)onOpenArrowPicker {
+    [self ensureSkinPickerBuilt];
+    if (skin_mod::get_catalog().empty()) skin_mod::refresh_catalog();
+    _selectedSkinCat = 901;
+    [self rebuildSkinCategoryChips];
+    [self reloadFilteredSkins];
+    self.skinPickerView.hidden = NO;
+    [self.panelView bringSubviewToFront:self.skinPickerView];
+}
+
+- (void)onOpenAudioPicker {
+    [self ensureSkinPickerBuilt];
+    if (skin_mod::get_catalog().empty()) skin_mod::refresh_catalog();
+    _selectedSkinCat = 123;
+    [self rebuildSkinCategoryChips];
+    [self reloadFilteredSkins];
+    self.skinPickerView.hidden = NO;
+    [self.panelView bringSubviewToFront:self.skinPickerView];
+}
+
 - (void)onCloseSkinPicker {
     [self.skinSearchField resignFirstResponder];
     self.skinPickerView.hidden = YES;
@@ -971,6 +1144,17 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     } else if (seg.tag == 302) {
         cfg.active_combo = (int)seg.selectedSegmentIndex + 3;
         [self refreshComboFabTitle];
+    } else if (seg.tag == 303) {
+        static const int kFpsOpts[5] = { 0, 60, 90, 120, 144 };
+        NSInteger idx = seg.selectedSegmentIndex;
+        if (idx >= 0 && idx < 5) {
+            cfg.target_fps = kFpsOpts[idx];
+            [self applyDisplayLinkFps];
+            NSString *msg = cfg.target_fps > 0
+                ? [NSString stringWithFormat:@"帧率已解锁为 %d FPS", cfg.target_fps]
+                : @"已恢复原生帧率";
+            [self showToast:msg];
+        }
     }
     bob_cfg::save();
 }
@@ -992,6 +1176,8 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         case 114: cfg.show_fab_combo = sw.isOn; break;
         case 115: cfg.unban_voice = sw.isOn; break;
         case 116: cfg.block_update = sw.isOn; compat_guard::set_block_update(sw.isOn); break;
+        case 118: cfg.name_rank = sw.isOn; break;
+        case 119: cfg.show_fps_hud = sw.isOn; break;
         case 120: cfg.view_smooth = sw.isOn; break;
         case 121: cfg.skinless_in_match = sw.isOn; break;
         case 122: cfg.skin_override = sw.isOn; break;
@@ -1116,6 +1302,8 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     skin_mod::restore_default();
     bob_cfg::get().skinless = false;
     bob_cfg::get().skin_override = false;
+    bob_cfg::get().custom_audio_id = 0;
+    bob_cfg::get().custom_arrow_fx = "";
     bob_cfg::get().merge_anim = 0.15f;
     bob_cfg::save();
     [self rebuildTabContent];
