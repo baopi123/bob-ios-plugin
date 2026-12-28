@@ -13,6 +13,11 @@ using fn_send_scene_cmd_t = int (*)(uint32_t, int, int, int);
 fn_send_scene_cmd_t       g_fn_send_scene_cmd = nullptr;
 
 il2cpp::Class*            g_cls_core = nullptr;
+il2cpp::Class*            g_cls_udp = nullptr;
+il2cpp::Class*            g_cls_net_upd = nullptr;
+const il2cpp::MethodInfo* g_m_user_opt_1 = nullptr;
+const il2cpp::MethodInfo* g_m_user_opt_2 = nullptr;
+const il2cpp::MethodInfo* g_m_user_opt_0 = nullptr;
 const il2cpp::MethodInfo* g_m_send_spiting = nullptr;
 const il2cpp::MethodInfo* g_m_send_spiting_min = nullptr;
 const il2cpp::MethodInfo* g_m_on_feed = nullptr;
@@ -24,6 +29,30 @@ size_t                    g_off_spit_dt = 0;         // SpitingDeltaTime
 size_t                    g_off_auto_spit = 0;       // AutoSpiting (bool)
 size_t                    g_off_player_spit = 0;     // PlayerSpiting (bool)
 size_t                    g_off_free_spit = 0;       // FreeTypeSpiting (bool)
+
+void*                     g_udp_inst = nullptr;
+
+void* resolve_udp_client(void* core_inst) {
+    if (il2cpp::is_valid_ptr(g_udp_inst)) return g_udp_inst;
+    if (!g_cls_udp) return nullptr;
+    // 1. Direct singleton on NetUdpClient
+    void* inst = il2cpp::get_singleton(g_cls_udp);
+    if (il2cpp::is_valid_ptr(inst)) { g_udp_inst = inst; return g_udp_inst; }
+    // 2. Member inside NetworkUpdater.instance
+    if (g_cls_net_upd) {
+        void* net = il2cpp::get_singleton(g_cls_net_upd);
+        if (il2cpp::is_valid_ptr(net)) {
+            inst = il2cpp::find_member_object_by_class(net, g_cls_udp);
+            if (il2cpp::is_valid_ptr(inst)) { g_udp_inst = inst; return g_udp_inst; }
+        }
+    }
+    // 3. Member inside GameCoreCenter.instance
+    if (il2cpp::is_valid_ptr(core_inst)) {
+        inst = il2cpp::find_member_object_by_class(core_inst, g_cls_udp);
+        if (il2cpp::is_valid_ptr(inst)) { g_udp_inst = inst; return g_udp_inst; }
+    }
+    return nullptr;
+}
 
 std::atomic<bool>     g_holding{false};
 std::atomic<int>      g_burst_rem{0};
@@ -47,6 +76,18 @@ void init_symbols() {
     if (!g_fn_send_scene_cmd) {
         g_fn_send_scene_cmd = (fn_send_scene_cmd_t)il2cpp::resolve_uf_symbol("SendSceneCmd");
     }
+    if (!g_cls_udp) {
+        g_cls_udp = il2cpp::find_class("UnityNetwork", "NetUdpClient");
+        if (!g_cls_udp) g_cls_udp = il2cpp::find_class("", "NetUdpClient");
+        if (g_cls_udp) {
+            g_m_user_opt_1 = il2cpp::find_method(g_cls_udp, "UserOpt", 1);
+            g_m_user_opt_2 = il2cpp::find_method(g_cls_udp, "UserOpt", 2);
+            g_m_user_opt_0 = il2cpp::find_method(g_cls_udp, "UserOpt", 0);
+        }
+    }
+    if (!g_cls_net_upd) {
+        g_cls_net_upd = il2cpp::find_class("", "NetworkUpdater");
+    }
     if (!g_cls_core) {
         const auto& sym = cloud_upd::symbols();
         g_cls_core = il2cpp::find_class("", sym.core_center_class.c_str());
@@ -63,12 +104,13 @@ void init_symbols() {
             g_off_player_spit   = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "PlayerSpiting"));
             g_off_free_spit     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "FreeTypeSpiting"));
 
-            if (g_m_send_spiting)          g_mode_name = "Spiting";
-            else if (g_m_send_spiting_min) g_mode_name = "SpitMin";
-            else if (g_m_on_feed)          g_mode_name = "OnFeed";
+            if (g_m_user_opt_1 || g_m_user_opt_2) g_mode_name = "UserOpt";
+            else if (g_m_send_spiting)            g_mode_name = "Spiting";
+            else if (g_m_send_spiting_min)        g_mode_name = "SpitMin";
+            else if (g_m_on_feed)                 g_mode_name = "OnFeed";
             else if (g_off_player_spit || g_off_auto_spit) g_mode_name = "Flag+Spit";
-            else if (g_m_send_spit)        g_mode_name = "SendSpit";
-            else if (g_fn_send_scene_cmd)  g_mode_name = "CMD";
+            else if (g_m_send_spit)               g_mode_name = "SendSpit";
+            else if (g_fn_send_scene_cmd)         g_mode_name = "CMD";
         }
     }
     if (strcmp(g_mode_name, "NONE") == 0 && g_fn_send_scene_cmd) {
@@ -92,24 +134,45 @@ bool fire_once(void* core_inst, uint32_t self_pid) {
     init_symbols();
 
     bool fired = false;
+
+    // 1. Tianshu 1:1 path: UnityNetwork.NetUdpClient.UserOpt(2) (protobuf {0x08, 0x02} = Spit)
+    if (g_m_user_opt_1 || g_m_user_opt_2) {
+        void* udp = resolve_udp_client(core_inst);
+        if (il2cpp::is_valid_ptr(udp)) {
+            int32_t opt_spit = 2;
+            int32_t zero = 0;
+            if (g_m_user_opt_1) {
+                void* params[1] = { &opt_spit };
+                il2cpp::runtime_invoke(g_m_user_opt_1, udp, params);
+                fired = true;
+            } else if (g_m_user_opt_2) {
+                void* params[2] = { &opt_spit, &zero };
+                il2cpp::runtime_invoke(g_m_user_opt_2, udp, params);
+                fired = true;
+            }
+        }
+    }
+
     if (il2cpp::is_valid_ptr(core_inst)) {
         // Clear CD timers (write float 0.0f)
         if (g_off_last_spit)     il2cpp::write_field<float>(core_inst, g_off_last_spit, 0.0f);
         if (g_off_last_spit_min) il2cpp::write_field<float>(core_inst, g_off_last_spit_min, 0.0f);
 
-        // Prefer SendSpiting / SendSpitingMin / OnFeed over bare SendSpit
-        if (g_m_send_spiting) {
-            il2cpp::runtime_invoke(g_m_send_spiting, core_inst, nullptr);
-            fired = true;
-        } else if (g_m_send_spiting_min) {
-            il2cpp::runtime_invoke(g_m_send_spiting_min, core_inst, nullptr);
-            fired = true;
-        } else if (g_m_on_feed) {
-            il2cpp::runtime_invoke(g_m_on_feed, core_inst, nullptr);
-            fired = true;
-        } else if (g_m_send_spit) {
-            il2cpp::runtime_invoke(g_m_send_spit, core_inst, nullptr);
-            fired = true;
+        // 2. Prefer SendSpiting / SendSpitingMin / OnFeed over bare SendSpit
+        if (!fired) {
+            if (g_m_send_spiting) {
+                il2cpp::runtime_invoke(g_m_send_spiting, core_inst, nullptr);
+                fired = true;
+            } else if (g_m_send_spiting_min) {
+                il2cpp::runtime_invoke(g_m_send_spiting_min, core_inst, nullptr);
+                fired = true;
+            } else if (g_m_on_feed) {
+                il2cpp::runtime_invoke(g_m_on_feed, core_inst, nullptr);
+                fired = true;
+            } else if (g_m_send_spit) {
+                il2cpp::runtime_invoke(g_m_send_spit, core_inst, nullptr);
+                fired = true;
+            }
         }
     }
 
