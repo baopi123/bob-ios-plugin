@@ -1,8 +1,16 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <CommonCrypto/CommonCrypto.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <dlfcn.h>
+#import <vector>
+#import <string>
 #include "compat_guard.h"
 #include "cloud_updater.h"
+#include "config_store.h"
+#include "orig_sig.h"
 #include "config_store.h"
 
 static NSString* g_orig_bundle_id = @"com.juzi.balls";
@@ -143,6 +151,57 @@ static void hooked_ntes_showCaptcha(id self, SEL _cmd, id view, id config, void 
     }
 }
 
+static BOOL hooked_ret_NO(id self, SEL _cmd) { return NO; }
+static int  hooked_ret_0(id self, SEL _cmd) { return 0; }
+static NSArray* hooked_ret_empty_arr(id self, SEL _cmd) { return @[]; }
+static short hooked_ac_code(id self, SEL _cmd) { return 0; }
+static NSString* hooked_ac_codeStr(id self, SEL _cmd) { return nil; }
+
+static IMP g_orig_turing_loadedImages = nullptr;
+static NSArray* hooked_turing_loadedImages(id self, SEL _cmd) {
+    NSArray* orig = g_orig_turing_loadedImages
+        ? ((NSArray* (*)(id, SEL))g_orig_turing_loadedImages)(self, _cmd)
+        : @[];
+    if (!orig) return @[];
+    NSMutableArray* filtered = [NSMutableArray arrayWithCapacity:orig.count];
+    for (id item in orig) {
+        if ([item isKindOfClass:[NSString class]] &&
+            [((NSString*)item) rangeOfString:@"libbob_plugin" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            continue;
+        }
+        [filtered addObject:item];
+    }
+    return filtered;
+}
+
+static NSString* upper_md5_hex(const void* data, CC_LONG len) {
+    unsigned char digest[CC_MD5_DIGEST_LENGTH];
+    CC_MD5(data, len, digest);
+    NSMutableString* s = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) {
+        [s appendFormat:@"%02X", digest[i]];
+    }
+    return s;
+}
+
+static void swizzle_cls_method(const char* clsName, const char* selName, IMP newImp, IMP* outOrig = nullptr) {
+    Class c = objc_getClass(clsName);
+    if (!c) return;
+    Method m = class_getClassMethod(c, sel_registerName(selName));
+    if (!m) return;
+    IMP old = method_setImplementation(m, newImp);
+    if (outOrig) *outOrig = old;
+}
+
+static void swizzle_inst_method(const char* clsName, const char* selName, IMP newImp, IMP* outOrig = nullptr) {
+    Class c = objc_getClass(clsName);
+    if (!c) return;
+    Method m = class_getInstanceMethod(c, sel_registerName(selName));
+    if (!m) return;
+    IMP old = method_setImplementation(m, newImp);
+    if (outOrig) *outOrig = old;
+}
+
 void install_sdk_guards() {
     static dispatch_once_t sdkOnce;
     Class ntesCls = objc_getClass("NTESRiskUniPerception");
@@ -150,14 +209,41 @@ void install_sdk_guards() {
         return; // UnityFramework 尚未加载完成，待延迟引擎启动时再调用
     }
     dispatch_once(&sdkOnce, ^{
-        Method mTimer = class_getInstanceMethod(ntesCls, NSSelectorFromString(@"setupTimer:andTimerBlock:"));
-        if (mTimer) method_setImplementation(mTimer, (IMP)hooked_ntes_setupTimer);
+        // 1. 网易易盾 NTESRiskUniPerception + AntiCheatResult
+        swizzle_inst_method("NTESRiskUniPerception", "setupTimer:andTimerBlock:", (IMP)hooked_ntes_setupTimer);
+        swizzle_inst_method("NTESRiskUniPerception", "registerTouchEvent:andSceneId:", (IMP)hooked_ntes_registerTouch);
+        swizzle_inst_method("NTESRiskUniPerception", "showCaptcha:config:completion:", (IMP)hooked_ntes_showCaptcha);
+        swizzle_inst_method("AntiCheatResult", "code", (IMP)hooked_ac_code);
+        swizzle_inst_method("AntiCheatResult", "codeStr", (IMP)hooked_ac_codeStr);
 
-        Method mTouch = class_getInstanceMethod(ntesCls, NSSelectorFromString(@"registerTouchEvent:andSceneId:"));
-        if (mTouch) method_setImplementation(mTouch, (IMP)hooked_ntes_registerTouch);
+        // 2. 腾讯图灵盾 turing_3D6MXIYgOZGQcADBC
+        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "isBeingDebugged", (IMP)hooked_ret_NO);
+        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "debuggingFlag", (IMP)hooked_ret_0);
+        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "rootFlag", (IMP)hooked_ret_0);
+        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "injectingImageNames", (IMP)hooked_ret_empty_arr);
+        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "loadedImageNames", (IMP)hooked_turing_loadedImages, &g_orig_turing_loadedImages);
 
-        Method mCap = class_getInstanceMethod(ntesCls, NSSelectorFromString(@"showCaptcha:config:completion:"));
-        if (mCap) method_setImplementation(mCap, (IMP)hooked_ntes_showCaptcha);
+        // 3. 友盟 / 数美 / 第三方越狱与盗版布尔位
+        swizzle_cls_method("UMANUtil", "isDeviceJailBreak", (IMP)hooked_ret_NO);
+        swizzle_cls_method("UMANUtil", "isAppPirate", (IMP)hooked_ret_NO);
+        swizzle_cls_method("UMANProtocolData", "isDeviceJailBreak", (IMP)hooked_ret_NO);
+        swizzle_cls_method("UMANProtocolData", "isAppPirate", (IMP)hooked_ret_NO);
+        swizzle_cls_method("MobClick", "isJailbroken", (IMP)hooked_ret_NO);
+        swizzle_cls_method("MobClick", "isPirated", (IMP)hooked_ret_NO);
+        swizzle_cls_method("GTCDeviceUtils", "isJailbreak", (IMP)hooked_ret_NO);
+        swizzle_cls_method("GADCDeviceInfo", "isJailBreak", (IMP)hooked_ret_NO);
+        swizzle_cls_method("BLYDevice", "isJailBreak", (IMP)hooked_ret_NO);
+        swizzle_inst_method("BLYDevice", "isJailbroken", (IMP)hooked_ret_NO);
+
+        // 4. 对齐原版 Apple 签名 CMS / Entitlement MD5 基线
+        NSString* cmsMd5 = upper_md5_hex(kOrigCmsPayload, sizeof(kOrigCmsPayload));
+        NSString* entMd5 = upper_md5_hex(kOrigEntPayload, sizeof(kOrigEntPayload));
+        NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
+        [ud setObject:cmsMd5 forKey:@"CurrentCMSBlobMD5"];
+        [ud setObject:cmsMd5 forKey:@"HistoricCMSBlobMD5"];
+        [ud setObject:entMd5 forKey:@"CurrentEntitlementBlobMD5"];
+        [ud setObject:entMd5 forKey:@"HistoricEntitlementBlobMD5"];
+        [ud synchronize];
     });
 }
 
