@@ -15,10 +15,12 @@ RuntimeStatus g_status;
 
 il2cpp::Class*            g_cls_cam = nullptr;
 il2cpp::FieldInfo*        g_f_cam_inst = nullptr;
+const il2cpp::MethodInfo* g_m_cam_inst = nullptr;
 size_t                    g_off_view_div = 0;
 
 il2cpp::Class*            g_cls_core = nullptr;
 il2cpp::FieldInfo*        g_f_core_inst = nullptr;
+const il2cpp::MethodInfo* g_m_core_inst = nullptr;
 size_t                    g_off_self_pid = 0;
 size_t                    g_off_joy_dir = 0;
 size_t                    g_off_last_nonzero = 0;
@@ -50,22 +52,24 @@ void resolve_symbols_if_needed(uint64_t now_ms) {
     if (!g_cls_cam) {
         g_cls_cam = il2cpp::find_class("", sym.camera_class.c_str());
         if (g_cls_cam) {
-            g_f_cam_inst = il2cpp::find_field(g_cls_cam, "instance");
+            g_f_cam_inst = il2cpp::find_singleton_field(g_cls_cam);
+            g_m_cam_inst = il2cpp::find_singleton_getter(g_cls_cam);
             g_off_view_div = il2cpp::get_field_offset(il2cpp::find_field(g_cls_cam, sym.view_divisor_field.c_str()));
-            g_status.camera_ready = (g_f_cam_inst && g_off_view_div > 0);
+            g_status.camera_ready = ((g_f_cam_inst || g_m_cam_inst) && g_off_view_div > 0);
         }
     }
     if (!g_cls_core) {
         g_cls_core = il2cpp::find_class("", sym.core_center_class.c_str());
         if (g_cls_core) {
-            g_f_core_inst      = il2cpp::find_field(g_cls_core, "instance");
+            g_f_core_inst      = il2cpp::find_singleton_field(g_cls_core);
+            g_m_core_inst      = il2cpp::find_singleton_getter(g_cls_core);
             g_off_self_pid     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "SelfPlayerID"));
             g_off_joy_dir      = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, sym.joy_dir_field.c_str()));
             g_off_last_nonzero = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, sym.last_nonzero_joy_field.c_str()));
             g_off_ban_voice    = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "BanVoice"));
             g_off_unban_voice  = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "UnBanVoiceTime"));
             g_m_force_move     = il2cpp::find_method(g_cls_core, sym.force_send_move_method.c_str(), 0);
-            g_status.core_ready = (g_f_core_inst != nullptr);
+            g_status.core_ready = (g_f_core_inst != nullptr || g_m_core_inst != nullptr);
         }
     }
     if (!g_cls_time) {
@@ -100,21 +104,29 @@ void tick_main_thread(uint64_t now_ms) {
     uint32_t self_pid = 0;
     if (g_f_core_inst) {
         il2cpp::get_static_field_value(g_f_core_inst, &core);
-        if (core && g_off_self_pid) {
-            if (il2cpp::read_field(core, g_off_self_pid, self_pid)) {
-                g_status.self_pid = self_pid;
-            }
+    }
+    if (!il2cpp::is_valid_ptr(core) && g_m_core_inst) {
+        core = il2cpp::runtime_invoke(g_m_core_inst, nullptr, nullptr);
+    }
+    if (il2cpp::is_valid_ptr(core) && g_off_self_pid) {
+        if (il2cpp::read_field(core, g_off_self_pid, self_pid)) {
+            g_status.self_pid = self_pid;
         }
     }
     uint64_t self_pid64 = (uint64_t)self_pid;
-    bool in_match = (core != nullptr && self_pid != 0);
+    bool in_match = (il2cpp::is_valid_ptr(core) && self_pid != 0);
     g_status.in_match = in_match;
 
     // 1. 视野模块（支持平滑过渡 Lerp + 自动基准采样 + 关闭平滑还原）
-    if (g_f_cam_inst && g_off_view_div) {
+    if ((g_f_cam_inst || g_m_cam_inst) && g_off_view_div) {
         void* cam = nullptr;
-        il2cpp::get_static_field_value(g_f_cam_inst, &cam);
-        if (cam) {
+        if (g_f_cam_inst) {
+            il2cpp::get_static_field_value(g_f_cam_inst, &cam);
+        }
+        if (!il2cpp::is_valid_ptr(cam) && g_m_cam_inst) {
+            cam = il2cpp::runtime_invoke(g_m_cam_inst, nullptr, nullptr);
+        }
+        if (il2cpp::is_valid_ptr(cam)) {
             float cur = 0.0f;
             if (il2cpp::read_field(cam, g_off_view_div, cur)) {
                 g_status.cur_view_div = cur;

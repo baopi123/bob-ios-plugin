@@ -1,5 +1,6 @@
 #include "il2cpp_bridge.h"
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <cstring>
 
 namespace il2cpp {
@@ -16,8 +17,12 @@ using fn_field_static_set_t        = void (*)(FieldInfo*, void*);
 using fn_class_get_method_t        = const MethodInfo* (*)(Class*, const char*, int);
 using fn_runtime_invoke_t          = Object* (*)(const MethodInfo*, void*, void**, Object**);
 using fn_thread_attach_t           = Thread* (*)(Domain*);
+using fn_image_get_class_count_t   = size_t (*)(const Image*);
+using fn_image_get_class_t         = Class* (*)(const Image*, size_t);
+using fn_class_get_name_t          = const char* (*)(Class*);
 
 void*                      g_uf_handle = nullptr;
+uintptr_t                  g_uf_base = 0;
 fn_domain_get_t            p_domain_get = nullptr;
 fn_domain_get_assemblies_t p_domain_get_assemblies = nullptr;
 fn_assembly_get_image_t    p_assembly_get_image = nullptr;
@@ -29,40 +34,69 @@ fn_field_static_set_t      p_field_static_set = nullptr;
 fn_class_get_method_t      p_class_get_method = nullptr;
 fn_runtime_invoke_t        p_runtime_invoke = nullptr;
 fn_thread_attach_t         p_thread_attach = nullptr;
+fn_image_get_class_count_t p_image_get_class_count = nullptr;
+fn_image_get_class_t       p_image_get_class = nullptr;
+fn_class_get_name_t        p_class_get_name = nullptr;
 bool g_ready = false;
 
-void* get_uf_handle() {
-    if (g_uf_handle) return g_uf_handle;
-    g_uf_handle = dlopen("@rpath/UnityFramework.framework/UnityFramework", RTLD_NOLOAD | RTLD_NOW);
-    if (!g_uf_handle) g_uf_handle = dlopen("UnityFramework.framework/UnityFramework", RTLD_NOLOAD | RTLD_NOW);
-    if (!g_uf_handle) g_uf_handle = dlopen("@executable_path/Frameworks/UnityFramework.framework/UnityFramework", RTLD_NOLOAD | RTLD_NOW);
-    return g_uf_handle;
+void locate_unity_framework() {
+    if (g_uf_handle && g_uf_base) return;
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const char* img_name = _dyld_get_image_name(i);
+        if (img_name && strstr(img_name, "UnityFramework") != nullptr) {
+            if (!g_uf_base) {
+                g_uf_base = reinterpret_cast<uintptr_t>(_dyld_get_image_header(i));
+            }
+            if (!g_uf_handle) {
+                g_uf_handle = dlopen(img_name, RTLD_NOLOAD | RTLD_LAZY);
+            }
+            break;
+        }
+    }
+    if (!g_uf_handle) {
+        g_uf_handle = dlopen("@rpath/UnityFramework.framework/UnityFramework", RTLD_NOLOAD | RTLD_LAZY);
+    }
+    if (!g_uf_handle) {
+        g_uf_handle = dlopen("@executable_path/Frameworks/UnityFramework.framework/UnityFramework", RTLD_NOLOAD | RTLD_LAZY);
+    }
+}
+
+void* resolve_symbol_with_va(const char* sym_name, uintptr_t fallback_va) {
+    locate_unity_framework();
+    void* p = g_uf_handle ? dlsym(g_uf_handle, sym_name) : nullptr;
+    if (!p) p = dlsym(RTLD_DEFAULT, sym_name);
+    if (!p && g_uf_base && fallback_va) {
+        p = reinterpret_cast<void*>(g_uf_base + fallback_va);
+    }
+    return p;
 }
 } // namespace
 
 void* resolve_uf_symbol(const char* sym_name) {
     if (!sym_name) return nullptr;
-    void* h = get_uf_handle();
-    void* p = h ? dlsym(h, sym_name) : nullptr;
-    if (!p) p = dlsym(RTLD_DEFAULT, sym_name);
-    return p;
+    uintptr_t fallback_va = 0;
+    if (strcmp(sym_name, "SendSceneCmd") == 0) fallback_va = 0x27dd08;
+    return resolve_symbol_with_va(sym_name, fallback_va);
 }
 
 bool init() {
     if (g_ready) return true;
-    p_domain_get            = (fn_domain_get_t)resolve_uf_symbol("il2cpp_domain_get");
-    p_domain_get_assemblies = (fn_domain_get_assemblies_t)resolve_uf_symbol("il2cpp_domain_get_assemblies");
-    p_assembly_get_image    = (fn_assembly_get_image_t)resolve_uf_symbol("il2cpp_assembly_get_image");
-    p_class_from_name       = (fn_class_from_name_t)resolve_uf_symbol("il2cpp_class_from_name");
-    p_class_get_field       = (fn_class_get_field_t)resolve_uf_symbol("il2cpp_class_get_field_from_name");
-    p_field_get_offset      = (fn_field_get_offset_t)resolve_uf_symbol("il2cpp_field_get_offset");
-    p_field_static_get      = (fn_field_static_get_t)resolve_uf_symbol("il2cpp_field_static_get_value");
-    p_field_static_set      = (fn_field_static_set_t)resolve_uf_symbol("il2cpp_field_static_set_value");
-    p_class_get_method      = (fn_class_get_method_t)resolve_uf_symbol("il2cpp_class_get_method_from_name");
-    p_runtime_invoke        = (fn_runtime_invoke_t)resolve_uf_symbol("il2cpp_runtime_invoke");
-    p_thread_attach         = (fn_thread_attach_t)resolve_uf_symbol("il2cpp_thread_attach");
+    p_domain_get            = (fn_domain_get_t)resolve_symbol_with_va("il2cpp_domain_get", 0x1712364);
+    p_domain_get_assemblies = (fn_domain_get_assemblies_t)resolve_symbol_with_va("il2cpp_domain_get_assemblies", 0x1712370);
+    p_assembly_get_image    = (fn_assembly_get_image_t)resolve_symbol_with_va("il2cpp_assembly_get_image", 0x1711da4);
+    p_class_from_name       = (fn_class_from_name_t)resolve_symbol_with_va("il2cpp_class_from_name", 0x1711ddc);
+    p_class_get_field       = (fn_class_get_field_t)resolve_symbol_with_va("il2cpp_class_get_field_from_name", 0x1711dfc);
+    p_field_get_offset      = (fn_field_get_offset_t)resolve_symbol_with_va("il2cpp_field_get_offset", 0x17125f0);
+    p_field_static_get      = (fn_field_static_get_t)resolve_symbol_with_va("il2cpp_field_static_get_value", 0x171260c);
+    p_field_static_set      = (fn_field_static_set_t)resolve_symbol_with_va("il2cpp_field_static_set_value", 0x1712610);
+    p_class_get_method      = (fn_class_get_method_t)resolve_symbol_with_va("il2cpp_class_get_method_from_name", 0x1711e04);
+    p_runtime_invoke        = (fn_runtime_invoke_t)resolve_symbol_with_va("il2cpp_runtime_invoke", 0x1712870);
+    p_thread_attach         = (fn_thread_attach_t)resolve_symbol_with_va("il2cpp_thread_attach", 0x17128a8);
+    p_image_get_class_count = (fn_image_get_class_count_t)resolve_symbol_with_va("il2cpp_image_get_class_count", 0x1712b74);
+    p_image_get_class       = (fn_image_get_class_t)resolve_symbol_with_va("il2cpp_image_get_class", 0x1712b8c);
+    p_class_get_name        = (fn_class_get_name_t)resolve_symbol_with_va("il2cpp_class_get_name", 0x1711e08);
 
-    // Also verify il2cpp domain is already initialized by Unity
     if (p_domain_get && p_domain_get_assemblies && p_assembly_get_image &&
         p_class_from_name && p_class_get_field && p_field_get_offset) {
         Domain* dom = p_domain_get();
@@ -93,6 +127,8 @@ Class* find_class(const char* name_space, const char* class_name) {
     const Assembly** asms = p_domain_get_assemblies(dom, &count);
     if (!asms || count == 0) return nullptr;
     const char* ns = name_space ? name_space : "";
+
+    // Pass 1: exact namespace + class name match
     for (size_t i = 0; i < count; ++i) {
         if (!asms[i]) continue;
         const Image* img = p_assembly_get_image(asms[i]);
@@ -100,12 +136,54 @@ Class* find_class(const char* name_space, const char* class_name) {
         Class* cls = p_class_from_name(img, ns, class_name);
         if (cls) return cls;
     }
+
+    // Pass 2: scan all images ignoring namespace (covers HybridCLR / namespaced assemblies)
+    if (p_image_get_class_count && p_image_get_class && p_class_get_name) {
+        for (size_t i = 0; i < count; ++i) {
+            if (!asms[i]) continue;
+            const Image* img = p_assembly_get_image(asms[i]);
+            if (!img) continue;
+            size_t ccnt = p_image_get_class_count(img);
+            for (size_t j = 0; j < ccnt; ++j) {
+                Class* cls = p_image_get_class(img, j);
+                if (!cls) continue;
+                const char* cname = p_class_get_name(cls);
+                if (cname && strcmp(cname, class_name) == 0) {
+                    return cls;
+                }
+            }
+        }
+    }
     return nullptr;
 }
 
 FieldInfo* find_field(Class* klass, const char* field_name) {
     if (!g_ready || !klass || !field_name) return nullptr;
     return p_class_get_field(klass, field_name);
+}
+
+FieldInfo* find_singleton_field(Class* klass) {
+    if (!g_ready || !klass) return nullptr;
+    static const char* kNames[] = {
+        "instance", "Instance", "_instance", "_Instance",
+        "s_instance", "s_Instance", "m_instance", "m_Instance",
+        "Inst", "inst", "_inst"
+    };
+    for (const char* n : kNames) {
+        FieldInfo* f = p_class_get_field(klass, n);
+        if (f) return f;
+    }
+    return nullptr;
+}
+
+const MethodInfo* find_singleton_getter(Class* klass) {
+    if (!g_ready || !klass || !p_class_get_method) return nullptr;
+    static const char* kGetters[] = { "get_Instance", "get_instance", "GetInstance", "get_Inst" };
+    for (const char* m : kGetters) {
+        const MethodInfo* mi = p_class_get_method(klass, m, 0);
+        if (mi) return mi;
+    }
+    return nullptr;
 }
 
 size_t get_field_offset(FieldInfo* field) {

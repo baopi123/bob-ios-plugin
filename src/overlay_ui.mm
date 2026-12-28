@@ -309,7 +309,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.panelView addSubview:header];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 7, 260, 22)];
-    title.text = @"Bob iOS Ultra v2.6.1 (19.6.4+)";
+    title.text = @"Bob iOS Ultra v2.7 (19.6.4+)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:14];
     [header addSubview:title];

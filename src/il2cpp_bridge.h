@@ -24,6 +24,8 @@ Thread* thread_attach();
 
 Class* find_class(const char* name_space, const char* class_name);
 FieldInfo* find_field(Class* klass, const char* field_name);
+FieldInfo* find_singleton_field(Class* klass);
+const MethodInfo* find_singleton_getter(Class* klass);
 size_t get_field_offset(FieldInfo* field);
 const MethodInfo* find_method(Class* klass, const char* method_name, int args_count);
 
