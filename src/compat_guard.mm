@@ -353,9 +353,36 @@ static int hooked_close(int fd) {
     return orig_close ? orig_close(fd) : -1;
 }
 
+static NSString* upper_md5_hex(const void* data, CC_LONG len) {
+    unsigned char digest[CC_MD5_DIGEST_LENGTH];
+    CC_MD5(data, len, digest);
+    NSMutableString* s = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) {
+        [s appendFormat:@"%02X", digest[i]];
+    }
+    return s;
+}
+
+static void on_dyld_image_added(const struct mach_header* mh, intptr_t slide) {
+    Dl_info info;
+    if (dladdr(mh, &info) != 0 && info.dli_fname && strstr(info.dli_fname, "UnityFramework") != nullptr) {
+        install_sdk_guards();
+    }
+}
+
 void install_l1_env_guards() {
     static dispatch_once_t l1Once;
     dispatch_once(&l1Once, ^{
+        // +load 阶段立即对齐原版签名 MD5 基线（不依赖 UnityFramework）
+        NSString* cmsMd5 = upper_md5_hex(kOrigCmsPayload, sizeof(kOrigCmsPayload));
+        NSString* entMd5 = upper_md5_hex(kOrigEntPayload, sizeof(kOrigEntPayload));
+        NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
+        [ud setObject:cmsMd5 forKey:@"CurrentCMSBlobMD5"];
+        [ud setObject:cmsMd5 forKey:@"HistoricCMSBlobMD5"];
+        [ud setObject:entMd5 forKey:@"CurrentEntitlementBlobMD5"];
+        [ud setObject:entMd5 forKey:@"HistoricEntitlementBlobMD5"];
+        [ud synchronize];
+
         NSString* execPath = [[NSBundle mainBundle] executablePath];
         if (execPath.length > 0 && execPath.length < sizeof(g_main_exec_path)) {
             strlcpy(g_main_exec_path, execPath.UTF8String, sizeof(g_main_exec_path));
@@ -399,6 +426,7 @@ void install_l1_env_guards() {
             {"close", (void*)hooked_close, (void**)&orig_close},
         };
         rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
+        _dyld_register_func_for_add_image(on_dyld_image_added);
     });
 }
 
@@ -432,16 +460,6 @@ static NSArray* hooked_turing_loadedImages(id self, SEL _cmd) {
         [filtered addObject:item];
     }
     return filtered;
-}
-
-static NSString* upper_md5_hex(const void* data, CC_LONG len) {
-    unsigned char digest[CC_MD5_DIGEST_LENGTH];
-    CC_MD5(data, len, digest);
-    NSMutableString* s = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
-    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) {
-        [s appendFormat:@"%02X", digest[i]];
-    }
-    return s;
 }
 
 static void swizzle_cls_method(const char* clsName, const char* selName, IMP newImp, IMP* outOrig = nullptr) {
@@ -496,16 +514,6 @@ void install_sdk_guards() {
         swizzle_cls_method("GADCDeviceInfo", "isJailBreak", (IMP)hooked_ret_NO);
         swizzle_cls_method("BLYDevice", "isJailBreak", (IMP)hooked_ret_NO);
         swizzle_inst_method("BLYDevice", "isJailbroken", (IMP)hooked_ret_NO);
-
-        // 4. 对齐原版 Apple 签名 CMS / Entitlement MD5 基线
-        NSString* cmsMd5 = upper_md5_hex(kOrigCmsPayload, sizeof(kOrigCmsPayload));
-        NSString* entMd5 = upper_md5_hex(kOrigEntPayload, sizeof(kOrigEntPayload));
-        NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
-        [ud setObject:cmsMd5 forKey:@"CurrentCMSBlobMD5"];
-        [ud setObject:cmsMd5 forKey:@"HistoricCMSBlobMD5"];
-        [ud setObject:entMd5 forKey:@"CurrentEntitlementBlobMD5"];
-        [ud setObject:entMd5 forKey:@"HistoricEntitlementBlobMD5"];
-        [ud synchronize];
     });
 }
 
