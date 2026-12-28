@@ -35,15 +35,37 @@ static uint64_t monotonic_ms() {
 }
 @end
 
+@interface BobAntiRecordField : UITextField
+@end
+
+@implementation BobAntiRecordField
+- (BOOL)canBecomeFirstResponder { return NO; }
+- (BOOL)becomeFirstResponder { return NO; }
+@end
+
 @interface BobPassThroughWindow : UIWindow
 @property (nonatomic, weak) UIView *secureHost;
+@property (nonatomic, weak) UIView *antiRecordField;
 @end
 
 @implementation BobPassThroughWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
-    if (hit == self || hit == self.rootViewController.view || hit == self.secureHost) {
+    if (!hit || hit == self || hit == self.rootViewController.view ||
+        hit == self.secureHost || hit == self.antiRecordField) {
         return nil;
+    }
+    // 放行已弹出的弹窗（如皮肤 ID 输入框）
+    if (self.rootViewController.presentedViewController &&
+        [hit isDescendantOfView:self.rootViewController.presentedViewController.view]) {
+        return hit;
+    }
+    // 仅屏蔽防录屏 UITextField 自身产生的私有背景子视图，其余菜单/悬浮按钮正常响应
+    if (self.antiRecordField && [hit isDescendantOfView:self.antiRecordField]) {
+        NSString *clsName = NSStringFromClass([hit class]);
+        if ([clsName hasPrefix:@"_UIText"] || [clsName hasPrefix:@"UITextField"]) {
+            return nil;
+        }
     }
     return hit;
 }
@@ -152,11 +174,12 @@ static uint64_t monotonic_ms() {
         if (weakSelf.comboFab)   weakSelf.comboFab.frame   = CGRectMake(sz.width - 152, sz.height - 206, 52, 52);
     };
 
-    // Hot-toggleable iOS system-level anti-record secure canvas
-    self.antiRecordField = [[UITextField alloc] initWithFrame:vc.view.bounds];
+    // Hot-toggleable iOS system-level anti-record secure canvas (never becomes first responder / never opens keyboard)
+    self.antiRecordField = [[BobAntiRecordField alloc] initWithFrame:vc.view.bounds];
     self.antiRecordField.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.antiRecordField.secureTextEntry = bob_cfg::get().anti_record;
     self.antiRecordField.userInteractionEnabled = YES;
+    self.antiRecordField.inputView = [[UIView alloc] initWithFrame:CGRectZero];
     [vc.view addSubview:self.antiRecordField];
 
     UIView *host = self.antiRecordField.subviews.firstObject ?: vc.view;
@@ -165,6 +188,7 @@ static uint64_t monotonic_ms() {
     host.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.uiHostView = host;
     self.overlayWindow.secureHost = host;
+    self.overlayWindow.antiRecordField = self.antiRecordField;
 
     CGFloat vw = host.bounds.size.width > 100 ? host.bounds.size.width : W;
     CGFloat vh = host.bounds.size.height > 100 ? host.bounds.size.height : H;
