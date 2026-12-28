@@ -44,16 +44,29 @@ def pack_ipa(src_ipa: str, dylib_path: str, out_ipa: str):
     main_bin = os.path.join(app_dir, os.path.splitext(os.path.basename(app_dir))[0])
     add_lc_load_dylib(main_bin, f'@executable_path/Frameworks/{dylib_name}')
 
-    # Patch Unity Application.version inside Data/globalgamemanagers (19.6.4 -> 19.7.6, same 6-byte length)
-    ggm = os.path.join(app_dir, 'Data', 'globalgamemanagers')
-    if os.path.exists(ggm):
-        gdata = bytearray(open(ggm, 'rb').read())
-        old_v, new_v = b'19.6.4', b'19.7.6'
-        idx = gdata.find(old_v)
-        if idx != -1:
-            gdata[idx:idx+len(old_v)] = new_v
-            open(ggm, 'wb').write(gdata)
-            print(f'[OK] Patched globalgamemanagers Application.version @ {hex(idx)}: 19.6.4 -> 19.7.6')
+    # Sync all 4 equal-length 6-byte version strings (19.6.4 -> 19.7.6) across the bundle
+    ver_targets = [
+        os.path.join(app_dir, 'Info.plist'),
+        os.path.join(app_dir, 'PlugIns', 'notification.service.appex', 'Info.plist'),
+        os.path.join(app_dir, 'Data', 'globalgamemanagers'),
+        os.path.join(app_dir, 'Data', 'Managed', 'Metadata', 'global-metadata.dat'),
+    ]
+    old_v, new_v = b'19.6.4', b'19.7.6'
+    for vp in ver_targets:
+        if os.path.exists(vp):
+            buf = bytearray(open(vp, 'rb').read())
+            cnt = 0
+            pos = 0
+            while True:
+                idx = buf.find(old_v, pos)
+                if idx == -1:
+                    break
+                buf[idx:idx+len(old_v)] = new_v
+                cnt += 1
+                pos = idx + len(new_v)
+            if cnt > 0:
+                open(vp, 'wb').write(buf)
+                print(f'[OK] Synced version 19.6.4 -> 19.7.6 ({cnt} hits) in {os.path.relpath(vp, app_dir)}')
 
     with zipfile.ZipFile(out_ipa, 'w', zipfile.ZIP_DEFLATED) as zout:
         for root, _, files in os.walk(work):
