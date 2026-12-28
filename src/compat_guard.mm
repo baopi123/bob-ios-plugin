@@ -17,10 +17,7 @@
 #import <string.h>
 #import <strings.h>
 #import <limits.h>
-#import <mutex>
-#import <unordered_set>
-#import <vector>
-#import <string>
+#import <os/lock.h>
 #include "compat_guard.h"
 #include "cloud_updater.h"
 #include "config_store.h"
@@ -249,8 +246,40 @@ static DIR* hooked_opendir(const char* p) {
 // 图灵盾 0x1e7c60 通过 open -> fstat -> mmap 读取主二进制 balls，
 // 拦截该链并返回原版纯净 + cryptid=1 镜像，使解析出来的 CryptID/LoadDylibs/CMS/Entitlement 与基线完全一致。
 static char g_main_exec_path[PATH_MAX] = {0};
-static std::mutex g_fake_fd_mtx;
-static std::unordered_set<int> g_fake_balls_fds;
+static os_unfair_lock g_fake_fd_lock = OS_UNFAIR_LOCK_INIT;
+static int g_fake_balls_fds[64] = {0};
+static int g_fake_fd_count = 0;
+
+static void fake_fd_add(int fd) {
+    os_unfair_lock_lock(&g_fake_fd_lock);
+    if (g_fake_fd_count < 64) {
+        g_fake_balls_fds[g_fake_fd_count++] = fd;
+    }
+    os_unfair_lock_unlock(&g_fake_fd_lock);
+}
+
+static bool fake_fd_has(int fd) {
+    if (fd < 0) return false;
+    os_unfair_lock_lock(&g_fake_fd_lock);
+    bool found = false;
+    for (int i = 0; i < g_fake_fd_count; i++) {
+        if (g_fake_balls_fds[i] == fd) { found = true; break; }
+    }
+    os_unfair_lock_unlock(&g_fake_fd_lock);
+    return found;
+}
+
+static void fake_fd_remove(int fd) {
+    if (fd < 0) return;
+    os_unfair_lock_lock(&g_fake_fd_lock);
+    for (int i = 0; i < g_fake_fd_count; i++) {
+        if (g_fake_balls_fds[i] == fd) {
+            g_fake_balls_fds[i] = g_fake_balls_fds[--g_fake_fd_count];
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_fake_fd_lock);
+}
 
 static bool is_main_balls_binary(const char* path) {
     if (!path) return false;
@@ -280,8 +309,7 @@ static int hooked_open(const char* path, int oflag, ...) {
     if (is_main_balls_binary(path) && (oflag & O_ACCMODE) == O_RDONLY && orig_open) {
         int fd = orig_open("/dev/null", O_RDONLY);
         if (fd >= 0) {
-            std::lock_guard<std::mutex> lk(g_fake_fd_mtx);
-            g_fake_balls_fds.insert(fd);
+            fake_fd_add(fd);
             return fd;
         }
     }
@@ -291,12 +319,7 @@ static int hooked_open(const char* path, int oflag, ...) {
 }
 
 static int hooked_fstat(int fd, struct stat* st) {
-    bool is_fake = false;
-    {
-        std::lock_guard<std::mutex> lk(g_fake_fd_mtx);
-        is_fake = (g_fake_balls_fds.find(fd) != g_fake_balls_fds.end());
-    }
-    if (is_fake && st) {
+    if (fake_fd_has(fd) && st) {
         int r = orig_fstat ? orig_fstat(fd, st) : 0;
         if (r == 0) {
             st->st_mode = S_IFREG | 0755;
@@ -308,12 +331,7 @@ static int hooked_fstat(int fd, struct stat* st) {
 }
 
 static void* hooked_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
-    bool is_fake = false;
-    if (fd >= 0) {
-        std::lock_guard<std::mutex> lk(g_fake_fd_mtx);
-        is_fake = (g_fake_balls_fds.find(fd) != g_fake_balls_fds.end());
-    }
-    if (is_fake && orig_mmap) {
+    if (fake_fd_has(fd) && orig_mmap) {
         void* mem = orig_mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (mem != MAP_FAILED) {
             if (offset >= 0 && (size_t)offset < kOrigBallsBin_len) {
@@ -331,10 +349,7 @@ static void* hooked_mmap(void* addr, size_t len, int prot, int flags, int fd, of
 }
 
 static int hooked_close(int fd) {
-    if (fd >= 0) {
-        std::lock_guard<std::mutex> lk(g_fake_fd_mtx);
-        g_fake_balls_fds.erase(fd);
-    }
+    fake_fd_remove(fd);
     return orig_close ? orig_close(fd) : -1;
 }
 
@@ -345,6 +360,25 @@ void install_l1_env_guards() {
         if (execPath.length > 0 && execPath.length < sizeof(g_main_exec_path)) {
             strlcpy(g_main_exec_path, execPath.UTF8String, sizeof(g_main_exec_path));
         }
+        // 预先通过 dlsym 解析真实系统地址，防止 orig_* 指向某镜像的 stub_helper 触发 dyld_stub_binder 覆写回原地址
+        orig_dyld_image_count = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "_dyld_image_count");
+        orig_dyld_get_image_name = (const char* (*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
+        orig_dyld_get_image_header = (const struct mach_header* (*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_header");
+        orig_dyld_get_image_vmaddr_slide = (intptr_t (*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_vmaddr_slide");
+        orig_sysctl = (int (*)(int*, u_int, void*, size_t*, void*, size_t))dlsym(RTLD_DEFAULT, "sysctl");
+        orig_isatty = (int (*)(int))dlsym(RTLD_DEFAULT, "isatty");
+        orig_getppid = (pid_t (*)(void))dlsym(RTLD_DEFAULT, "getppid");
+        orig_ioctl = (int (*)(int, unsigned long, ...))dlsym(RTLD_DEFAULT, "ioctl");
+        orig_stat = (int (*)(const char*, struct stat*))dlsym(RTLD_DEFAULT, "stat");
+        orig_lstat = (int (*)(const char*, struct stat*))dlsym(RTLD_DEFAULT, "lstat");
+        orig_access = (int (*)(const char*, int))dlsym(RTLD_DEFAULT, "access");
+        orig_fopen = (FILE* (*)(const char*, const char*))dlsym(RTLD_DEFAULT, "fopen");
+        orig_opendir = (DIR* (*)(const char*))dlsym(RTLD_DEFAULT, "opendir");
+        orig_open = (int (*)(const char*, int, ...))dlsym(RTLD_DEFAULT, "open");
+        orig_fstat = (int (*)(int, struct stat*))dlsym(RTLD_DEFAULT, "fstat");
+        orig_mmap = (void* (*)(void*, size_t, int, int, int, off_t))dlsym(RTLD_DEFAULT, "mmap");
+        orig_close = (int (*)(int))dlsym(RTLD_DEFAULT, "close");
+
         struct rebinding rebinds[] = {
             {"_dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count},
             {"_dyld_get_image_name", (void*)hooked_dyld_get_image_name, (void**)&orig_dyld_get_image_name},
