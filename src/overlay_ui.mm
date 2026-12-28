@@ -17,12 +17,21 @@ static uint64_t monotonic_ms() {
 }
 
 @interface BobOverlayVC : UIViewController
+@property (nonatomic, copy) void (^onLayout)(CGSize size);
 @end
 
 @implementation BobOverlayVC
 - (BOOL)prefersStatusBarHidden { return YES; }
+- (BOOL)shouldAutorotate { return YES; }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
-    return UIInterfaceOrientationMaskLandscape | UIInterfaceOrientationMaskAll;
+    return UIInterfaceOrientationMaskLandscape;
+}
+- (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation {
+    return UIInterfaceOrientationLandscapeRight;
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (self.onLayout) self.onLayout(self.view.bounds.size);
 }
 @end
 
@@ -127,6 +136,22 @@ static uint64_t monotonic_ms() {
     self.overlayWindow.rootViewController = vc;
     self.overlayWindow.hidden = NO;
 
+    __weak typeof(self) weakSelf = self;
+    vc.onLayout = ^(CGSize sz) {
+        if (sz.width < 100 || sz.height < 100) return;
+        // Keep panel centered when rotating to landscape
+        if (weakSelf.panelView && weakSelf.panelView.hidden) {
+            CGRect pf = weakSelf.panelView.frame;
+            pf.origin.x = (sz.width - pf.size.width) / 2.0;
+            pf.origin.y = (sz.height - pf.size.height) / 2.0;
+            weakSelf.panelView.frame = pf;
+        }
+        if (weakSelf.spitFab)    weakSelf.spitFab.frame    = CGRectMake(sz.width - 88,  sz.height - 140, 58, 58);
+        if (weakSelf.fovFab)     weakSelf.fovFab.frame     = CGRectMake(sz.width - 88,  sz.height - 206, 50, 50);
+        if (weakSelf.split16Fab) weakSelf.split16Fab.frame = CGRectMake(sz.width - 152, sz.height - 140, 54, 54);
+        if (weakSelf.comboFab)   weakSelf.comboFab.frame   = CGRectMake(sz.width - 152, sz.height - 206, 52, 52);
+    };
+
     // Hot-toggleable iOS system-level anti-record secure canvas
     self.antiRecordField = [[UITextField alloc] initWithFrame:vc.view.bounds];
     self.antiRecordField.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -201,7 +226,7 @@ static uint64_t monotonic_ms() {
     [self.panelView addSubview:header];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 7, 260, 22)];
-    title.text = @"Bob iOS Ultra v2.3 (19.6.4+)";
+    title.text = @"Bob iOS Ultra v2.4 (19.6.4+)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:14];
     [header addSubview:title];

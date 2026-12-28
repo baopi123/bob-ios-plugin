@@ -44,6 +44,17 @@ def pack_ipa(src_ipa: str, dylib_path: str, out_ipa: str):
     main_bin = os.path.join(app_dir, os.path.splitext(os.path.basename(app_dir))[0])
     add_lc_load_dylib(main_bin, f'@executable_path/Frameworks/{dylib_name}')
 
+    # Patch Unity Application.version inside Data/globalgamemanagers (19.6.4 -> 19.7.6, same 6-byte length)
+    ggm = os.path.join(app_dir, 'Data', 'globalgamemanagers')
+    if os.path.exists(ggm):
+        gdata = bytearray(open(ggm, 'rb').read())
+        old_v, new_v = b'19.6.4', b'19.7.6'
+        idx = gdata.find(old_v)
+        if idx != -1:
+            gdata[idx:idx+len(old_v)] = new_v
+            open(ggm, 'wb').write(gdata)
+            print(f'[OK] Patched globalgamemanagers Application.version @ {hex(idx)}: 19.6.4 -> 19.7.6')
+
     with zipfile.ZipFile(out_ipa, 'w', zipfile.ZIP_DEFLATED) as zout:
         for root, _, files in os.walk(work):
             for f in files:
