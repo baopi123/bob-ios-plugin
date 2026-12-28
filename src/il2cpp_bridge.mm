@@ -13,6 +13,7 @@ using fn_class_from_name_t         = Class* (*)(const Image*, const char*, const
 using fn_class_get_parent_t        = Class* (*)(Class*);
 using fn_object_get_class_t        = Class* (*)(void*);
 using fn_class_get_field_t         = FieldInfo* (*)(Class*, const char*);
+using fn_class_get_fields_t        = FieldInfo* (*)(Class*, void**);
 using fn_field_get_flags_t         = int (*)(FieldInfo*);
 using fn_field_get_offset_t        = size_t (*)(FieldInfo*);
 using fn_field_static_get_t        = void (*)(FieldInfo*, void*);
@@ -35,6 +36,7 @@ fn_class_from_name_t       p_class_from_name = nullptr;
 fn_class_get_parent_t      p_class_get_parent = nullptr;
 fn_object_get_class_t      p_object_get_class = nullptr;
 fn_class_get_field_t       p_class_get_field = nullptr;
+fn_class_get_fields_t      p_class_get_fields = nullptr;
 fn_field_get_flags_t       p_field_get_flags = nullptr;
 fn_field_get_offset_t      p_field_get_offset = nullptr;
 fn_field_static_get_t      p_field_static_get = nullptr;
@@ -87,6 +89,7 @@ void* resolve_uf_symbol(const char* sym_name) {
     if (!sym_name) return nullptr;
     uintptr_t fallback_va = 0;
     if (strcmp(sym_name, "SendSceneCmd") == 0) fallback_va = 0x27dd08;
+    else if (strcmp(sym_name, "UdpSendOpt") == 0) fallback_va = 0x1c3d408;
     return resolve_symbol_with_va(sym_name, fallback_va);
 }
 
@@ -99,6 +102,7 @@ bool init() {
     p_class_get_parent      = (fn_class_get_parent_t)resolve_symbol_with_va("il2cpp_class_get_parent", 0x1711e10);
     p_object_get_class      = (fn_object_get_class_t)resolve_symbol_with_va("il2cpp_object_get_class", 0x1712814);
     p_class_get_field       = (fn_class_get_field_t)resolve_symbol_with_va("il2cpp_class_get_field_from_name", 0x1711dfc);
+    p_class_get_fields      = (fn_class_get_fields_t)resolve_symbol_with_va("il2cpp_class_get_fields", 0x1711de8);
     p_field_get_flags       = (fn_field_get_flags_t)resolve_symbol_with_va("il2cpp_field_get_flags", 0x17125e8);
     p_field_get_offset      = (fn_field_get_offset_t)resolve_symbol_with_va("il2cpp_field_get_offset", 0x17125f0);
     p_field_static_get      = (fn_field_static_get_t)resolve_symbol_with_va("il2cpp_field_static_get_value", 0x171260c);
@@ -250,9 +254,66 @@ bool field_is_static(FieldInfo* field) {
     return (p_field_get_flags(field) & 0x0010) != 0; // FIELD_ATTRIBUTE_STATIC
 }
 
+FieldInfo* next_field(Class* klass, void** iter) {
+    if (!g_ready || !klass || !iter || !p_class_get_fields) return nullptr;
+    return p_class_get_fields(klass, iter);
+}
+
+const char* field_get_name(FieldInfo* field) {
+    if (!g_ready || !field || !p_field_get_name) return nullptr;
+    return p_field_get_name(field);
+}
+
 size_t get_field_offset(FieldInfo* field) {
     if (!g_ready || !field) return 0;
     return p_field_get_offset(field);
+}
+
+void* find_member_object_by_class(void* obj, Class* target_cls) {
+    if (!g_ready || !is_valid_ptr(obj) || !target_cls || !p_class_get_fields || !p_object_get_class) return nullptr;
+    Class* cur = p_object_get_class(obj);
+    for (int depth = 0; depth < 6 && cur; ++depth) {
+        void* iter = nullptr;
+        while (FieldInfo* f = p_class_get_fields(cur, &iter)) {
+            void* val = nullptr;
+            if (field_is_static(f)) {
+                get_static_field_value(f, &val);
+            } else {
+                size_t off = get_field_offset(f);
+                if (off > 0 && off < 0x2000) read_field(obj, off, val);
+            }
+            if (is_valid_ptr(val)) {
+                Class* vc = p_object_get_class(val);
+                if (vc && (vc == target_cls || class_get_parent(vc) == target_cls)) {
+                    return val;
+                }
+            }
+        }
+        cur = class_get_parent(cur);
+    }
+    return nullptr;
+}
+
+void* find_native_ptr_field(void* obj, bool (*predicate)(void*)) {
+    if (!g_ready || !is_valid_ptr(obj) || !predicate || !p_class_get_fields || !p_object_get_class) return nullptr;
+    Class* cur = p_object_get_class(obj);
+    for (int depth = 0; depth < 6 && cur; ++depth) {
+        void* iter = nullptr;
+        while (FieldInfo* f = p_class_get_fields(cur, &iter)) {
+            void* val = nullptr;
+            if (field_is_static(f)) {
+                get_static_field_value(f, &val);
+            } else {
+                size_t off = get_field_offset(f);
+                if (off > 0 && off < 0x2000) read_field(obj, off, val);
+            }
+            if (is_valid_ptr(val) && predicate(val)) {
+                return val;
+            }
+        }
+        cur = class_get_parent(cur);
+    }
+    return nullptr;
 }
 
 const MethodInfo* find_method(Class* klass, const char* method_name, int args_count) {

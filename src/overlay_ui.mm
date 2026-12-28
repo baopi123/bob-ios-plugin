@@ -381,7 +381,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.panelView addSubview:header];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 280, 22)];
-    title.text = @"Bob iOS Ultra v3.0 Pro (19.6.4+)";
+    title.text = @"Bob iOS Ultra v3.1 Pro (19.6.4+)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:14];
     [header addSubview:title];
@@ -526,11 +526,11 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     NSInteger tab = self.tabControl.selectedSegmentIndex;
     CGFloat y = 6;
 
-    if (tab == 0) { // 无痕视野（标杆 1.80x，最高 2.40x 严格全图不超边界）
-        [self addSwitchRow:@"无痕视野开关 (保留原生缩放)" y:y on:cfg.view_enabled tag:101]; y += 36;
-        [self addSliderRow:[NSString stringWithFormat:@"视野倍率: %.2fx (标杆1.80x · 最大全图)", cfg.view_scale] y:y min:1.00f max:2.40f val:cfg.view_scale tag:201]; y += 48;
+    if (tab == 0) { // 无痕视野（实测校准：3.2=原生1.0x，5.8=标杆1.8x，7.2=全图上限）
+        [self addSwitchRow:@"无痕视野开关 (关闭恢复原生)" y:y on:cfg.view_enabled tag:101]; y += 36;
+        [self addSliderRow:[NSString stringWithFormat:@"视野倍率: %.2fx (标杆1.80x · 最大2.25x全图)", cfg.view_scale] y:y min:1.00f max:2.25f val:cfg.view_scale tag:201]; y += 48;
 
-        NSArray<NSString *> *presetTitles = @[@"1.30x 轻微", @"1.60x 舒适", @"1.80x 标杆", @"2.35x 全图"];
+        NSArray<NSString *> *presetTitles = @[@"1.30x 轻微", @"1.60x 舒适", @"1.80x 标杆", @"2.25x 全图"];
         CGFloat bw = 82.0, gap = 8.0;
         for (int i = 0; i < 4; i++) {
             UIButton *pb = [self addActionButton:presetTitles[i]
@@ -542,7 +542,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         y += 36;
 
         [self addSwitchRow:@"一键全图宽视野" y:y on:cfg.desktop_view tag:102]; y += 36;
-        [self addSliderRow:[NSString stringWithFormat:@"全图视野倍率: %.2fx (不超地图)", cfg.desktop_scale] y:y min:1.50f max:2.40f val:cfg.desktop_scale tag:202]; y += 48;
+        [self addSliderRow:[NSString stringWithFormat:@"全图视野倍率: %.2fx (不超地图)", cfg.desktop_scale] y:y min:1.40f max:2.25f val:cfg.desktop_scale tag:202]; y += 48;
         [self addSwitchRow:@"视野平滑阻尼 (Smooth Lerp)" y:y on:cfg.view_smooth tag:120]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"大视野名字同步放大: %.2fx", cfg.name_size] y:y min:0.80f max:2.50f val:cfg.name_size tag:208]; y += 48;
     } else if (tab == 1) { // 吐球
@@ -702,7 +702,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 }
 
 - (void)onFovPreset:(UIButton *)btn {
-    static const float kPresets[4] = { 1.30f, 1.60f, 1.80f, 2.35f };
+    static const float kPresets[4] = { 1.30f, 1.60f, 1.80f, 2.25f };
     NSInteger idx = btn.tag - 400;
     if (idx < 0 || idx > 3) return;
     auto &cfg = bob_cfg::get();

@@ -32,6 +32,13 @@ FieldInfo* find_singleton_field(Class* klass);
 const MethodInfo* find_singleton_getter(Class* klass);
 bool field_is_static(FieldInfo* field);
 size_t get_field_offset(FieldInfo* field);
+// Enumerate fields of klass (including parents) via il2cpp_class_get_fields
+FieldInfo* next_field(Class* klass, void** iter);
+const char* field_get_name(FieldInfo* field);
+// Scan instance/static reference fields of an object to locate a member whose runtime class matches target_cls
+void* find_member_object_by_class(void* obj, Class* target_cls);
+// Scan fields of an object to locate a native IntPtr satisfying a custom predicate
+void* find_native_ptr_field(void* obj, bool (*predicate)(void*));
 const MethodInfo* find_method(Class* klass, const char* method_name, int args_count);
 
 bool get_static_field_value(FieldInfo* field, void* out_val);

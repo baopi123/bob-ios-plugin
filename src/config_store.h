@@ -10,7 +10,7 @@ struct Settings {
     bool  desktop_view      = false;
     bool  view_smooth       = true;   // 镜头平滑无痕跟手
     float view_scale        = 1.80f;
-    float desktop_scale     = 2.35f;
+    float desktop_scale     = 2.25f;
     float name_size         = 1.00f;  // 大视野同步放大球体名字 (1.0~2.5x)
 
     // 2. 吐球

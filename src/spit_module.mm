@@ -9,27 +9,28 @@
 namespace spit_mod {
 
 namespace {
-// Fallback C export: int SendSceneCmd(uint32_t userid, int cmd, int power, int way)
 using fn_send_scene_cmd_t = int (*)(uint32_t, int, int, int);
-
 fn_send_scene_cmd_t       g_fn_send_scene_cmd = nullptr;
 
-// Native C# match spit path on GameCoreCenter (same UDP pipeline as SendDevide)
 il2cpp::Class*            g_cls_core = nullptr;
-const il2cpp::MethodInfo* g_m_send_spit_0 = nullptr;     // SendSpit() / SendSpiting() / SendSpitingMin()
-const il2cpp::MethodInfo* g_m_send_spit_1 = nullptr;     // SendSpit(bool) / SendSpiting(bool)
-size_t                    g_off_last_spit = 0;           // lastSendSpiting (float/double CD)
-size_t                    g_off_last_spit_min = 0;       // lastSendSpitingMin
-size_t                    g_off_spit_dt = 0;             // SpitingDeltaTime (float)
-size_t                    g_off_auto_spit = 0;           // AutoSpiting (bool)
-size_t                    g_off_player_spit = 0;         // PlayerSpiting (bool)
+const il2cpp::MethodInfo* g_m_send_spiting = nullptr;
+const il2cpp::MethodInfo* g_m_send_spiting_min = nullptr;
+const il2cpp::MethodInfo* g_m_on_feed = nullptr;
+const il2cpp::MethodInfo* g_m_send_spit = nullptr;
+
+size_t                    g_off_last_spit = 0;       // lastSendSpiting
+size_t                    g_off_last_spit_min = 0;   // lastSendSpitingMin
+size_t                    g_off_spit_dt = 0;         // SpitingDeltaTime
+size_t                    g_off_auto_spit = 0;       // AutoSpiting (bool)
+size_t                    g_off_player_spit = 0;     // PlayerSpiting (bool)
+size_t                    g_off_free_spit = 0;       // FreeTypeSpiting (bool)
 
 std::atomic<bool>     g_holding{false};
 std::atomic<int>      g_burst_rem{0};
 std::atomic<uint32_t> g_sent_count{0};
 uint64_t              g_last_fire_ms = 0;
 uint32_t              g_rng_state = 0x13579bdfu;
-bool                  g_was_auto_spit = false;
+bool                  g_was_spit_flags_on = false;
 const char*           g_mode_name = "NONE";
 
 int next_jitter(int max_jitter) {
@@ -50,28 +51,24 @@ void init_symbols() {
         const auto& sym = cloud_upd::symbols();
         g_cls_core = il2cpp::find_class("", sym.core_center_class.c_str());
         if (g_cls_core) {
-            // Try 0-arg native match spit methods first
-            static const char* kSpit0[] = { "SendSpit", "SendSpiting", "SendSpitingMin", "OnFeed", "Feed", "SendFeed" };
-            for (const char* name : kSpit0) {
-                g_m_send_spit_0 = il2cpp::find_method(g_cls_core, name, 0);
-                if (g_m_send_spit_0) { g_mode_name = name; break; }
-            }
-            if (!g_m_send_spit_0) {
-                static const char* kSpit1[] = { "SendSpit", "SendSpiting", "SendSpitingMin", "OnFeed" };
-                for (const char* name : kSpit1) {
-                    g_m_send_spit_1 = il2cpp::find_method(g_cls_core, name, 1);
-                    if (g_m_send_spit_1) { g_mode_name = name; break; }
-                }
-            }
+            g_m_send_spiting     = il2cpp::find_method(g_cls_core, "SendSpiting", 0);
+            g_m_send_spiting_min = il2cpp::find_method(g_cls_core, "SendSpitingMin", 0);
+            g_m_on_feed          = il2cpp::find_method(g_cls_core, "OnFeed", 0);
+            g_m_send_spit        = il2cpp::find_method(g_cls_core, "SendSpit", 0);
+
             g_off_last_spit     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "lastSendSpiting"));
             g_off_last_spit_min = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "lastSendSpitingMin"));
             g_off_spit_dt       = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "SpitingDeltaTime"));
             g_off_auto_spit     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "AutoSpiting"));
             g_off_player_spit   = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "PlayerSpiting"));
-            if (!g_m_send_spit_0 && !g_m_send_spit_1) {
-                if (g_off_auto_spit || g_off_player_spit) g_mode_name = "AutoSpit";
-                else if (g_fn_send_scene_cmd) g_mode_name = "CMD";
-            }
+            g_off_free_spit     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "FreeTypeSpiting"));
+
+            if (g_m_send_spiting)          g_mode_name = "Spiting";
+            else if (g_m_send_spiting_min) g_mode_name = "SpitMin";
+            else if (g_m_on_feed)          g_mode_name = "OnFeed";
+            else if (g_off_player_spit || g_off_auto_spit) g_mode_name = "Flag+Spit";
+            else if (g_m_send_spit)        g_mode_name = "SendSpit";
+            else if (g_fn_send_scene_cmd)  g_mode_name = "CMD";
         }
     }
     if (strcmp(g_mode_name, "NONE") == 0 && g_fn_send_scene_cmd) {
@@ -79,10 +76,12 @@ void init_symbols() {
     }
 }
 
-bool is_ready() { return g_m_send_spit_0 != nullptr || g_m_send_spit_1 != nullptr || g_off_auto_spit != 0 || g_off_player_spit != 0 || g_fn_send_scene_cmd != nullptr; }
+bool is_ready() {
+    return g_m_send_spiting || g_m_send_spiting_min || g_m_on_feed || g_m_send_spit ||
+           g_off_player_spit || g_off_auto_spit || g_fn_send_scene_cmd;
+}
 
 const char* mode_tag() { return g_mode_name; }
-
 void set_holding(bool holding) { g_holding.store(holding); }
 bool is_holding() { return g_holding.load(); }
 void fire_burst(int count) { if (count > 0) g_burst_rem.store(count); }
@@ -92,33 +91,37 @@ bool fire_once(void* core_inst, uint32_t self_pid) {
     if (self_pid == 0) return false;
     init_symbols();
 
-    // 1. Primary: invoke native GameCoreCenter C# spit method (works in all real online matches)
+    bool fired = false;
     if (il2cpp::is_valid_ptr(core_inst)) {
-        // Clear internal spit cooldown timer so high-speed spit is never gated
+        // Clear CD timers (write float 0.0f)
         if (g_off_last_spit)     il2cpp::write_field<float>(core_inst, g_off_last_spit, 0.0f);
         if (g_off_last_spit_min) il2cpp::write_field<float>(core_inst, g_off_last_spit_min, 0.0f);
-        if (g_m_send_spit_0) {
-            il2cpp::runtime_invoke(g_m_send_spit_0, core_inst, nullptr);
-            g_sent_count.fetch_add(1);
-            return true;
-        }
-        if (g_m_send_spit_1) {
-            uint8_t flag = 1;
-            void* args[1] = { &flag };
-            il2cpp::runtime_invoke(g_m_send_spit_1, core_inst, args);
-            g_sent_count.fetch_add(1);
-            return true;
+
+        // Prefer SendSpiting / SendSpitingMin / OnFeed over bare SendSpit
+        if (g_m_send_spiting) {
+            il2cpp::runtime_invoke(g_m_send_spiting, core_inst, nullptr);
+            fired = true;
+        } else if (g_m_send_spiting_min) {
+            il2cpp::runtime_invoke(g_m_send_spiting_min, core_inst, nullptr);
+            fired = true;
+        } else if (g_m_on_feed) {
+            il2cpp::runtime_invoke(g_m_on_feed, core_inst, nullptr);
+            fired = true;
+        } else if (g_m_send_spit) {
+            il2cpp::runtime_invoke(g_m_send_spit, core_inst, nullptr);
+            fired = true;
         }
     }
 
-    // 2. Fallback: direct C SendSceneCmd
-    if (g_fn_send_scene_cmd) {
-        int cmd = cloud_upd::symbols().spit_cmd_id; // default 8
+    // Co-trigger C SendSceneCmd as fallback when no SendSpiting/OnFeed exists
+    if (!fired && g_fn_send_scene_cmd) {
+        int cmd = cloud_upd::symbols().spit_cmd_id;
         g_fn_send_scene_cmd(self_pid, cmd, 0, 0);
-        g_sent_count.fetch_add(1);
-        return true;
+        fired = true;
     }
-    return false;
+
+    if (fired) g_sent_count.fetch_add(1);
+    return fired;
 }
 
 void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
@@ -126,22 +129,23 @@ void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
     bool burst = (g_burst_rem.load() > 0);
     bool want = (g_holding.load() || cfg.spit_enabled || burst);
 
-    // Sync native AutoSpiting / PlayerSpiting state flags on GameCoreCenter when holding/releasing
+    // ALWAYS drive GameCoreCenter native spit state flags (PlayerSpiting / AutoSpiting / SpitingDeltaTime)
+    // so Unity's own match Update() ejects spores via the real UDP NetUdpClient.UserOpt pipeline!
     if (il2cpp::is_valid_ptr(core_inst) && self_pid != 0) {
         if (want) {
             if (g_off_spit_dt) {
                 float dt = (cfg.spit_ms > 10 ? cfg.spit_ms : 12) / 1000.0f;
                 il2cpp::write_field<float>(core_inst, g_off_spit_dt, dt);
             }
-            if (!g_m_send_spit_0 && !g_m_send_spit_1) {
-                if (g_off_auto_spit)   il2cpp::write_field<uint8_t>(core_inst, g_off_auto_spit, 1);
-                if (g_off_player_spit) il2cpp::write_field<uint8_t>(core_inst, g_off_player_spit, 1);
-                g_was_auto_spit = true;
-            }
-        } else if (g_was_auto_spit) {
-            if (g_off_auto_spit)   il2cpp::write_field<uint8_t>(core_inst, g_off_auto_spit, 0);
+            if (g_off_player_spit) il2cpp::write_field<uint8_t>(core_inst, g_off_player_spit, 1);
+            if (g_off_auto_spit)   il2cpp::write_field<uint8_t>(core_inst, g_off_auto_spit, 1);
+            if (g_off_free_spit)   il2cpp::write_field<uint8_t>(core_inst, g_off_free_spit, 1);
+            g_was_spit_flags_on = true;
+        } else if (g_was_spit_flags_on) {
             if (g_off_player_spit) il2cpp::write_field<uint8_t>(core_inst, g_off_player_spit, 0);
-            g_was_auto_spit = false;
+            if (g_off_auto_spit)   il2cpp::write_field<uint8_t>(core_inst, g_off_auto_spit, 0);
+            if (g_off_free_spit)   il2cpp::write_field<uint8_t>(core_inst, g_off_free_spit, 0);
+            g_was_spit_flags_on = false;
         }
     }
 

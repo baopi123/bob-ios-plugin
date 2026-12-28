@@ -63,6 +63,7 @@ il2cpp::FieldInfo* g_f_equip_dict = nullptr;
 il2cpp::Class*     g_cls_shop_base = nullptr;
 size_t             g_off_shop_id = 0;
 size_t             g_off_shop_type = 0;
+size_t             g_off_shop_icon = 0;
 const il2cpp::MethodInfo* g_m_shop_name = nullptr;
 
 bool  g_has_orig_atime = false;
@@ -284,6 +285,7 @@ void init_symbols() {
         if (g_cls_shop_base) {
             g_off_shop_id   = il2cpp::get_field_offset(il2cpp::find_field(g_cls_shop_base, "Id"));
             g_off_shop_type = il2cpp::get_field_offset(il2cpp::find_field(g_cls_shop_base, "EquipType"));
+            g_off_shop_icon = il2cpp::get_field_offset(il2cpp::find_field(g_cls_shop_base, "Icon"));
             g_m_shop_name   = il2cpp::find_method(g_cls_shop_base, "get_Name", 0);
         }
     }
@@ -404,12 +406,31 @@ bool refresh_catalog() {
         if (seen_ids.count(sid)) continue;
         if (g_off_shop_type) il2cpp::read_field(val, g_off_shop_type, etype);
 
+        // 严格过滤非皮肤道具（config.unity3d 实证：0=宝箱、1=材料道具、>=15=钥匙/礼包/头像框/气泡/彩豆人）
+        if (etype < 2 || etype > 14) continue;
+
+        // 二次按 Icon 前缀过滤任何混入的道具/宝箱/头像框
+        if (g_off_shop_icon) {
+            void* icon_obj = nullptr;
+            if (il2cpp::read_field(val, g_off_shop_icon, icon_obj) && il2cpp::is_valid_ptr(icon_obj)) {
+                std::string icon_str = il2cpp::read_string(icon_obj);
+                if (icon_str.rfind("daoju_", 0) == 0 ||
+                    icon_str.rfind("chests_", 0) == 0 ||
+                    icon_str.rfind("VIPkuang_", 0) == 0 ||
+                    icon_str.rfind("dazhuanpan_", 0) == 0 ||
+                    icon_str.rfind("touxiang_", 0) == 0 ||
+                    icon_str.rfind("Map_", 0) == 0) {
+                    continue;
+                }
+            }
+        }
+
         std::string sname;
         if (g_m_shop_name) {
             void* str_obj = il2cpp::runtime_invoke(g_m_shop_name, val, nullptr);
             if (str_obj) sname = il2cpp::read_string(str_obj);
         }
-        if (sname.empty()) sname = "皮肤 #" + std::to_string(sid);
+        if (sname.empty()) continue;
 
         seen_ids.insert(sid);
         loaded.push_back({sid, etype, std::move(sname)});
@@ -434,20 +455,20 @@ std::vector<int> get_categories() {
 
 std::string category_name(int equip_type) {
     switch (equip_type) {
-        case 0:  return "默认";
-        case 1:  return "光环";
-        case 2:  return "孢子";
-        case 3:  return "残影";
+        case 2:  return "光环";
+        case 3:  return "孢子";
         case 4:  return "圣衣";
-        case 5:  return "关键词";
-        case 6:  return "炫光";
+        case 5:  return "炫光";
+        case 6:  return "残影";
         case 7:  return "头饰";
         case 8:  return "腰饰";
         case 9:  return "穿戴";
         case 10: return "吞噬";
-        case 11: return "团战";
+        case 11: return "关键词";
         case 12: return "多形态";
-        default: return "分类" + std::to_string(equip_type);
+        case 13: return "团战皮肤";
+        case 14: return "特效皮肤";
+        default: return "皮肤" + std::to_string(equip_type);
     }
 }
 
