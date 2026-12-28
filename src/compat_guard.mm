@@ -6,6 +6,7 @@
 #import <mach-o/loader.h>
 #import <sys/sysctl.h>
 #import <sys/stat.h>
+#import <sys/ioctl.h>
 #import <unistd.h>
 #import <dirent.h>
 #import <errno.h>
@@ -274,13 +275,27 @@ static pid_t hooked_getppid(void) {
     return 1;
 }
 
+static int (*orig_ioctl)(int, unsigned long, ...) = nullptr;
+static int hooked_ioctl(int fd, unsigned long req, void* argp) {
+    if (fd == 1 && req == 0x40087468UL) {
+        errno = ENOTTY;
+        return -1;
+    }
+    return orig_ioctl ? orig_ioctl(fd, req, argp) : -1;
+}
+
 static BOOL is_jb_cpath(const char* p) {
     if (!p) return NO;
     return strstr(p, "Cydia") || strstr(p, "cydia") ||
            strstr(p, "MobileSubstrate") || strstr(p, "substrate") ||
-           strstr(p, "ellekit") || strstr(p, "/var/jb") ||
-           strstr(p, "nekojb") || strstr(p, "Sileo") ||
-           strstr(p, "/etc/apt") || strstr(p, "/private/var/lib/apt") ||
+           strstr(p, "substitute-inserter") || strstr(p, "ellekit") ||
+           strstr(p, "/var/jb") || strstr(p, "nekojb") ||
+           strstr(p, "jbloader") || strstr(p, "Sileo") ||
+           strstr(p, "IntelliScreen") || strstr(p, "clutch") ||
+           strstr(p, "overdrive.dylib") || strstr(p, "dream.trans.joy") ||
+           strstr(p, "entitlements_afc2d") || strstr(p, "/etc/apt") ||
+           strstr(p, "/private/var/lib/apt") || strstr(p, "/usr/bin/ssh") ||
+           strstr(p, "/usr/sbin/sshd") || strstr(p, "/bin/bash") ||
            strstr(p, "libbob_plugin") || strstr(p, "frida");
 }
 
@@ -330,6 +345,7 @@ void install_sdk_guards() {
             {"sysctl", (void*)hooked_sysctl, (void**)&orig_sysctl},
             {"isatty", (void*)hooked_isatty, (void**)&orig_isatty},
             {"getppid", (void*)hooked_getppid, (void**)&orig_getppid},
+            {"ioctl", (void*)hooked_ioctl, (void**)&orig_ioctl},
             {"stat", (void*)hooked_stat, (void**)&orig_stat},
             {"lstat", (void*)hooked_lstat, (void**)&orig_lstat},
             {"access", (void*)hooked_access, (void**)&orig_access},
