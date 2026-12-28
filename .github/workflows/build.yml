@@ -18,7 +18,7 @@ jobs:
           clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 \
             -dynamiclib -fobjc-arc -O2 -std=c++17 \
             -install_name "@executable_path/Frameworks/libbob_plugin.dylib" \
-            -framework UIKit -framework Foundation -framework QuartzCore \
+            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
             src/compat_guard.mm src/il2cpp_bridge.mm src/config_store.mm src/cloud_updater.mm \
             src/spit_module.mm src/split_macro.mm src/skin_module.mm \
             src/scene_controller.mm src/overlay_ui.mm \
