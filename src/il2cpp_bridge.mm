@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
+#include <atomic>
 #include <cstring>
 
 namespace il2cpp {
@@ -29,6 +30,10 @@ using fn_class_get_name_t          = const char* (*)(Class*);
 using fn_string_chars_t            = const uint16_t* (*)(void*);
 using fn_string_length_t           = int32_t (*)(void*);
 using fn_string_new_t              = void* (*)(const char*);
+using fn_class_is_subclass_of_t    = bool (*)(Class*, Class*, bool);
+using fn_field_get_type_t          = const void* (*)(FieldInfo*);
+using fn_method_get_param_t        = const void* (*)(const MethodInfo*, uint32_t);
+using fn_type_get_type_t           = int (*)(const void*);
 
 void*                      g_uf_handle = nullptr;
 uintptr_t                  g_uf_base = 0;
@@ -54,6 +59,11 @@ fn_class_get_name_t        p_class_get_name = nullptr;
 fn_string_chars_t          p_string_chars = nullptr;
 fn_string_length_t         p_string_length = nullptr;
 fn_string_new_t            p_string_new = nullptr;
+fn_class_is_subclass_of_t  p_class_is_subclass_of = nullptr;
+fn_field_get_type_t        p_field_get_type = nullptr;
+fn_method_get_param_t      p_method_get_param = nullptr;
+fn_type_get_type_t         p_type_get_type = nullptr;
+std::atomic<void*>         g_captured_scene_mgr{nullptr};
 bool g_ready = false;
 
 void locate_unity_framework() {
@@ -125,6 +135,10 @@ bool init() {
     p_string_chars          = (fn_string_chars_t)resolve_symbol_with_va("il2cpp_string_chars", 0x1712888);
     p_string_length         = (fn_string_length_t)resolve_symbol_with_va("il2cpp_string_length", 0x1712884);
     p_string_new            = (fn_string_new_t)resolve_symbol_with_va("il2cpp_string_new", 0x171288c);
+    p_class_is_subclass_of  = (fn_class_is_subclass_of_t)resolve_symbol_with_va("il2cpp_class_is_subclass_of", 0x1711dcc);
+    p_field_get_type        = (fn_field_get_type_t)resolve_symbol_with_va("il2cpp_field_get_type", 0x17125f4);
+    p_method_get_param      = (fn_method_get_param_t)resolve_symbol_with_va("il2cpp_method_get_param", 0x1712798);
+    p_type_get_type         = (fn_type_get_type_t)resolve_symbol_with_va("il2cpp_type_get_type", 0x1712908);
 
     if (p_domain_get && p_domain_get_assemblies && p_assembly_get_image &&
         p_class_from_name && p_class_get_field && p_field_get_offset) {
@@ -156,6 +170,37 @@ Class* object_get_class(void* obj) {
 Class* class_get_parent(Class* klass) {
     if (!g_ready || !is_valid_ptr(klass) || !p_class_get_parent) return nullptr;
     return p_class_get_parent(klass);
+}
+
+bool is_instance_of(void* obj, Class* base_cls) {
+    if (!g_ready || !base_cls || !is_readable_mem(obj, 16)) return false;
+    void* kptr = *reinterpret_cast<void**>(obj);
+    if (!is_readable_mem(kptr, 16)) return false;
+    Class* oc = p_object_get_class ? p_object_get_class(obj) : nullptr;
+    if (!oc) return false;
+    if (oc == base_cls) return true;
+    if (p_class_is_subclass_of) return p_class_is_subclass_of(oc, base_cls, false);
+    Class* cur = oc;
+    for (int d = 0; d < 8 && cur; ++d) {
+        if (cur == base_cls) return true;
+        cur = p_class_get_parent ? p_class_get_parent(cur) : nullptr;
+    }
+    return false;
+}
+
+int method_param_type(const MethodInfo* method, uint32_t index) {
+    if (!g_ready || !method || !p_method_get_param || !p_type_get_type) return -1;
+    const void* t = p_method_get_param(method, index);
+    if (!is_valid_ptr(t)) return -1;
+    return p_type_get_type(t);
+}
+
+void set_captured_scene_mgr(void* mgr) {
+    g_captured_scene_mgr.store(mgr, std::memory_order_release);
+}
+
+void* get_captured_scene_mgr() {
+    return g_captured_scene_mgr.load(std::memory_order_acquire);
 }
 
 std::string read_string(void* str_obj) {
@@ -345,18 +390,32 @@ void* find_member_object_by_class(void* obj, Class* target_cls) {
     return nullptr;
 }
 
+static bool is_pointer_sized_field(FieldInfo* f) {
+    if (!f || !p_field_get_type || !p_type_get_type) return false;
+    const void* ft = p_field_get_type(f);
+    if (!is_valid_ptr(ft)) return false;
+    int t = p_type_get_type(ft);
+    // IL2CPP_TYPE_I(0x18)=IntPtr, U(0x19)=UIntPtr, PTR(0x0f), CLASS(0x12), OBJECT(0x1c), I8(0x0a), U8(0x0b)
+    return (t == 0x18 || t == 0x19 || t == 0x0f || t == 0x12 || t == 0x1c || t == 0x0a || t == 0x0b);
+}
+
 void* find_native_ptr_field(void* obj, bool (*predicate)(void*)) {
-    if (!g_ready || !is_valid_ptr(obj) || !predicate || !p_class_get_fields || !p_object_get_class) return nullptr;
+    if (!g_ready || !is_readable_mem(obj, 16) || !predicate || !p_class_get_fields || !p_object_get_class) return nullptr;
     Class* cur = p_object_get_class(obj);
     for (int depth = 0; depth < 6 && cur; ++depth) {
         void* iter = nullptr;
         while (FieldInfo* f = p_class_get_fields(cur, &iter)) {
+            if (!is_pointer_sized_field(f)) continue;
             void* val = nullptr;
             if (field_is_static(f)) {
-                get_static_field_value(f, &val);
+                uint8_t sbuf[256] = {0};
+                get_static_field_value(f, sbuf);
+                memcpy(&val, sbuf, sizeof(val));
             } else {
                 size_t off = get_field_offset(f);
-                if (off > 0 && off < 0x2000) read_field(obj, off, val);
+                if (off > 0 && off < 0x2000 && is_readable_mem(reinterpret_cast<const uint8_t*>(obj) + off, 8)) {
+                    read_field(obj, off, val);
+                }
             }
             if (is_valid_ptr(val) && predicate(val)) {
                 return val;
@@ -373,11 +432,12 @@ void* find_static_native_ptr_field(Class* klass, bool (*predicate)(void*)) {
     for (int depth = 0; depth < 6 && cur; ++depth) {
         void* iter = nullptr;
         while (FieldInfo* f = p_class_get_fields(cur, &iter)) {
-            if (!field_is_static(f)) continue;
-            void* buf[2] = {nullptr, nullptr};
-            get_static_field_value(f, buf);
-            if (is_valid_ptr(buf[0]) && predicate(buf[0])) return buf[0];
-            if (is_valid_ptr(buf[1]) && predicate(buf[1])) return buf[1];
+            if (!field_is_static(f) || !is_pointer_sized_field(f)) continue;
+            uint8_t sbuf[256] = {0};
+            get_static_field_value(f, sbuf);
+            void* p0 = nullptr;
+            memcpy(&p0, sbuf, sizeof(p0));
+            if (is_valid_ptr(p0) && predicate(p0)) return p0;
         }
         cur = class_get_parent(cur);
     }

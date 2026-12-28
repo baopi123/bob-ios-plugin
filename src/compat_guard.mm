@@ -21,6 +21,7 @@
 #include "compat_guard.h"
 #include "cloud_updater.h"
 #include "config_store.h"
+#include "il2cpp_bridge.h"
 #include "orig_sig.h"
 #include "orig_balls_bin.h"
 #include "fishhook.h"
@@ -295,6 +296,65 @@ static bool is_main_balls_binary(const char* path) {
 static int (*orig_open)(const char*, int, ...) = nullptr;
 static int (*orig_fstat)(int, struct stat*) = nullptr;
 static int (*orig_close)(int) = nullptr;
+static void* (*orig_dlsym)(void*, const char*) = nullptr;
+
+// Ultra-lightweight pass-through wrappers to capture the live official SceneMgr* pointer
+// without scanning arbitrary memory (zero false positives, cleared automatically on UdpClose).
+static void* (*orig_udp_connect)(const char*, uint16_t) = nullptr;
+static int   (*orig_udp_recv)(void*, void*, void*) = nullptr;
+static int   (*orig_udp_send)(void*, uint16_t, const void*, uint32_t, uint8_t) = nullptr;
+static int   (*orig_udp_send_opt)(void*, uint8_t, uint8_t, uint8_t, uint8_t, uint16_t, uint16_t) = nullptr;
+static void  (*orig_udp_close)(void*) = nullptr;
+
+static void* hooked_udp_connect(const char* ip, uint16_t port) {
+    void* mgr = orig_udp_connect ? orig_udp_connect(ip, port) : nullptr;
+    if (mgr) il2cpp::set_captured_scene_mgr(mgr);
+    return mgr;
+}
+static int hooked_udp_recv(void* mgr, void* a, void* b) {
+    if (mgr) il2cpp::set_captured_scene_mgr(mgr);
+    return orig_udp_recv ? orig_udp_recv(mgr, a, b) : -1;
+}
+static int hooked_udp_send(void* mgr, uint16_t cmd, const void* data, uint32_t len, uint8_t flag) {
+    if (mgr) il2cpp::set_captured_scene_mgr(mgr);
+    return orig_udp_send ? orig_udp_send(mgr, cmd, data, len, flag) : -1;
+}
+static int hooked_udp_send_opt(void* mgr, uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t e, uint16_t f) {
+    if (mgr) il2cpp::set_captured_scene_mgr(mgr);
+    return orig_udp_send_opt ? orig_udp_send_opt(mgr, a, b, c, d, e, f) : -1;
+}
+static void hooked_udp_close(void* mgr) {
+    if (mgr && il2cpp::get_captured_scene_mgr() == mgr) {
+        il2cpp::set_captured_scene_mgr(nullptr);
+    }
+    if (orig_udp_close) orig_udp_close(mgr);
+}
+
+static void* hooked_dlsym(void* handle, const char* symbol) {
+    void* res = orig_dlsym ? orig_dlsym(handle, symbol) : nullptr;
+    if (!res || !symbol) return res;
+    if (strcmp(symbol, "UdpConnect") == 0) {
+        orig_udp_connect = (void* (*)(const char*, uint16_t))res;
+        return (void*)hooked_udp_connect;
+    }
+    if (strcmp(symbol, "UdpRecv") == 0) {
+        orig_udp_recv = (int (*)(void*, void*, void*))res;
+        return (void*)hooked_udp_recv;
+    }
+    if (strcmp(symbol, "UdpSend") == 0) {
+        orig_udp_send = (int (*)(void*, uint16_t, const void*, uint32_t, uint8_t))res;
+        return (void*)hooked_udp_send;
+    }
+    if (strcmp(symbol, "UdpSendOpt") == 0) {
+        orig_udp_send_opt = (int (*)(void*, uint8_t, uint8_t, uint8_t, uint8_t, uint16_t, uint16_t))res;
+        return (void*)hooked_udp_send_opt;
+    }
+    if (strcmp(symbol, "UdpClose") == 0) {
+        orig_udp_close = (void (*)(void*))res;
+        return (void*)hooked_udp_close;
+    }
+    return res;
+}
 static void* (*orig_mmap)(void*, size_t, int, int, int, off_t) = nullptr;
 
 static int hooked_open(const char* path, int oflag, ...) {
@@ -408,6 +468,7 @@ void install_l1_env_guards() {
         orig_fstat = (int (*)(int, struct stat*))dlsym(RTLD_DEFAULT, "fstat");
         orig_mmap = (void* (*)(void*, size_t, int, int, int, off_t))dlsym(RTLD_DEFAULT, "mmap");
         orig_close = (int (*)(int))dlsym(RTLD_DEFAULT, "close");
+        orig_dlsym = (void* (*)(void*, const char*))dlsym(RTLD_DEFAULT, "dlsym");
 
         struct rebinding rebinds[] = {
             {"_dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count},
@@ -427,6 +488,7 @@ void install_l1_env_guards() {
             {"fstat", (void*)hooked_fstat, (void**)&orig_fstat},
             {"mmap", (void*)hooked_mmap, (void**)&orig_mmap},
             {"close", (void*)hooked_close, (void**)&orig_close},
+            {"dlsym", (void*)hooked_dlsym, (void**)&orig_dlsym},
         };
         rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
         _dyld_register_func_for_add_image(on_dyld_image_added);

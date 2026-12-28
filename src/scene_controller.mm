@@ -192,13 +192,30 @@ void tick_main_thread(uint64_t now_ms) {
                         g_status.cur_view_div = cur;
                     }
                 } else {
-                    // 绝对定标：1.00x=3.00(原生) · 1.80x=5.40(参考标杆) · 2.25x=6.75(全图上限不超边界)
+                    // 自然呼吸无痕视野：按自己实时体重 + 分身球数计算动态呼吸基数，叠加无级倍率，绝不僵硬死锁、绝不滚雪球、严格不超全图
                     float scale = cfg.desktop_view ? cfg.desktop_scale : cfg.view_scale;
                     if (scale < 1.00f) scale = 1.00f;
                     if (scale > 2.25f) scale = 2.25f;
-                    constexpr float kNativeRefDiv  = 3.00f;
-                    constexpr float kFullMapMaxDiv = 6.75f;
-                    float target = kNativeRefDiv * scale;
+
+                    float self_score = 0.0f;
+                    int self_balls = 0;
+                    skin_mod::get_self_metrics(self_score, self_balls);
+
+                    float dyn_base = 2.85f;
+                    if (self_balls > 0) {
+                        // 对数体重呼吸 + 分身扩展呼吸（小球~2.55，中球~3.05，巨球/16分~3.55）
+                        float mass_term  = 0.19f * log10f(1.0f + fmaxf(self_score, 0.0f));
+                        float split_term = 0.042f * fminf((float)(self_balls - 1), 15.0f);
+                        dyn_base = 2.42f + mass_term + split_term;
+                        if (dyn_base < 2.45f) dyn_base = 2.45f;
+                        if (dyn_base > 3.65f) dyn_base = 3.65f;
+                    } else if (g_has_baseline_cam && g_baseline_div >= 2.2f && g_baseline_div <= 4.0f) {
+                        dyn_base = g_baseline_div;
+                    }
+
+                    constexpr float kFullMapMaxDiv = 6.60f;
+                    float target = dyn_base * scale;
+                    if (target < 2.35f) target = 2.35f;
                     if (target > kFullMapMaxDiv) target = kFullMapMaxDiv;
                     if (g_off_view_max_div) {
                         float cur_max = 0.0f;
@@ -207,7 +224,7 @@ void tick_main_thread(uint64_t now_ms) {
                         }
                     }
                     if (cfg.view_smooth && g_smooth_div > 1.0f && g_smooth_div < 10.0f) {
-                        g_smooth_div += (target - g_smooth_div) * 0.25f;
+                        g_smooth_div += (target - g_smooth_div) * 0.14f;
                     } else {
                         g_smooth_div = target;
                     }

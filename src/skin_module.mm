@@ -1,4 +1,5 @@
 #include "skin_module.h"
+#include "builtin_fx_catalog.h"
 #include "config_store.h"
 #include "cloud_updater.h"
 #include "il2cpp_bridge.h"
@@ -104,12 +105,14 @@ uint32_t g_frame_div = 0;
 std::vector<SkinEntry> g_catalog;
 int g_selected_equip_type = -1;
 
-// Live rank state (name_rank)
+// Live rank state (name_rank) & self dynamic metrics (for breathing FOV)
 std::mutex g_rank_mtx;
 std::vector<RankEntry> g_live_ranks;
 std::unordered_map<uint64_t, std::string> g_orig_names;
 std::unordered_map<uint64_t, int> g_applied_ranks;
 bool g_was_rank_on = false;
+float g_self_score_live = 0.0f;
+int   g_self_balls_live = 0;
 
 // Write ResManager.IsDisableGameSkin supporting both static and singleton-instance layouts
 bool write_disable_skin_raw(bool enabled) {
@@ -167,6 +170,9 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, boo
     std::unordered_map<uint64_t, PlayerAgg> agg_map;
     if (want_rank || restore_rank) agg_map.reserve(32);
 
+    float self_score_sum = 0.0f;
+    int   self_ball_cnt = 0;
+
     for (int32_t i = 0; i < count; ++i) {
         void* ball = nullptr;
         if (!il2cpp::read_field(items_arr, 0x20 + (size_t)i * 8, ball) || !il2cpp::is_valid_ptr(ball)) continue;
@@ -180,6 +186,15 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, boo
         if (g_off_ctrl_dc) {
             il2cpp::read_field(ball, g_off_ctrl_dc, dc);
             if (!il2cpp::is_valid_ptr(dc)) dc = nullptr;
+        }
+        if (is_self) {
+            self_ball_cnt++;
+            if (dc && g_off_cur_score) {
+                float sc = 0.0f;
+                if (il2cpp::read_field(dc, g_off_cur_score, sc) && sc > 0.0f && sc < 1e9f) {
+                    self_score_sum += sc;
+                }
+            }
         }
         if (dc && !g_atime_is_static && g_off_atime && cfg.merge_anim > 0.005f && cfg.merge_anim < 0.145f) {
             il2cpp::write_field<float>(dc, g_off_atime, cfg.merge_anim);
@@ -231,14 +246,16 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, boo
             }
         }
 
-        // 0. Instant mid-match skinless refresh on other players (or all balls when self override is off)
-        if (refresh_all_icons && g_m_set_icon && !(is_self && do_skin)) {
+        bool is_player_ball = g_cls_ctrl_player ? il2cpp::is_instance_of(ball, g_cls_ctrl_player) : true;
+
+        // 0. Instant mid-match skinless refresh on other players (strictly verified ControlPlayerBase!)
+        if (refresh_all_icons && is_player_ball && g_m_set_icon && !(is_self && do_skin)) {
             il2cpp::runtime_invoke(g_m_set_icon, ball, nullptr);
         }
 
         // 1. Real-time local PlayerBase skin override for own balls
         //    Coexists with skinless: enemy balls stay solid/clean while YOUR ball keeps your chosen skin!
-        if (do_skin && is_self && g_off_ctrl_player) {
+        if (do_skin && is_self && is_player_ball && g_off_ctrl_player) {
             void* player = nullptr;
             if (il2cpp::read_field(ball, g_off_ctrl_player, player) && il2cpp::is_valid_ptr(player)) {
                 if (cfg.custom_icon_id > 0 && g_off_icon_id) {
@@ -288,8 +305,9 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, boo
                     if (want_skinless) write_disable_skin_raw(true);
                 }
             }
-            // 1.5 Real-time Arrow FX override (ControlPlayer.curBallArrowFx + ReShowArrow)
-            if (!cfg.custom_arrow_fx.empty() && g_off_cur_arrow && g_m_reshow_arrow) {
+            // 1.5 Real-time Arrow FX override (ControlPlayer.curBallArrowFx + type-verified ReShowArrow)
+            if (!cfg.custom_arrow_fx.empty() && g_off_cur_arrow && g_cls_ctrl_pl &&
+                il2cpp::is_instance_of(ball, g_cls_ctrl_pl)) {
                 if (cfg.custom_arrow_fx != g_last_applied_arrow) {
                     g_arrow_applied_balls.clear();
                     g_last_applied_arrow = cfg.custom_arrow_fx;
@@ -297,9 +315,21 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, boo
                 if (g_arrow_applied_balls.find(ball) == g_arrow_applied_balls.end()) {
                     if (void* fx_str = il2cpp::new_string(cfg.custom_arrow_fx.c_str())) {
                         il2cpp::write_field<void*>(ball, g_off_cur_arrow, fx_str);
-                        uint8_t show_flag = 1;
-                        void* args[1] = { &show_flag };
-                        il2cpp::runtime_invoke(g_m_reshow_arrow, ball, args);
+                        if (g_m_reshow_arrow) {
+                            int ptype = il2cpp::method_param_type(g_m_reshow_arrow, 0);
+                            if (ptype == 0x02) { // System.Boolean
+                                uint8_t show_flag = 1;
+                                void* args[1] = { &show_flag };
+                                il2cpp::runtime_invoke(g_m_reshow_arrow, ball, args);
+                            } else if (ptype == 0x0e) { // System.String
+                                void* args[1] = { fx_str };
+                                il2cpp::runtime_invoke(g_m_reshow_arrow, ball, args);
+                            } else if (ptype == 0x08) { // System.Int32
+                                int32_t v = 1;
+                                void* args[1] = { &v };
+                                il2cpp::runtime_invoke(g_m_reshow_arrow, ball, args);
+                            }
+                        }
                         g_arrow_applied_balls.insert(ball);
                     }
                 }
@@ -319,6 +349,11 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, boo
                 il2cpp::runtime_invoke(g_m_set_local_scale, tf, args);
             }
         }
+    }
+
+    if (self_ball_cnt > 0) {
+        g_self_score_live = self_score_sum;
+        g_self_balls_live = self_ball_cnt;
     }
 
     if (do_skin && skin_changed) {
@@ -523,12 +558,45 @@ void restore_default() {
     }
 }
 
+static void append_builtin_fx(std::vector<SkinEntry>& loaded) {
+    std::unordered_set<int> seen_snd;
+    std::unordered_set<std::string> seen_arw;
+    for (const auto& e : loaded) {
+        if (e.equip_type == 123 && e.aux_int > 0) seen_snd.insert(e.aux_int);
+        if (e.equip_type == 901 && !e.aux_str.empty()) seen_arw.insert(e.aux_str);
+    }
+    for (const auto& a : kBuiltinAudios) {
+        if (!seen_snd.count(a.sound_id)) {
+            seen_snd.insert(a.sound_id);
+            loaded.push_back({a.id, 123, a.name, a.sound_id, ""});
+        }
+    }
+    for (const auto& ar : kBuiltinArrows) {
+        if (!seen_arw.count(ar.fx)) {
+            seen_arw.insert(ar.fx);
+            loaded.push_back({ar.id, 901, ar.name, 0, ar.fx});
+        }
+    }
+}
+
 bool refresh_catalog() {
     init_symbols();
-    if (!g_f_equip_dict || !g_cls_shop_base || !g_off_shop_id) return false;
+    if (!g_f_equip_dict || !g_cls_shop_base || !g_off_shop_id) {
+        if (g_catalog.empty()) {
+            std::vector<SkinEntry> fallback;
+            append_builtin_fx(fallback);
+            g_catalog = std::move(fallback);
+        }
+        return false;
+    }
 
     void* dict = nullptr;
     if (!il2cpp::get_static_field_value(g_f_equip_dict, &dict) || !il2cpp::is_valid_ptr(dict)) {
+        if (g_catalog.empty()) {
+            std::vector<SkinEntry> fallback;
+            append_builtin_fx(fallback);
+            g_catalog = std::move(fallback);
+        }
         return false;
     }
 
@@ -727,6 +795,8 @@ bool refresh_catalog() {
         }
     }
 
+    append_builtin_fx(loaded);
+
     if (loaded.empty()) return false;
     std::sort(loaded.begin(), loaded.end(), [](const SkinEntry& a, const SkinEntry& b) {
         if (a.equip_type != b.equip_type) return a.equip_type < b.equip_type;
@@ -873,7 +943,16 @@ std::vector<RankEntry> get_live_ranks() {
     return g_live_ranks;
 }
 
+void get_self_metrics(float& out_score, int& out_balls) {
+    out_score = g_self_score_live;
+    out_balls = g_self_balls_live;
+}
+
 void tick_apply(bool in_match, void* core_inst, uint64_t self_pid64) {
+    if (!in_match) {
+        g_self_score_live = 0.0f;
+        g_self_balls_live = 0;
+    }
     if (!in_match && !g_orig_names.empty()) {
         g_orig_names.clear();
         g_applied_ranks.clear();
@@ -939,7 +1018,8 @@ void tick_apply(bool in_match, void* core_inst, uint64_t self_pid64) {
         bool do_name = (cfg.name_size > 1.02f || cfg.name_size < 0.98f);
         bool do_rank = (cfg.name_rank || g_was_rank_on);
         bool do_inst_atime = (!g_atime_is_static && g_off_ctrl_dc && g_off_atime && cfg.merge_anim < 0.145f);
-        if (g_force_refresh_all || do_skin || do_name || do_rank || do_inst_atime) {
+        bool do_fov_metrics = (cfg.view_enabled || cfg.desktop_view);
+        if (g_force_refresh_all || do_skin || do_name || do_rank || do_inst_atime || do_fov_metrics) {
             bool refresh_all = g_force_refresh_all;
             g_force_refresh_all = false;
             iterate_balls(core_inst, self_pid64, want_skinless, do_skin, do_name, cfg.name_size, refresh_all);

@@ -47,18 +47,35 @@ uint32_t              g_rng_state = 0x13579bdfu;
 bool                  g_was_spit_flags_on = false;
 const char*           g_mode_name = "NONE";
 
-// Exact SceneMgr* validation from iOS UnityFramework _UdpSend(0x1c3d17c) / _UdpSendOpt(0x1c3d42c) / sendFeedCmd(0x1c41220):
-//   [ptr + 0x000] = JeUdpClient* (valid readable heap pointer)
+// Ironclad 4-point SceneMgr* validation verified from iOS 19.6.4 SceneMgr::SceneMgr (0x1c3e5e0):
+//   [ptr + 0x000] = JeUdpClient* (valid readable heap pointer with readable vtable)
+//   [ptr + 0x110] = 0x32aaaba7ULL (Darwin _PTHREAD_MUTEX_SIG_init #1)
+//   [ptr + 0x228] = 0x32aaaba7ULL (Darwin _PTHREAD_MUTEX_SIG_init #2)
 //   [ptr + 0x3e2] = atomic<uint8_t> is_connected == 1
 bool is_connected_scene_mgr(void* p) {
     if (!il2cpp::is_readable_mem(p, 0x3f0)) return false;
-    void* udp_cli = *reinterpret_cast<void**>(p);
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(p);
+    uint64_t sig1 = 0, sig2 = 0;
+    memcpy(&sig1, base + 0x110, sizeof(sig1));
+    memcpy(&sig2, base + 0x228, sizeof(sig2));
+    if (sig1 != 0x32aaaba7ULL || sig2 != 0x32aaaba7ULL) return false;
+    if (base[0x3e2] != 1) return false;
+    void* udp_cli = nullptr;
+    memcpy(&udp_cli, base, sizeof(udp_cli));
     if (!il2cpp::is_readable_mem(udp_cli, 0x60)) return false;
-    uint8_t connected = *(reinterpret_cast<const uint8_t*>(p) + 0x3e2);
-    return connected == 1;
+    void* vtbl = nullptr;
+    memcpy(&vtbl, udp_cli, sizeof(vtbl));
+    return il2cpp::is_readable_mem(vtbl, 0x58);
 }
 
 void* resolve_scene_mgr(uint64_t now_ms, void* core_inst) {
+    // 0. Highest-priority: official SceneMgr* captured directly from UdpConnect/UdpRecv/UdpSendOpt
+    if (void* cap = il2cpp::get_captured_scene_mgr()) {
+        if (is_connected_scene_mgr(cap)) {
+            g_scene_mgr_cache = cap;
+            return cap;
+        }
+    }
     if (g_scene_mgr_cache && is_connected_scene_mgr(g_scene_mgr_cache)) {
         return g_scene_mgr_cache;
     }
@@ -67,7 +84,7 @@ void* resolve_scene_mgr(uint64_t now_ms, void* core_inst) {
     g_last_probe_ms = now_ms;
 
     void* found = nullptr;
-    // 1. Scan static fields of UnityNetwork.NetUdpClient (including UserOpt / native handle)
+    // 1. Safe pointer-only scan on UnityNetwork.NetUdpClient with 4-point mutex-sig verification
     if (g_cls_udp) {
         found = il2cpp::find_static_native_ptr_field(g_cls_udp, is_connected_scene_mgr);
         if (!found) {
@@ -76,7 +93,7 @@ void* resolve_scene_mgr(uint64_t now_ms, void* core_inst) {
             }
         }
     }
-    // 2. Scan NetworkUpdater.instance -> NetUdpClient member -> SceneMgr*
+    // 2. NetworkUpdater.instance -> NetUdpClient -> SceneMgr*
     if (!found && g_cls_net_upd) {
         if (void* net = il2cpp::get_singleton(g_cls_net_upd)) {
             if (g_cls_udp) {
@@ -89,7 +106,7 @@ void* resolve_scene_mgr(uint64_t now_ms, void* core_inst) {
             }
         }
     }
-    // 3. Scan GameCoreCenter.instance -> NetUdpClient member -> SceneMgr*
+    // 3. GameCoreCenter.instance -> NetUdpClient -> SceneMgr*
     if (!found && il2cpp::is_valid_ptr(core_inst)) {
         if (g_cls_udp) {
             if (void* udp_obj = il2cpp::find_member_object_by_class(core_inst, g_cls_udp)) {
