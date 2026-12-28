@@ -16,6 +16,7 @@ struct RuntimeStatus {
     float    joy_x          = 0.0f;
     float    joy_y          = 0.0f;
     uint32_t spit_sent      = 0;
+    const char* spit_mode   = "NONE";
 };
 
 RuntimeStatus get_status();

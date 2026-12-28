@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <string>
 
 namespace il2cpp {
 
@@ -23,6 +24,9 @@ void* resolve_uf_symbol(const char* sym_name);
 Thread* thread_attach();
 
 Class* find_class(const char* name_space, const char* class_name);
+Class* object_get_class(void* obj);
+Class* class_get_parent(Class* klass);
+std::string read_string(void* str_obj);
 FieldInfo* find_field(Class* klass, const char* field_name);
 FieldInfo* find_singleton_field(Class* klass);
 const MethodInfo* find_singleton_getter(Class* klass);

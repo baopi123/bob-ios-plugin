@@ -10,6 +10,8 @@ using fn_domain_get_t              = Domain* (*)();
 using fn_domain_get_assemblies_t   = const Assembly** (*)(const Domain*, size_t*);
 using fn_assembly_get_image_t      = const Image* (*)(const Assembly*);
 using fn_class_from_name_t         = Class* (*)(const Image*, const char*, const char*);
+using fn_class_get_parent_t        = Class* (*)(Class*);
+using fn_object_get_class_t        = Class* (*)(void*);
 using fn_class_get_field_t         = FieldInfo* (*)(Class*, const char*);
 using fn_field_get_offset_t        = size_t (*)(FieldInfo*);
 using fn_field_static_get_t        = void (*)(FieldInfo*, void*);
@@ -20,6 +22,8 @@ using fn_thread_attach_t           = Thread* (*)(Domain*);
 using fn_image_get_class_count_t   = size_t (*)(const Image*);
 using fn_image_get_class_t         = Class* (*)(const Image*, size_t);
 using fn_class_get_name_t          = const char* (*)(Class*);
+using fn_string_chars_t            = const uint16_t* (*)(void*);
+using fn_string_length_t           = int32_t (*)(void*);
 
 void*                      g_uf_handle = nullptr;
 uintptr_t                  g_uf_base = 0;
@@ -27,6 +31,8 @@ fn_domain_get_t            p_domain_get = nullptr;
 fn_domain_get_assemblies_t p_domain_get_assemblies = nullptr;
 fn_assembly_get_image_t    p_assembly_get_image = nullptr;
 fn_class_from_name_t       p_class_from_name = nullptr;
+fn_class_get_parent_t      p_class_get_parent = nullptr;
+fn_object_get_class_t      p_object_get_class = nullptr;
 fn_class_get_field_t       p_class_get_field = nullptr;
 fn_field_get_offset_t      p_field_get_offset = nullptr;
 fn_field_static_get_t      p_field_static_get = nullptr;
@@ -37,6 +43,8 @@ fn_thread_attach_t         p_thread_attach = nullptr;
 fn_image_get_class_count_t p_image_get_class_count = nullptr;
 fn_image_get_class_t       p_image_get_class = nullptr;
 fn_class_get_name_t        p_class_get_name = nullptr;
+fn_string_chars_t          p_string_chars = nullptr;
+fn_string_length_t         p_string_length = nullptr;
 bool g_ready = false;
 
 void locate_unity_framework() {
@@ -86,6 +94,8 @@ bool init() {
     p_domain_get_assemblies = (fn_domain_get_assemblies_t)resolve_symbol_with_va("il2cpp_domain_get_assemblies", 0x1712370);
     p_assembly_get_image    = (fn_assembly_get_image_t)resolve_symbol_with_va("il2cpp_assembly_get_image", 0x1711da4);
     p_class_from_name       = (fn_class_from_name_t)resolve_symbol_with_va("il2cpp_class_from_name", 0x1711ddc);
+    p_class_get_parent      = (fn_class_get_parent_t)resolve_symbol_with_va("il2cpp_class_get_parent", 0x1711e10);
+    p_object_get_class      = (fn_object_get_class_t)resolve_symbol_with_va("il2cpp_object_get_class", 0x1712814);
     p_class_get_field       = (fn_class_get_field_t)resolve_symbol_with_va("il2cpp_class_get_field_from_name", 0x1711dfc);
     p_field_get_offset      = (fn_field_get_offset_t)resolve_symbol_with_va("il2cpp_field_get_offset", 0x17125f0);
     p_field_static_get      = (fn_field_static_get_t)resolve_symbol_with_va("il2cpp_field_static_get_value", 0x171260c);
@@ -96,6 +106,8 @@ bool init() {
     p_image_get_class_count = (fn_image_get_class_count_t)resolve_symbol_with_va("il2cpp_image_get_class_count", 0x1712b74);
     p_image_get_class       = (fn_image_get_class_t)resolve_symbol_with_va("il2cpp_image_get_class", 0x1712b8c);
     p_class_get_name        = (fn_class_get_name_t)resolve_symbol_with_va("il2cpp_class_get_name", 0x1711e08);
+    p_string_chars          = (fn_string_chars_t)resolve_symbol_with_va("il2cpp_string_chars", 0x1712888);
+    p_string_length         = (fn_string_length_t)resolve_symbol_with_va("il2cpp_string_length", 0x1712884);
 
     if (p_domain_get && p_domain_get_assemblies && p_assembly_get_image &&
         p_class_from_name && p_class_get_field && p_field_get_offset) {
@@ -119,6 +131,52 @@ Thread* thread_attach() {
     return dom ? p_thread_attach(dom) : nullptr;
 }
 
+Class* object_get_class(void* obj) {
+    if (!g_ready || !is_valid_ptr(obj) || !p_object_get_class) return nullptr;
+    return p_object_get_class(obj);
+}
+
+Class* class_get_parent(Class* klass) {
+    if (!g_ready || !is_valid_ptr(klass) || !p_class_get_parent) return nullptr;
+    return p_class_get_parent(klass);
+}
+
+std::string read_string(void* str_obj) {
+    if (!g_ready || !is_valid_ptr(str_obj) || !p_string_chars || !p_string_length) return {};
+    int32_t len = p_string_length(str_obj);
+    if (len <= 0 || len > 512) return {};
+    const uint16_t* chars = p_string_chars(str_obj);
+    if (!is_valid_ptr(chars)) return {};
+    std::string out;
+    out.reserve((size_t)len * 3);
+    for (int32_t i = 0; i < len; ++i) {
+        uint32_t cp = chars[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len) {
+            uint32_t lo = chars[i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                ++i;
+            }
+        }
+        if (cp < 0x80) {
+            out.push_back((char)cp);
+        } else if (cp < 0x800) {
+            out.push_back((char)(0xC0 | (cp >> 6)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back((char)(0xE0 | (cp >> 12)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back((char)(0xF0 | (cp >> 18)));
+            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+
 Class* find_class(const char* name_space, const char* class_name) {
     if (!g_ready || !class_name) return nullptr;
     Domain* dom = p_domain_get();
@@ -128,7 +186,6 @@ Class* find_class(const char* name_space, const char* class_name) {
     if (!asms || count == 0) return nullptr;
     const char* ns = name_space ? name_space : "";
 
-    // Pass 1: exact namespace + class name match
     for (size_t i = 0; i < count; ++i) {
         if (!asms[i]) continue;
         const Image* img = p_assembly_get_image(asms[i]);
@@ -137,7 +194,6 @@ Class* find_class(const char* name_space, const char* class_name) {
         if (cls) return cls;
     }
 
-    // Pass 2: scan all images ignoring namespace (covers HybridCLR / namespaced assemblies)
     if (p_image_get_class_count && p_image_get_class && p_class_get_name) {
         for (size_t i = 0; i < count; ++i) {
             if (!asms[i]) continue;
@@ -180,7 +236,7 @@ const MethodInfo* find_singleton_getter(Class* klass) {
     if (!g_ready || !klass || !p_class_get_method) return nullptr;
     static const char* kGetters[] = { "get_Instance", "get_instance", "GetInstance", "get_Inst" };
     for (const char* m : kGetters) {
-        const MethodInfo* mi = p_class_get_method(klass, m, 0);
+        const MethodInfo* mi = find_method(klass, m, 0);
         if (mi) return mi;
     }
     return nullptr;
@@ -193,7 +249,13 @@ size_t get_field_offset(FieldInfo* field) {
 
 const MethodInfo* find_method(Class* klass, const char* method_name, int args_count) {
     if (!g_ready || !klass || !method_name || !p_class_get_method) return nullptr;
-    return p_class_get_method(klass, method_name, args_count);
+    Class* cur = klass;
+    for (int depth = 0; depth < 8 && cur; ++depth) {
+        const MethodInfo* mi = p_class_get_method(cur, method_name, args_count);
+        if (mi) return mi;
+        cur = p_class_get_parent ? p_class_get_parent(cur) : nullptr;
+    }
+    return nullptr;
 }
 
 bool get_static_field_value(FieldInfo* field, void* out_val) {

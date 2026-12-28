@@ -89,7 +89,10 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 }
 @end
 
-@interface BobOverlayController : NSObject
+@interface BobOverlayController : NSObject <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate> {
+    std::vector<skin_mod::SkinEntry> _filteredSkins;
+    int _selectedSkinCat;
+}
 @property (nonatomic, strong) BobPassThroughWindow *overlayWindow;
 @property (nonatomic, strong) BobAntiRecordField *antiRecordField;
 @property (nonatomic, strong) UIView *uiHostView;
@@ -103,6 +106,11 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 @property (nonatomic, strong) UIView *panelView;
 @property (nonatomic, strong) UISegmentedControl *tabControl;
 @property (nonatomic, strong) UIScrollView *contentScroll;
+@property (nonatomic, strong) UIView *skinPickerView;
+@property (nonatomic, strong) UITextField *skinSearchField;
+@property (nonatomic, strong) UIScrollView *skinCatScroll;
+@property (nonatomic, strong) UITableView *skinTableView;
+@property (nonatomic, strong) UILabel *skinCountLabel;
 @property (nonatomic, strong) UILabel *statusBar;
 @property (nonatomic, strong) UILabel *diagLabel;
 @property (nonatomic, assign) BOOL installed;
@@ -309,7 +317,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.panelView addSubview:header];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 7, 260, 22)];
-    title.text = @"Bob iOS Ultra v2.7.1 (19.6.4+)";
+    title.text = @"Bob iOS Ultra v2.8 (19.6.4+)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:14];
     [header addSubview:title];
@@ -361,14 +369,14 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
         auto st = scene_ctrl::get_status();
         [self updateFabVisibility:st.in_match];
-        self.statusBar.text = [NSString stringWithFormat:@"IL:%d Cam:%d(%.1f->%.1f) Core:%d Cmd:%d Spit:%u %@",
+        self.statusBar.text = [NSString stringWithFormat:@"IL:%d Cam:%d(%.1f->%.1f) Core:%d Spit:%u(%s) %@",
                                st.il2cpp_ready ? 1 : 0,
                                st.camera_ready ? 1 : 0,
                                st.orig_view_div,
                                st.cur_view_div,
                                st.core_ready ? 1 : 0,
-                               st.spit_cmd_ready ? 1 : 0,
                                st.spit_sent,
+                               st.spit_mode ? st.spit_mode : "-",
                                st.in_match ? @"[对局]" : @"[大厅]"];
         if (self.diagLabel) {
             self.diagLabel.text = [NSString stringWithFormat:
@@ -451,12 +459,11 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     NSInteger tab = self.tabControl.selectedSegmentIndex;
     CGFloat y = 6;
 
-    if (tab == 0) { // 视野（纯悬浮窗内滑块+快捷档位，无多余悬浮球）
-        [self addSwitchRow:@"全局视野开关 (关闭平滑还原)" y:y on:cfg.view_enabled tag:101]; y += 36;
-        [self addSliderRow:[NSString stringWithFormat:@"视野倍率: %.2fx (滑动实时调节)", cfg.view_scale] y:y min:1.00f max:3.20f val:cfg.view_scale tag:201]; y += 48;
+    if (tab == 0) { // 无痕视野（黄金微调区间 + 动态跟手保留游戏原生呼吸缩放）
+        [self addSwitchRow:@"无痕视野开关 (保留原生缩放)" y:y on:cfg.view_enabled tag:101]; y += 36;
+        [self addSliderRow:[NSString stringWithFormat:@"视野倍率: %.2fx (推荐 1.10x~1.55x)", cfg.view_scale] y:y min:1.00f max:2.20f val:cfg.view_scale tag:201]; y += 48;
 
-        // 4 档常用视野预设，一点即生效并自动保存
-        NSArray<NSString *> *presetTitles = @[@"1.3x 舒适", @"1.6x 推荐", @"2.0x 宽阔", @"2.5x 全局"];
+        NSArray<NSString *> *presetTitles = @[@"1.10x 轻微", @"1.20x 无痕", @"1.35x 舒适", @"1.55x 宽阔"];
         CGFloat bw = 76.0, gap = 7.3;
         for (int i = 0; i < 4; i++) {
             UIButton *pb = [self addActionButton:presetTitles[i]
@@ -468,11 +475,11 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         y += 36;
 
         [self addSwitchRow:@"一键桌面宽视野" y:y on:cfg.desktop_view tag:102]; y += 36;
-        [self addSliderRow:[NSString stringWithFormat:@"桌面视野倍率: %.2fx", cfg.desktop_scale] y:y min:1.50f max:3.80f val:cfg.desktop_scale tag:202]; y += 48;
-        [self addSwitchRow:@"视野平滑过渡 (Smooth Lerp)" y:y on:cfg.view_smooth tag:120]; y += 36;
+        [self addSliderRow:[NSString stringWithFormat:@"桌面视野倍率: %.2fx", cfg.desktop_scale] y:y min:1.20f max:2.60f val:cfg.desktop_scale tag:202]; y += 48;
+        [self addSwitchRow:@"视野平滑阻尼 (Smooth Lerp)" y:y on:cfg.view_smooth tag:120]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"大视野名字同步放大: %.2fx", cfg.name_size] y:y min:0.80f max:2.50f val:cfg.name_size tag:208]; y += 48;
     } else if (tab == 1) { // 吐球
-        [self addSwitchRow:@"持续自动吐球 (SendSceneCmd=8)" y:y on:cfg.spit_enabled tag:103]; y += 36;
+        [self addSwitchRow:@"持续自动吐球 (实战原生链路)" y:y on:cfg.spit_enabled tag:103]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"吐球间隔: %d ms", cfg.spit_ms] y:y min:12 max:150 val:(float)cfg.spit_ms tag:203]; y += 48;
         [self addSliderRow:[NSString stringWithFormat:@"防风控微抖动: ±%d ms (防周期检测)", cfg.spit_jitter_ms] y:y min:0 max:10 val:(float)cfg.spit_jitter_ms tag:209]; y += 48;
         [self addSwitchRow:@"分身宏后自动接吐球" y:y on:cfg.after_spit tag:104]; y += 36;
@@ -517,15 +524,22 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 
         [self addSwitchRow:@"显示 16分 快捷球" y:y on:cfg.show_fab_split16 tag:109]; y += 36;
         [self addSwitchRow:@"显示 花式连招 快捷球" y:y on:cfg.show_fab_combo tag:114]; y += 36;
-    } else if (tab == 3) { // 去皮/美化
-        [self addSwitchRow:@"内存去皮 (团战极速提帧)" y:y on:cfg.skinless tag:110]; y += 36;
+    } else if (tab == 3) { // 去皮/美化（天枢同款分类皮肤列表 + 即时去皮）
+        [self addSwitchRow:@"内存去皮 (开启立刻刷新场上球)" y:y on:cfg.skinless tag:110]; y += 36;
         [self addSwitchRow:@"仅对局去皮 (大厅保留原皮肤)" y:y on:cfg.skinless_in_match tag:121]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"合球动画时长: %.3fs (越小越快)", cfg.merge_anim] y:y min:0.01f max:0.15f val:cfg.merge_anim tag:207]; y += 48;
         [self addSwitchRow:@"开启本地实时皮肤美化" y:y on:cfg.skin_override tag:122]; y += 36;
-        NSString *skinBtnTitle = [NSString stringWithFormat:@"设置皮肤ID (当前 Icon:%d Morph:%d)", cfg.custom_icon_id, cfg.custom_morph_id];
-        [self addActionButton:skinBtnTitle frame:CGRectMake(14, y, 326, 30) bg:[UIColor systemIndigoColor] action:@selector(onPromptSkinID)]; y += 38;
+
+        size_t catCount = skin_mod::get_catalog().size();
+        NSString *pickerTitle = catCount > 0
+            ? [NSString stringWithFormat:@"打开皮肤分类列表 (已载入 %zu 款 · 当前:%d)", catCount, cfg.custom_icon_id]
+            : [NSString stringWithFormat:@"打开皮肤分类列表 (点击自动载入全量皮肤)"];
+        [self addActionButton:pickerTitle frame:CGRectMake(14, y, 326, 34) bg:[UIColor systemTealColor] action:@selector(onOpenSkinPicker)]; y += 42;
+
+        [self addActionButton:@"手动输入皮肤ID" frame:CGRectMake(14, y, 158, 30) bg:[UIColor systemIndigoColor] action:@selector(onPromptSkinID)];
+        [self addActionButton:@"还原默认皮肤" frame:CGRectMake(182, y, 158, 30) bg:[UIColor darkGrayColor] action:@selector(onRestoreSkin)];
+        y += 38;
         [self addSwitchRow:@"解除语音禁言 (BanVoice=0)" y:y on:cfg.unban_voice tag:115]; y += 36;
-        [self addActionButton:@"一键还原默认皮肤与动画" frame:CGRectMake(14, y, 326, 30) bg:[UIColor darkGrayColor] action:@selector(onRestoreSkin)]; y += 38;
     } else { // 系统/按钮布局（持久化）
         [self addSliderRow:[NSString stringWithFormat:@"悬浮按钮大小: %.0f%% (拖动按钮自动记住位置)", cfg.fab_scale * 100.0f] y:y min:0.65f max:1.65f val:cfg.fab_scale tag:211]; y += 48;
         [self addSwitchRow:@"锁定悬浮按钮位置 (防激战误拖)" y:y on:cfg.fab_lock_pos tag:124]; y += 36;
@@ -550,7 +564,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 }
 
 - (void)onFovPreset:(UIButton *)btn {
-    static const float kPresets[4] = { 1.30f, 1.60f, 2.00f, 2.50f };
+    static const float kPresets[4] = { 1.10f, 1.20f, 1.35f, 1.55f };
     NSInteger idx = btn.tag - 400;
     if (idx < 0 || idx > 3) return;
     auto &cfg = bob_cfg::get();
@@ -559,6 +573,205 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     cfg.desktop_view = false;
     bob_cfg::save();
     [self rebuildTabContent];
+}
+
+// ============================================================================
+// 天枢同款：皮肤分类列表 + 搜索 + 点击实时换肤
+// ============================================================================
+- (void)ensureSkinPickerBuilt {
+    if (self.skinPickerView) return;
+    _selectedSkinCat = -1;
+    CGRect f = CGRectMake(0, 36, self.panelView.bounds.size.width, self.panelView.bounds.size.height - 60);
+    self.skinPickerView = [[UIView alloc] initWithFrame:f];
+    self.skinPickerView.backgroundColor = [[UIColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.96] copy];
+    self.skinPickerView.hidden = YES;
+
+    UIButton *backBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    backBtn.frame = CGRectMake(8, 6, 52, 28);
+    backBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.14];
+    backBtn.layer.cornerRadius = 6;
+    backBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [backBtn setTitle:@"← 返回" forState:UIControlStateNormal];
+    [backBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [backBtn addTarget:self action:@selector(onCloseSkinPicker) forControlEvents:UIControlEventTouchUpInside];
+    [self.skinPickerView addSubview:backBtn];
+
+    self.skinSearchField = [[UITextField alloc] initWithFrame:CGRectMake(66, 6, 224, 28)];
+    self.skinSearchField.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12];
+    self.skinSearchField.textColor = [UIColor whiteColor];
+    self.skinSearchField.font = [UIFont systemFontOfSize:12];
+    self.skinSearchField.layer.cornerRadius = 6;
+    self.skinSearchField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 28)];
+    self.skinSearchField.leftViewMode = UITextFieldViewModeAlways;
+    self.skinSearchField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    self.skinSearchField.returnKeyType = UIReturnKeyDone;
+    self.skinSearchField.delegate = self;
+    self.skinSearchField.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"搜索皮肤名或 ID..."
+                                                                                attributes:@{NSForegroundColorAttributeName: [UIColor lightGrayColor]}];
+    [self.skinSearchField addTarget:self action:@selector(onSkinSearchChanged) forControlEvents:UIControlEventEditingChanged];
+    [self.skinPickerView addSubview:self.skinSearchField];
+
+    UIButton *refBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    refBtn.frame = CGRectMake(296, 6, 50, 28);
+    refBtn.backgroundColor = [UIColor systemTealColor];
+    refBtn.layer.cornerRadius = 6;
+    refBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [refBtn setTitle:@"刷新" forState:UIControlStateNormal];
+    [refBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [refBtn addTarget:self action:@selector(onRefreshSkinCatalog) forControlEvents:UIControlEventTouchUpInside];
+    [self.skinPickerView addSubview:refBtn];
+
+    self.skinCatScroll = [[UIScrollView alloc] initWithFrame:CGRectMake(8, 38, f.size.width - 16, 28)];
+    self.skinCatScroll.showsHorizontalScrollIndicator = NO;
+    [self.skinPickerView addSubview:self.skinCatScroll];
+
+    self.skinCountLabel = [[UILabel alloc] initWithFrame:CGRectMake(10, 68, f.size.width - 20, 16)];
+    self.skinCountLabel.textColor = [UIColor systemTealColor];
+    self.skinCountLabel.font = [UIFont systemFontOfSize:11];
+    [self.skinPickerView addSubview:self.skinCountLabel];
+
+    self.skinTableView = [[UITableView alloc] initWithFrame:CGRectMake(6, 86, f.size.width - 12, f.size.height - 90) style:UITableViewStylePlain];
+    self.skinTableView.backgroundColor = [UIColor clearColor];
+    self.skinTableView.separatorColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12];
+    self.skinTableView.rowHeight = 34;
+    self.skinTableView.dataSource = self;
+    self.skinTableView.delegate = self;
+    [self.skinPickerView addSubview:self.skinTableView];
+
+    [self.panelView addSubview:self.skinPickerView];
+}
+
+- (void)rebuildSkinCategoryChips {
+    for (UIView *v in self.skinCatScroll.subviews) [v removeFromSuperview];
+    std::vector<int> cats = skin_mod::get_categories();
+    __block CGFloat x = 0;
+
+    auto addChip = ^(NSString *title, int catVal) {
+        BOOL sel = (_selectedSkinCat == catVal);
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        CGFloat w = MAX(46.0, title.length * 13.0 + 18.0);
+        b.frame = CGRectMake(x, 1, w, 24);
+        b.layer.cornerRadius = 12;
+        b.backgroundColor = sel ? [UIColor systemTealColor] : [[UIColor whiteColor] colorWithAlphaComponent:0.14];
+        b.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
+        [b setTitle:title forState:UIControlStateNormal];
+        [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        b.tag = 5000 + catVal;
+        [b addTarget:self action:@selector(onSelectSkinCategory:) forControlEvents:UIControlEventTouchUpInside];
+        [self.skinCatScroll addSubview:b];
+        x += w + 6.0;
+    };
+
+    addChip(@"全部", -1);
+    for (int c : cats) {
+        std::string cname = skin_mod::category_name(c);
+        addChip([NSString stringWithUTF8String:cname.c_str()], c);
+    }
+    self.skinCatScroll.contentSize = CGSizeMake(x + 4, 26);
+}
+
+- (void)reloadFilteredSkins {
+    _filteredSkins.clear();
+    const auto &all = skin_mod::get_catalog();
+    NSString *q = self.skinSearchField.text ? [self.skinSearchField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]].lowercaseString : @"";
+    std::string qstr = q.length > 0 ? std::string(q.UTF8String) : std::string();
+
+    for (const auto &e : all) {
+        if (_selectedSkinCat >= 0 && e.equip_type != _selectedSkinCat) continue;
+        if (!qstr.empty()) {
+            std::string idStr = std::to_string(e.id);
+            NSString *nLow = [NSString stringWithUTF8String:e.name.c_str()].lowercaseString;
+            bool matchName = (nLow && [nLow containsString:q]);
+            bool matchId   = (idStr.find(qstr) != std::string::npos);
+            if (!matchName && !matchId) continue;
+        }
+        _filteredSkins.push_back(e);
+    }
+    if (all.empty()) {
+        self.skinCountLabel.text = @"未载入到皮肤表，请进入游戏大厅/对局后点右上角「刷新」";
+    } else {
+        self.skinCountLabel.text = [NSString stringWithFormat:@"共 %zu 款匹配 (点击任意皮肤立即换装 · 当前ID:%d)",
+                                    _filteredSkins.size(), bob_cfg::get().custom_icon_id];
+    }
+    [self.skinTableView reloadData];
+}
+
+- (void)onOpenSkinPicker {
+    [self ensureSkinPickerBuilt];
+    if (skin_mod::get_catalog().empty()) {
+        skin_mod::refresh_catalog();
+    }
+    [self rebuildSkinCategoryChips];
+    [self reloadFilteredSkins];
+    self.skinPickerView.hidden = NO;
+    [self.panelView bringSubviewToFront:self.skinPickerView];
+}
+
+- (void)onCloseSkinPicker {
+    [self.skinSearchField resignFirstResponder];
+    self.skinPickerView.hidden = YES;
+    [self rebuildTabContent];
+}
+
+- (void)onRefreshSkinCatalog {
+    [self.skinSearchField resignFirstResponder];
+    skin_mod::refresh_catalog();
+    [self rebuildSkinCategoryChips];
+    [self reloadFilteredSkins];
+}
+
+- (void)onSelectSkinCategory:(UIButton *)btn {
+    _selectedSkinCat = (int)(btn.tag - 5000);
+    [self rebuildSkinCategoryChips];
+    [self reloadFilteredSkins];
+}
+
+- (void)onSkinSearchChanged {
+    [self reloadFilteredSkins];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    return YES;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)_filteredSkins.size();
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *cid = @"BobSkinCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:cid];
+        cell.backgroundColor = [UIColor clearColor];
+        cell.textLabel.font = [UIFont systemFontOfSize:12.5];
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:11];
+        cell.selectionStyle = UITableViewCellSelectionStyleGray;
+    }
+    size_t idx = (size_t)indexPath.row;
+    if (idx < _filteredSkins.size()) {
+        const auto &e = _filteredSkins[idx];
+        BOOL active = (bob_cfg::get().skin_override && bob_cfg::get().custom_icon_id == e.id);
+        NSString *nm = [NSString stringWithUTF8String:e.name.c_str()] ?: @"未知皮肤";
+        std::string cn = skin_mod::category_name(e.equip_type);
+        cell.textLabel.text = [NSString stringWithFormat:@"%@[%d] %@", active ? @"✓ " : @"", e.id, nm];
+        cell.textLabel.textColor = active ? [UIColor systemGreenColor] : [UIColor whiteColor];
+        cell.detailTextLabel.text = [NSString stringWithUTF8String:cn.c_str()];
+        cell.detailTextLabel.textColor = [UIColor lightGrayColor];
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    [self.skinSearchField resignFirstResponder];
+    size_t idx = (size_t)indexPath.row;
+    if (idx < _filteredSkins.size()) {
+        const auto &e = _filteredSkins[idx];
+        skin_mod::select_skin(e.id, e.equip_type);
+        [self reloadFilteredSkins];
+    }
 }
 
 - (void)onSegChanged:(UISegmentedControl *)seg {
@@ -615,11 +828,11 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
                 UISwitch *sw = (UISwitch *)[self.contentScroll viewWithTag:101];
                 if ([sw isKindOfClass:[UISwitch class]]) sw.on = YES;
             }
-            lbl.text = [NSString stringWithFormat:@"视野倍率: %.2fx (滑动实时调节)", sl.value];
+            lbl.text = [NSString stringWithFormat:@"视野倍率: %.2fx (推荐 1.10x~1.55x)", sl.value];
             break;
         case 202:
             cfg.desktop_scale = sl.value;
-            if (!cfg.desktop_view && sl.value > 1.52f) {
+            if (!cfg.desktop_view && sl.value > 1.22f) {
                 cfg.desktop_view = true;
                 UISwitch *sw = (UISwitch *)[self.contentScroll viewWithTag:102];
                 if ([sw isKindOfClass:[UISwitch class]]) sw.on = YES;
@@ -706,7 +919,12 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self rebuildTabContent];
 }
 
-- (void)togglePanel          { self.panelView.hidden = !self.panelView.hidden; }
+- (void)togglePanel {
+    if (!self.panelView.hidden) {
+        [self.skinSearchField resignFirstResponder];
+    }
+    self.panelView.hidden = !self.panelView.hidden;
+}
 - (void)onSpitDown {
     scene_ctrl::set_spit_holding(true);
     self.spitFab.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.82];

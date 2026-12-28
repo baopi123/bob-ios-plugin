@@ -4,12 +4,12 @@
 namespace bob_cfg {
 
 struct Settings {
-    // 1. 视野
+    // 1. 视野（黄金无痕区间：默认 1.20x，桌面默认 1.45x）
     bool  view_enabled      = false;
     bool  desktop_view      = false;
-    bool  view_smooth       = true;   // 镜头平滑拉远/还原（超越天枢）
-    float view_scale        = 1.50f;
-    float desktop_scale     = 2.20f;
+    bool  view_smooth       = true;   // 镜头平滑无痕跟手
+    float view_scale        = 1.20f;
+    float desktop_scale     = 1.45f;
     float name_size         = 1.00f;  // 大视野同步放大球体名字 (1.0~2.5x)
 
     // 2. 吐球
@@ -34,7 +34,7 @@ struct Settings {
 
     // 5. 去皮与美化
     bool  skinless          = false;
-    bool  skinless_in_match = true;   // 仅对局去皮，大厅自动显示原皮肤（超越天枢）
+    bool  skinless_in_match = false;  // 开启去皮立即生效（可选仅对局去皮）
     float merge_anim        = 0.15f;
     bool  skin_override     = false;  // 开启本地皮肤 ID 实时替换
     int   custom_icon_id    = 0;      // PlayerBase.IconID

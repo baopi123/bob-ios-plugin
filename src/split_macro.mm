@@ -164,7 +164,7 @@ void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
     if (g_rem_after_spits > 0) {
         if (now_ms - g_last_step_ms >= 25) {
             g_last_step_ms = now_ms;
-            spit_mod::fire_once(self_pid);
+            spit_mod::fire_once(core_inst, self_pid);
             g_rem_after_spits--;
         }
     }

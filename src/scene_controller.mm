@@ -37,6 +37,7 @@ bool     g_has_baseline_cam = false;
 float    g_baseline_div = 0.0f;
 float    g_baseline_max_div = 0.0f;
 float    g_smooth_div = 0.0f;
+float    g_last_written_div = -1.0f;
 bool     g_was_view_active = false;
 float    g_last_time_scale = 1.0f;
 uint64_t g_last_resolve_ms = 0;
@@ -92,6 +93,7 @@ void resolve_symbols_if_needed(uint64_t now_ms) {
 
 RuntimeStatus get_status() {
     g_status.spit_sent = spit_mod::sent_count();
+    g_status.spit_mode = spit_mod::mode_tag();
     return g_status;
 }
 
@@ -122,7 +124,7 @@ void tick_main_thread(uint64_t now_ms) {
     bool in_match = (il2cpp::is_valid_ptr(core) && self_pid64 != 0);
     g_status.in_match = in_match;
 
-    // 1. 视野模块（viewScale_divisor 越大视野越远：target = base * scale；同步解锁 viewScale_maxDivisor）
+    // 1. 无痕动态跟手视野（保留游戏原生随体积呼吸缩放，仅叠加柔和无痕倍率）
     if ((g_f_cam_inst || g_m_cam_inst) && g_off_view_div) {
         void* cam = nullptr;
         if (g_f_cam_inst) {
@@ -136,66 +138,67 @@ void tick_main_thread(uint64_t now_ms) {
                 g_last_cam_ptr = cam;
                 g_has_baseline_cam = false;
                 g_was_view_active = false;
+                g_last_written_div = -1.0f;
             }
             float cur = 0.0f;
             if (il2cpp::read_field(cam, g_off_view_div, cur)) {
-                g_status.cur_view_div = cur;
                 bool active = (cfg.view_enabled || cfg.desktop_view);
+                // 检测游戏本帧是否刷新了原生动态视野基准（吃球/分身/合球自然缩放）
+                bool game_updated = (g_last_written_div < 0.0f) || (fabsf(cur - g_last_written_div) > 0.004f);
+                if (game_updated && cur > 0.5f && cur < 35.0f) {
+                    if (!active || !g_has_baseline_cam || fabsf(cur - g_smooth_div) > 0.004f) {
+                        g_baseline_div = cur;
+                        g_has_baseline_cam = true;
+                        g_status.orig_view_div = cur;
+                        if (g_off_view_max_div && g_baseline_max_div <= 0.1f) {
+                            float mv = 0.0f;
+                            if (il2cpp::read_field(cam, g_off_view_max_div, mv) && mv > 0.5f) {
+                                g_baseline_max_div = mv;
+                            }
+                        }
+                    }
+                }
+
                 if (!active) {
-                    if (g_was_view_active && g_has_baseline_cam && g_baseline_div > 0.1f) {
-                        float next_v = cfg.view_smooth ? (cur + (g_baseline_div - cur) * 0.25f) : g_baseline_div;
-                        if (fabsf(next_v - g_baseline_div) < 0.02f) {
+                    if (g_was_view_active && g_has_baseline_cam && g_baseline_div > 0.5f) {
+                        float next_v = cfg.view_smooth ? (cur + (g_baseline_div - cur) * 0.22f) : g_baseline_div;
+                        if (fabsf(next_v - g_baseline_div) < 0.015f) {
                             next_v = g_baseline_div;
                             g_was_view_active = false;
-                            if (g_off_view_max_div && g_baseline_max_div > 0.1f) {
+                            g_last_written_div = -1.0f;
+                            if (g_off_view_max_div && g_baseline_max_div > 0.5f) {
                                 il2cpp::write_field<float>(cam, g_off_view_max_div, g_baseline_max_div);
                             }
+                        } else {
+                            g_last_written_div = next_v;
                         }
                         il2cpp::write_field<float>(cam, g_off_view_div, next_v);
                         g_status.cur_view_div = next_v;
-                    } else if (cur > 0.5f && cur < 40.0f) {
-                        g_baseline_div = cur;
+                    } else {
                         g_smooth_div = cur;
-                        g_has_baseline_cam = true;
-                        g_status.orig_view_div = cur;
-                        if (g_off_view_max_div) {
-                            float mv = 0.0f;
-                            if (il2cpp::read_field(cam, g_off_view_max_div, mv) && mv > 0.5f) {
-                                g_baseline_max_div = mv;
-                            }
-                        }
+                        g_last_written_div = -1.0f;
+                        g_status.cur_view_div = cur;
                     }
                 } else {
-                    if (!g_has_baseline_cam && cur > 0.5f && cur < 40.0f) {
-                        g_baseline_div = cur;
-                        g_smooth_div = cur;
-                        g_has_baseline_cam = true;
-                        g_status.orig_view_div = cur;
-                        if (g_off_view_max_div) {
-                            float mv = 0.0f;
-                            if (il2cpp::read_field(cam, g_off_view_max_div, mv) && mv > 0.5f) {
-                                g_baseline_max_div = mv;
-                            }
-                        }
-                    }
                     float scale = cfg.desktop_view ? cfg.desktop_scale : cfg.view_scale;
-                    if (scale < 0.5f) scale = 0.5f;
-                    if (scale > 4.0f) scale = 4.0f;
+                    if (scale < 0.85f) scale = 0.85f;
+                    if (scale > 2.60f) scale = 2.60f;
                     float base = (g_has_baseline_cam && g_baseline_div > 0.5f) ? g_baseline_div : 8.0f;
                     float target = base * scale;
-                    if (target > 48.0f) target = 48.0f;
+                    if (target > 24.0f) target = 24.0f;
                     if (g_off_view_max_div) {
                         float cur_max = 0.0f;
-                        if (il2cpp::read_field(cam, g_off_view_max_div, cur_max) && cur_max < target * 1.15f) {
-                            il2cpp::write_field<float>(cam, g_off_view_max_div, target * 1.25f);
+                        if (il2cpp::read_field(cam, g_off_view_max_div, cur_max) && cur_max < target * 1.08f) {
+                            il2cpp::write_field<float>(cam, g_off_view_max_div, target * 1.15f);
                         }
                     }
                     if (cfg.view_smooth && g_smooth_div > 0.5f) {
-                        g_smooth_div += (target - g_smooth_div) * 0.22f;
+                        g_smooth_div += (target - g_smooth_div) * 0.18f;
                     } else {
                         g_smooth_div = target;
                     }
                     il2cpp::write_field<float>(cam, g_off_view_div, g_smooth_div);
+                    g_last_written_div = g_smooth_div;
                     g_status.cur_view_div = g_smooth_div;
                     g_was_view_active = true;
                 }
@@ -263,8 +266,8 @@ void tick_main_thread(uint64_t now_ms) {
     // 6. 7 大花式合球宏
     split_macro::tick_frame(now_ms, core, self_pid);
 
-    // 7. 吐球（带防风控微抖动 + 点吐）
-    spit_mod::tick_frame(now_ms, self_pid);
+    // 7. 吐球（实战原生 C# 链路 + CD 清零 + 微抖动）
+    spit_mod::tick_frame(now_ms, core, self_pid);
 }
 
 void set_spit_holding(bool holding) { spit_mod::set_holding(holding); }
