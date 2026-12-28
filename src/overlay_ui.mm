@@ -8,7 +8,22 @@
 // 替换为你自己的静态托管地址（GitHub Raw / OSS / 自建 HTTPS），即可免重编译热更新符号表
 static const char* kCloudManifestURL = "https://raw.githubusercontent.com/baopi123/bob-ios-plugin/main/cloud_manifest.example.json";
 
+@interface BobPassThroughWindow : UIWindow
+@end
+
+@implementation BobPassThroughWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    // Pass touches through to Unity unless hitting our FABs or panel
+    if (hit == self || hit == self.rootViewController.view) {
+        return nil;
+    }
+    return hit;
+}
+@end
+
 @interface BobOverlayController : NSObject
+@property (nonatomic, strong) BobPassThroughWindow *overlayWindow;
 @property (nonatomic, strong) UIView *rootContainer;
 @property (nonatomic, strong) UITextField *antiRecordField;
 @property (nonatomic, strong) UIButton *mainFab;
@@ -18,6 +33,7 @@ static const char* kCloudManifestURL = "https://raw.githubusercontent.com/baopi1
 @property (nonatomic, strong) UIView *panelView;
 @property (nonatomic, strong) UISegmentedControl *tabControl;
 @property (nonatomic, strong) UIScrollView *contentScroll;
+@property (nonatomic, strong) UILabel *statusBar;
 + (instancetype)shared;
 - (void)installOnKeyWindow;
 @end
@@ -60,18 +76,30 @@ static const char* kCloudManifestURL = "https://raw.githubusercontent.com/baopi1
 
 - (void)installOnKeyWindow {
     UIWindow *win = [self activeKeyWindow];
-    if (!win || self.mainFab.superview) return;
+    if (!win || self.overlayWindow) return;
 
-    // 1. Optional iOS system-level anti-record container via secureTextEntry
-    self.antiRecordField = [[UITextField alloc] initWithFrame:win.bounds];
-    self.antiRecordField.secureTextEntry = bob_cfg::get().anti_record;
-    self.antiRecordField.userInteractionEnabled = NO;
-    UIView *host = win;
-    if (bob_cfg::get().anti_record && self.antiRecordField.subviews.firstObject) {
-        [win addSubview:self.antiRecordField];
-        host = self.antiRecordField.subviews.firstObject;
-        host.userInteractionEnabled = YES;
+    // Create dedicated top-most pass-through UIWindow so UnityView never steals touches
+    UIWindowScene *activeScene = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            activeScene = (UIWindowScene *)scene;
+            break;
+        }
     }
+    if (activeScene) {
+        self.overlayWindow = [[BobPassThroughWindow alloc] initWithWindowScene:activeScene];
+    } else {
+        self.overlayWindow = [[BobPassThroughWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    }
+    self.overlayWindow.frame = win.bounds;
+    self.overlayWindow.windowLevel = UIWindowLevelAlert + 100;
+    self.overlayWindow.backgroundColor = [UIColor clearColor];
+    UIViewController *vc = [[UIViewController alloc] init];
+    vc.view.backgroundColor = [UIColor clearColor];
+    self.overlayWindow.rootViewController = vc;
+    self.overlayWindow.hidden = NO;
+
+    UIView *host = vc.view;
     self.rootContainer = host;
 
     // 2. Main menu FAB
@@ -131,12 +159,20 @@ static const char* kCloudManifestURL = "https://raw.githubusercontent.com/baopi1
     self.contentScroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 74, 310, 198)];
     [self.panelView addSubview:self.contentScroll];
 
-    UILabel *statusBar = [[UILabel alloc] initWithFrame:CGRectMake(14, 274, 282, 20)];
-    statusBar.text = [NSString stringWithFormat:@"云端配置: %s", cloud_upd::symbols().version.c_str()];
-    statusBar.textColor = [UIColor systemTealColor];
-    statusBar.font = [UIFont systemFontOfSize:11];
-    [self.panelView addSubview:statusBar];
+    self.statusBar = [[UILabel alloc] initWithFrame:CGRectMake(14, 274, 282, 20)];
+    self.statusBar.textColor = [UIColor systemTealColor];
+    self.statusBar.font = [UIFont systemFontOfSize:11];
+    [self.panelView addSubview:self.statusBar];
     [host addSubview:self.panelView];
+
+    [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        auto st = scene_ctrl::get_status();
+        self.statusBar.text = [NSString stringWithFormat:@"IL2CPP:%d Cam:%d Core:%d | %s",
+                               st.il2cpp_ready ? 1 : 0,
+                               st.camera_ready ? 1 : 0,
+                               st.core_ready ? 1 : 0,
+                               cloud_upd::symbols().version.c_str()];
+    }];
 
     [self rebuildTabContent];
 }

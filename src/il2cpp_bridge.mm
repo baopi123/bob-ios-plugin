@@ -33,17 +33,27 @@ bool g_ready = false;
 
 bool init() {
     if (g_ready) return true;
-    p_domain_get            = (fn_domain_get_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
-    p_domain_get_assemblies = (fn_domain_get_assemblies_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
-    p_assembly_get_image    = (fn_assembly_get_image_t)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
-    p_class_from_name       = (fn_class_from_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
-    p_class_get_field       = (fn_class_get_field_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_field_from_name");
-    p_field_get_offset      = (fn_field_get_offset_t)dlsym(RTLD_DEFAULT, "il2cpp_field_get_offset");
-    p_field_static_get      = (fn_field_static_get_t)dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
-    p_field_static_set      = (fn_field_static_set_t)dlsym(RTLD_DEFAULT, "il2cpp_field_static_set_value");
-    p_class_get_method      = (fn_class_get_method_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
-    p_runtime_invoke        = (fn_runtime_invoke_t)dlsym(RTLD_DEFAULT, "il2cpp_runtime_invoke");
-    p_thread_attach         = (fn_thread_attach_t)dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
+    void* handle = dlopen("@rpath/UnityFramework.framework/UnityFramework", RTLD_NOLOAD | RTLD_NOW);
+    if (!handle) handle = dlopen("UnityFramework.framework/UnityFramework", RTLD_NOLOAD | RTLD_NOW);
+    if (!handle) handle = RTLD_DEFAULT;
+
+    auto resolve = [&](const char* sym) -> void* {
+        void* p = dlsym(handle, sym);
+        if (!p && handle != RTLD_DEFAULT) p = dlsym(RTLD_DEFAULT, sym);
+        return p;
+    };
+
+    p_domain_get            = (fn_domain_get_t)resolve("il2cpp_domain_get");
+    p_domain_get_assemblies = (fn_domain_get_assemblies_t)resolve("il2cpp_domain_get_assemblies");
+    p_assembly_get_image    = (fn_assembly_get_image_t)resolve("il2cpp_assembly_get_image");
+    p_class_from_name       = (fn_class_from_name_t)resolve("il2cpp_class_from_name");
+    p_class_get_field       = (fn_class_get_field_t)resolve("il2cpp_class_get_field_from_name");
+    p_field_get_offset      = (fn_field_get_offset_t)resolve("il2cpp_field_get_offset");
+    p_field_static_get      = (fn_field_static_get_t)resolve("il2cpp_field_static_get_value");
+    p_field_static_set      = (fn_field_static_set_t)resolve("il2cpp_field_static_set_value");
+    p_class_get_method      = (fn_class_get_method_t)resolve("il2cpp_class_get_method_from_name");
+    p_runtime_invoke        = (fn_runtime_invoke_t)resolve("il2cpp_runtime_invoke");
+    p_thread_attach         = (fn_thread_attach_t)resolve("il2cpp_thread_attach");
 
     g_ready = (p_domain_get && p_domain_get_assemblies && p_assembly_get_image &&
                p_class_from_name && p_class_get_field && p_field_get_offset);
