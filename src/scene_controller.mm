@@ -101,6 +101,7 @@ void tick_main_thread(uint64_t now_ms) {
     const auto& cfg = bob_cfg::get();
 
     void* core = nullptr;
+    uint64_t self_pid64 = 0;
     uint32_t self_pid = 0;
     if (g_f_core_inst) {
         il2cpp::get_static_field_value(g_f_core_inst, &core);
@@ -109,12 +110,12 @@ void tick_main_thread(uint64_t now_ms) {
         core = il2cpp::runtime_invoke(g_m_core_inst, nullptr, nullptr);
     }
     if (il2cpp::is_valid_ptr(core) && g_off_self_pid) {
-        if (il2cpp::read_field(core, g_off_self_pid, self_pid)) {
+        if (il2cpp::read_field(core, g_off_self_pid, self_pid64)) {
+            self_pid = (uint32_t)(self_pid64 & 0xffffffffULL);
             g_status.self_pid = self_pid;
         }
     }
-    uint64_t self_pid64 = (uint64_t)self_pid;
-    bool in_match = (il2cpp::is_valid_ptr(core) && self_pid != 0);
+    bool in_match = (il2cpp::is_valid_ptr(core) && self_pid64 != 0);
     g_status.in_match = in_match;
 
     // 1. 视野模块（支持平滑过渡 Lerp + 自动基准采样 + 关闭平滑还原）

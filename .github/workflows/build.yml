@@ -11,6 +11,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ios-build-release
+  cancel-in-progress: false
+
 jobs:
   build-and-release:
     runs-on: macos-15-intel
@@ -83,17 +87,28 @@ jobs:
           TAG="${{ steps.pack.outputs.tag }}"
           IPA_NAME="${{ steps.pack.outputs.ipa_name }}"
           MSG="${{ steps.pack.outputs.commit_msg }}"
-          gh release create "${TAG}" \
-            "build/${IPA_NAME}" \
-            "build/libbob_plugin.dylib" \
-            --title "Bob Ultra ${TAG}" \
-            --notes "Automated build from commit ${GITHUB_SHA::7}: ${MSG}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "build/${IPA_NAME}" "build/libbob_plugin.dylib" --clobber
+          else
+            gh release create "${TAG}" \
+              "build/${IPA_NAME}" \
+              "build/libbob_plugin.dylib" \
+              --title "Bob Ultra ${TAG}" \
+              --notes "Automated build from commit ${GITHUB_SHA::7}: ${MSG}"
+          fi
 
       - name: Update SideStore / AltStore / ESign apps.json
         run: |
           TAG="${{ steps.pack.outputs.tag }}"
           IPA_NAME="${{ steps.pack.outputs.ipa_name }}"
           DL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${IPA_NAME}"
+
+          # 先同步到远端最新 main（此时工作区干净），再修改 apps.json，彻底消除 rebase 冲突与 fetch first 拒绝
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+
           python3 tools/gen_repo_json.py \
             --out apps.json \
             --version "${{ steps.pack.outputs.spoof_ver }}" \
@@ -102,9 +117,6 @@ jobs:
             --size "${{ steps.pack.outputs.ipa_size }}" \
             --changelog "Build #${{ steps.pack.outputs.build_num }} (${GITHUB_SHA::7}): ${{ steps.pack.outputs.commit_msg }}"
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase origin main || true
           git add apps.json
           if ! git diff --cached --quiet; then
             git commit -m "chore(source): update apps.json for ${TAG} [skip ci]"

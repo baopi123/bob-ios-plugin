@@ -50,6 +50,7 @@ float g_orig_snay = 0.0f;
 int   g_last_applied_icon = -1;
 int   g_last_applied_morph = -1;
 int   g_last_applied_team = -1;
+int   g_last_skinless = -1;
 uint32_t g_frame_div = 0;
 
 // IL2CPP List<T> layout on arm64: +0x10 = _items (Il2CppArray*), +0x18 = _size (int32)
@@ -75,8 +76,8 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool do_skin, bool do_n
 
         // 1. Real-time local PlayerBase skin override for own balls
         if (do_skin && g_off_ctrl_pid && g_off_ctrl_player && self_pid64 != 0) {
-            uint32_t pid = 0;
-            if (il2cpp::read_field(ball, g_off_ctrl_pid, pid) && (uint64_t)pid == self_pid64) {
+            uint64_t pid = 0;
+            if (il2cpp::read_field(ball, g_off_ctrl_pid, pid) && pid == self_pid64) {
                 void* player = nullptr;
                 if (il2cpp::read_field(ball, g_off_ctrl_player, player) && player) {
                     if (cfg.custom_icon_id > 0 && g_off_icon_id) {
@@ -177,11 +178,16 @@ bool is_ready() { return g_f_disable_skin != nullptr; }
 void apply_skinless(bool enabled) {
     init_symbols();
     if (!g_f_disable_skin) return;
+    int flag_int = enabled ? 1 : 0;
+    if (flag_int == g_last_skinless) return;
     uint8_t flag = enabled ? 1 : 0;
-    il2cpp::set_static_field_value(g_f_disable_skin, &flag);
+    if (il2cpp::set_static_field_value(g_f_disable_skin, &flag)) {
+        g_last_skinless = flag_int;
+    }
 }
 
 void restore_default() {
+    g_last_skinless = -1;
     apply_skinless(false);
     g_last_applied_icon = g_last_applied_morph = g_last_applied_team = -1;
     if (g_f_atime && g_has_orig_atime) {
