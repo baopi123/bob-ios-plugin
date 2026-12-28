@@ -1,0 +1,53 @@
+{
+  "name": "Bob Ultra iOS Source",
+  "subtitle": "Automated SideStore / AltStore / ESign Source",
+  "description": "自动编译打包发布的 Bob iOS 插件软件源，支持 SideStore / AltStore / 全能签 / GBox 一键更新。",
+  "identifier": "com.baopi123.bob-ios-source",
+  "sourceURL": "https://raw.githubusercontent.com/baopi123/bob-ios-plugin/main/apps.json",
+  "iconURL": "https://raw.githubusercontent.com/baopi123/bob-ios-plugin/main/assets/app_icon.png",
+  "tintColor": "#14B8A6",
+  "apps": [
+    {
+      "name": "球球大作战 Ultra",
+      "bundleIdentifier": "com.juzi.balls",
+      "developerName": "baopi123",
+      "subtitle": "Ultra v1 · 自动云端打包",
+      "localizedDescription": "内置 Bob iOS Ultra 插件（横屏悬浮窗、视野滑动调节、吐球/16分/6大花式合球宏、去皮美化、摇杆增强、按钮自由拖动与大小记忆、去强制更新与环境兼容保护）。",
+      "iconURL": "https://raw.githubusercontent.com/baopi123/bob-ios-plugin/main/assets/app_icon.png",
+      "tintColor": "#14B8A6",
+      "category": "games",
+      "version": "19.7.6",
+      "buildVersion": "1",
+      "versionDate": "2026-12-28T11:18:32Z",
+      "versionDescription": "v2.6.1 (b1): 零键盘白名单穿透 + 按钮拖动/大小记忆 + 视野滑块预设 + 全套 L1/L2 兼容保护 + SideStore/全能签单 AppID 精简打包",
+      "downloadURL": "https://github.com/baopi123/bob-ios-plugin/releases/download/v19.7.6-b1/balls_ultra_v19.7.6-b1.ipa",
+      "size": 213173095,
+      "versions": [
+        {
+          "version": "19.7.6",
+          "buildVersion": "1",
+          "date": "2026-12-28T11:18:32Z",
+          "localizedDescription": "v2.6.1 (b1): 零键盘白名单穿透 + 按钮拖动/大小记忆 + 视野滑块预设 + 全套 L1/L2 兼容保护 + SideStore/全能签单 AppID 精简打包",
+          "downloadURL": "https://github.com/baopi123/bob-ios-plugin/releases/download/v19.7.6-b1/balls_ultra_v19.7.6-b1.ipa",
+          "size": 213173095,
+          "minOSVersion": "13.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      }
+    }
+  ],
+  "news": [
+    {
+      "title": "新版本发布 (Build 1)",
+      "identifier": "release-1",
+      "caption": "v2.6.1 (b1): 零键盘白名单穿透 + 按钮拖动/大小记忆 + 视野滑块预设 + 全套 L1/L2 兼容保护 + SideStore/全能签单 AppID 精简打包",
+      "date": "2026-12-28T11:18:32Z",
+      "tintColor": "#14B8A6",
+      "notify": true,
+      "appID": "com.juzi.balls"
+    }
+  ]
+}
