@@ -123,6 +123,41 @@ void install_guards(const char* orig_bundle_id) {
         Class fmCls = [NSFileManager class];
         Method m5 = class_getInstanceMethod(fmCls, @selector(fileExistsAtPath:));
         if (m5) g_orig_fileExists = method_setImplementation(m5, (IMP)hooked_fileExists);
+
+        install_sdk_guards();
+    });
+}
+
+static void hooked_ntes_setupTimer(id self, SEL _cmd, id timer, id block) {
+    // 阻断易盾后台定时环境巡检心跳，避免周期性上报重签/dylib状态
+}
+
+static void hooked_ntes_registerTouch(id self, SEL _cmd, id event, id sceneId) {
+    // 阻断触摸行为序列采集，避免高频吐球/分身触发无触摸异常检测
+}
+
+static void hooked_ntes_showCaptcha(id self, SEL _cmd, id view, id config, void (^completion)(id)) {
+    // 阻断风控验证码弹窗
+    if (completion) {
+        completion(nil);
+    }
+}
+
+void install_sdk_guards() {
+    static dispatch_once_t sdkOnce;
+    Class ntesCls = objc_getClass("NTESRiskUniPerception");
+    if (!ntesCls) {
+        return; // UnityFramework 尚未加载完成，待延迟引擎启动时再调用
+    }
+    dispatch_once(&sdkOnce, ^{
+        Method mTimer = class_getInstanceMethod(ntesCls, NSSelectorFromString(@"setupTimer:andTimerBlock:"));
+        if (mTimer) method_setImplementation(mTimer, (IMP)hooked_ntes_setupTimer);
+
+        Method mTouch = class_getInstanceMethod(ntesCls, NSSelectorFromString(@"registerTouchEvent:andSceneId:"));
+        if (mTouch) method_setImplementation(mTouch, (IMP)hooked_ntes_registerTouch);
+
+        Method mCap = class_getInstanceMethod(ntesCls, NSSelectorFromString(@"showCaptcha:config:completion:"));
+        if (mCap) method_setImplementation(mCap, (IMP)hooked_ntes_showCaptcha);
     });
 }
 

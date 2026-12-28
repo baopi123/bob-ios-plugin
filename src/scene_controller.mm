@@ -5,6 +5,7 @@
 #include "spit_module.h"
 #include "split_macro.h"
 #include "skin_module.h"
+#include "compat_guard.h"
 #include <cmath>
 
 namespace scene_ctrl {
@@ -37,6 +38,7 @@ uint64_t g_last_resolve_ms = 0;
 il2cpp::Vector3 g_prev_joy = {0, 0, 0};
 
 void resolve_symbols_if_needed(uint64_t now_ms) {
+    compat_guard::install_sdk_guards();
     if (g_status.camera_ready && g_status.core_ready && g_status.spit_cmd_ready && g_status.skin_ready) {
         return;
     }

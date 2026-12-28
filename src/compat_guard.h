@@ -7,6 +7,7 @@ namespace compat_guard {
 // 2. Spoof CFBundleShortVersionString / CFBundleVersion to latest to bypass force update
 // 3. Block forced App Store redirect URLs when anti-update is enabled
 void install_guards(const char* orig_bundle_id);
+void install_sdk_guards();
 void set_block_update(bool enabled);
 void set_spoof_version(const char* version_str);
 
