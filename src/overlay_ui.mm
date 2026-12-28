@@ -136,7 +136,7 @@ static uint64_t monotonic_ms() {
     self.overlayWindow.rootViewController = vc;
     self.overlayWindow.hidden = NO;
 
-    __weak typeof(self) weakSelf = self;
+    __weak BobOverlayController *weakSelf = self;
     vc.onLayout = ^(CGSize sz) {
         if (sz.width < 100 || sz.height < 100) return;
         // Keep panel centered when rotating to landscape

@@ -355,7 +355,10 @@ static int hooked_close(int fd) {
 
 static NSString* upper_md5_hex(const void* data, CC_LONG len) {
     unsigned char digest[CC_MD5_DIGEST_LENGTH];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     CC_MD5(data, len, digest);
+#pragma clang diagnostic pop
     NSMutableString* s = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
     for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) {
         [s appendFormat:@"%02X", digest[i]];
