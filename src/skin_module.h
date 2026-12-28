@@ -42,7 +42,7 @@ std::vector<RankEntry> get_live_ranks();
 // Live self player metrics (total score & ball count) for natural dynamic FOV breathing
 void get_self_metrics(float& out_score, int& out_balls);
 
-// Tick called on main thread: handles instant skinless refresh, merge_anim,
+// Tick called on main thread: handles instant skinless refresh,
 // real-time local PlayerBase skin override, name ranking, and big-FOV ball name scaling.
 void tick_apply(bool in_match, void* core_inst, uint64_t self_pid64);
 

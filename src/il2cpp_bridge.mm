@@ -173,11 +173,9 @@ Class* class_get_parent(Class* klass) {
 }
 
 bool is_instance_of(void* obj, Class* base_cls) {
-    if (!g_ready || !base_cls || !is_readable_mem(obj, 16)) return false;
-    void* kptr = *reinterpret_cast<void**>(obj);
-    if (!is_readable_mem(kptr, 16)) return false;
-    Class* oc = p_object_get_class ? p_object_get_class(obj) : nullptr;
-    if (!oc) return false;
+    if (!g_ready || !base_cls || !is_valid_ptr(obj) || !p_object_get_class) return false;
+    Class* oc = p_object_get_class(obj);
+    if (!is_valid_ptr(oc)) return false;
     if (oc == base_cls) return true;
     if (p_class_is_subclass_of) return p_class_is_subclass_of(oc, base_cls, false);
     Class* cur = oc;

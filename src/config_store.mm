@@ -64,7 +64,6 @@ void load() {
             else if (!strcmp(k, "joy_force_angle"))  g_settings.joy_force_angle = fv;
             else if (!strcmp(k, "skinless"))         g_settings.skinless = (iv != 0);
             else if (!strcmp(k, "skinless_in_match"))g_settings.skinless_in_match = (iv != 0);
-            else if (!strcmp(k, "merge_anim"))       g_settings.merge_anim = fv;
             else if (!strcmp(k, "skin_override"))    g_settings.skin_override = (iv != 0);
             else if (!strcmp(k, "custom_icon_id"))   g_settings.custom_icon_id = iv;
             else if (!strcmp(k, "custom_morph_id"))  g_settings.custom_morph_id = iv;
@@ -76,7 +75,6 @@ void load() {
             else if (!strcmp(k, "unban_voice"))      g_settings.unban_voice = (iv != 0);
             else if (!strcmp(k, "time_scale"))       g_settings.time_scale = fv;
             else if (!strcmp(k, "target_fps"))       g_settings.target_fps = iv;
-            else if (!strcmp(k, "show_fps_hud"))     g_settings.show_fps_hud = (iv != 0);
             else if (!strcmp(k, "show_fab_spit"))    g_settings.show_fab_spit = (iv != 0);
             else if (!strcmp(k, "show_fab_split16")) g_settings.show_fab_split16 = (iv != 0);
             else if (!strcmp(k, "show_fab_combo"))   g_settings.show_fab_combo = (iv != 0);
@@ -124,7 +122,6 @@ void save() {
     fprintf(fp, "joy_force_angle=%.2f\n", g_settings.joy_force_angle);
     fprintf(fp, "skinless=%d\n",          g_settings.skinless ? 1 : 0);
     fprintf(fp, "skinless_in_match=%d\n", g_settings.skinless_in_match ? 1 : 0);
-    fprintf(fp, "merge_anim=%.3f\n",      g_settings.merge_anim);
     fprintf(fp, "skin_override=%d\n",     g_settings.skin_override ? 1 : 0);
     fprintf(fp, "custom_icon_id=%d\n",    g_settings.custom_icon_id);
     fprintf(fp, "custom_morph_id=%d\n",   g_settings.custom_morph_id);
@@ -137,7 +134,6 @@ void save() {
     fprintf(fp, "unban_voice=%d\n",       g_settings.unban_voice ? 1 : 0);
     fprintf(fp, "time_scale=%.2f\n",      g_settings.time_scale);
     fprintf(fp, "target_fps=%d\n",        g_settings.target_fps);
-    fprintf(fp, "show_fps_hud=%d\n",      g_settings.show_fps_hud ? 1 : 0);
     fprintf(fp, "show_fab_spit=%d\n",     g_settings.show_fab_spit ? 1 : 0);
     fprintf(fp, "show_fab_split16=%d\n",  g_settings.show_fab_split16 ? 1 : 0);
     fprintf(fp, "show_fab_combo=%d\n",    g_settings.show_fab_combo ? 1 : 0);

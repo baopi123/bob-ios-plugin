@@ -22,13 +22,7 @@ bool                      g_disable_skin_is_static = true;
 size_t                    g_off_disable_skin = 0;
 
 il2cpp::Class*            g_cls_draw = nullptr;
-il2cpp::FieldInfo*        g_f_atime = nullptr;
-bool                      g_atime_is_static = true;
-size_t                    g_off_atime = 0;
 size_t                    g_off_cur_score = 0;   // DrawCircle.curScore (float)
-
-il2cpp::Class*            g_cls_snay = nullptr;
-il2cpp::FieldInfo*        g_f_radius_ani = nullptr;
 
 il2cpp::Class*            g_cls_core = nullptr;
 size_t                    g_off_ball_list = 0; // GameCoreCenter.BallUpdateList
@@ -84,11 +78,6 @@ const il2cpp::MethodInfo* g_m_reshow_arrow = nullptr; // ControlPlayer.ReShowArr
 
 // Audio pack switch (GameCoreCenter.GetAudioGroup)
 const il2cpp::MethodInfo* g_m_get_audio_group = nullptr;
-
-bool  g_has_orig_atime = false;
-float g_orig_atime = 0.0f;
-bool  g_has_orig_snay = false;
-float g_orig_snay = 0.0f;
 
 int   g_last_applied_icon = -1;
 int   g_last_applied_morph = -1;
@@ -195,9 +184,6 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, boo
                     self_score_sum += sc;
                 }
             }
-        }
-        if (dc && !g_atime_is_static && g_off_atime && cfg.merge_anim > 0.005f && cfg.merge_anim < 0.145f) {
-            il2cpp::write_field<float>(dc, g_off_atime, cfg.merge_anim);
         }
 
         // Aggregate player total score & original name for name_rank
@@ -308,7 +294,7 @@ void iterate_balls(void* core_inst, uint64_t self_pid64, bool want_skinless, boo
             // 1.5 Real-time Arrow FX override (ControlPlayer.curBallArrowFx + type-verified ReShowArrow)
             if (!cfg.custom_arrow_fx.empty() && g_off_cur_arrow && g_cls_ctrl_pl &&
                 il2cpp::is_instance_of(ball, g_cls_ctrl_pl)) {
-                if (cfg.custom_arrow_fx != g_last_applied_arrow) {
+                if (cfg.custom_arrow_fx != g_last_applied_arrow || g_arrow_applied_balls.size() > 64) {
                     g_arrow_applied_balls.clear();
                     g_last_applied_arrow = cfg.custom_arrow_fx;
                 }
@@ -433,17 +419,8 @@ void init_symbols() {
     if (!g_cls_draw) {
         g_cls_draw = il2cpp::find_class("", "DrawCircle");
         if (g_cls_draw) {
-            g_f_atime = il2cpp::find_field(g_cls_draw, "ATime");
-            if (g_f_atime) {
-                g_atime_is_static = il2cpp::field_is_static(g_f_atime);
-                g_off_atime       = il2cpp::get_field_offset(g_f_atime);
-            }
             g_off_cur_score = il2cpp::get_field_offset(il2cpp::find_field(g_cls_draw, "curScore"));
         }
-    }
-    if (!g_cls_snay) {
-        g_cls_snay = il2cpp::find_class("Config.ConfigObj", "SnayBallConfig");
-        if (g_cls_snay) g_f_radius_ani = il2cpp::find_field(g_cls_snay, "radiusanitimeFen");
     }
     if (!g_cls_core) {
         g_cls_core = il2cpp::find_class("", sym.core_center_class.c_str());
@@ -548,14 +525,6 @@ void restore_default() {
     g_arrow_applied_balls.clear();
     g_selected_equip_type = -1;
     g_force_refresh_all = true;
-    if (g_f_atime && g_atime_is_static && g_has_orig_atime) {
-        float v = g_orig_atime;
-        il2cpp::set_static_field_value(g_f_atime, &v);
-    }
-    if (g_f_radius_ani && g_has_orig_snay) {
-        float v = g_orig_snay;
-        il2cpp::set_static_field_value(g_f_radius_ani, &v);
-    }
 }
 
 static void append_builtin_fx(std::vector<SkinEntry>& loaded) {
@@ -972,9 +941,9 @@ void tick_apply(bool in_match, void* core_inst, uint64_t self_pid64) {
             g_last_applied_audio = want_audio;
         }
     }
-    // 进入游戏就绪后静默预载皮肤库一次，点开皮肤列表零等待
+    // 进入游戏就绪后静默预载全量皮肤库（直到真正加载到 ShopConfig 球皮 > 300 款才停止重试）
     if (!g_auto_preload_tried && g_f_equip_dict && ((g_frame_div & 0x3f) == 0)) {
-        if (refresh_catalog()) {
+        if (refresh_catalog() && g_catalog.size() > 300) {
             g_auto_preload_tried = true;
         }
     }
@@ -984,42 +953,15 @@ void tick_apply(bool in_match, void* core_inst, uint64_t self_pid64) {
     bool want_skinless = cfg.skinless && (!cfg.skinless_in_match || in_match);
     apply_skinless(want_skinless);
 
-    // 2. 合球动画时长（静态字段直接写；实例字段在 iterate_balls 里逐球写）
-    if (g_f_atime && g_atime_is_static) {
-        if (!g_has_orig_atime && il2cpp::get_static_field_value(g_f_atime, &g_orig_atime) && g_orig_atime > 0.0f) {
-            g_has_orig_atime = true;
-        }
-        if (cfg.merge_anim > 0.005f && cfg.merge_anim < 0.145f) {
-            float v = cfg.merge_anim;
-            il2cpp::set_static_field_value(g_f_atime, &v);
-        } else if (g_has_orig_atime && cfg.merge_anim >= 0.145f) {
-            float v = g_orig_atime;
-            il2cpp::set_static_field_value(g_f_atime, &v);
-        }
-    }
-    if (g_f_radius_ani) {
-        if (!g_has_orig_snay && il2cpp::get_static_field_value(g_f_radius_ani, &g_orig_snay) && g_orig_snay > 0.0f) {
-            g_has_orig_snay = true;
-        }
-        if (cfg.merge_anim > 0.005f && cfg.merge_anim < 0.145f) {
-            float v = cfg.merge_anim;
-            il2cpp::set_static_field_value(g_f_radius_ani, &v);
-        } else if (g_has_orig_snay && cfg.merge_anim >= 0.145f) {
-            float v = g_orig_snay;
-            il2cpp::set_static_field_value(g_f_radius_ani, &v);
-        }
-    }
-
-    // 3. 球表刷新：去皮切换/选新皮肤立刻触发，其余每 6 帧扫描一次
+    // 2. 球表刷新：去皮切换/选新皮肤立刻触发，常规降频至每 12 帧（~10Hz）极大提升高刷流畅度
     bool need_now = g_force_refresh_all || g_force_refresh_self;
-    if (in_match && (need_now || ((++g_frame_div % 6) == 0))) {
+    if (in_match && (need_now || ((++g_frame_div % 12) == 0))) {
         bool do_skin = cfg.skin_override &&
                        (cfg.custom_icon_id > 0 || cfg.custom_morph_id > 0 || cfg.custom_team_id > 0 || !cfg.custom_arrow_fx.empty());
         bool do_name = (cfg.name_size > 1.02f || cfg.name_size < 0.98f);
         bool do_rank = (cfg.name_rank || g_was_rank_on);
-        bool do_inst_atime = (!g_atime_is_static && g_off_ctrl_dc && g_off_atime && cfg.merge_anim < 0.145f);
         bool do_fov_metrics = (cfg.view_enabled || cfg.desktop_view);
-        if (g_force_refresh_all || do_skin || do_name || do_rank || do_inst_atime || do_fov_metrics) {
+        if (g_force_refresh_all || do_skin || do_name || do_rank || do_fov_metrics) {
             bool refresh_all = g_force_refresh_all;
             g_force_refresh_all = false;
             iterate_balls(core_inst, self_pid64, want_skinless, do_skin, do_name, cfg.name_size, refresh_all);

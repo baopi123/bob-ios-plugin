@@ -17,6 +17,8 @@ const il2cpp::MethodInfo* g_m_force_move = nullptr;
 
 il2cpp::Class*            g_cls_touch = nullptr;
 il2cpp::FieldInfo*        g_f_is_draging = nullptr;
+bool                      g_draging_is_static = true;
+size_t                    g_off_is_draging = 0;
 
 MacroType g_active_type = MacroType::None;
 int       g_rem_splits = 0;
@@ -32,7 +34,16 @@ constexpr uint64_t kWatchdogTimeoutMs = 2500; // 2.5s 看门狗防卡死
 bool is_player_dragging() {
     if (!g_f_is_draging) return false;
     uint8_t v = 0;
-    return il2cpp::get_static_field_value(g_f_is_draging, &v) && (v != 0);
+    if (g_draging_is_static) {
+        return il2cpp::get_static_field_value(g_f_is_draging, &v) && (v != 0);
+    }
+    if (g_cls_touch && g_off_is_draging > 0) {
+        void* touch_inst = il2cpp::get_singleton(g_cls_touch);
+        if (il2cpp::is_valid_ptr(touch_inst)) {
+            return il2cpp::read_field(touch_inst, g_off_is_draging, v) && (v != 0);
+        }
+    }
+    return false;
 }
 } // namespace
 
@@ -52,6 +63,10 @@ void init_symbols() {
         g_cls_touch = il2cpp::find_class("", "UITouchControl");
         if (g_cls_touch) {
             g_f_is_draging = il2cpp::find_field(g_cls_touch, "isDraging");
+            if (g_f_is_draging) {
+                g_draging_is_static = il2cpp::field_is_static(g_f_is_draging);
+                g_off_is_draging    = il2cpp::get_field_offset(g_f_is_draging);
+            }
         }
     }
 }

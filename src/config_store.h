@@ -37,7 +37,6 @@ struct Settings {
     // 5. 去皮与美化
     bool  skinless          = false;
     bool  skinless_in_match = false;  // 开启去皮立即生效（可选仅对局去皮）
-    float merge_anim        = 0.15f;
     bool  skin_override     = false;  // 开启本地皮肤 ID 实时替换
     int   custom_icon_id    = 0;      // PlayerBase.IconID
     int   custom_morph_id   = 0;      // PlayerBase.MorphKeySkinID
@@ -51,8 +50,7 @@ struct Settings {
     bool  fab_match_only    = false;  // 仅对局显示快捷球
     bool  unban_voice       = false;
     float time_scale        = 1.00f;
-    int   target_fps        = 0;      // 0=原生, 60/90/120/144 解锁帧率
-    bool  show_fps_hud      = false;  // 屏幕实时 FPS 悬浮徽章
+    int   target_fps        = 0;      // 0=原生, 60/90/120/240 解锁帧率（走游戏原生FPS显示）
 
     // 7. 快捷球显示、大小、透明度与位置持久化（<0 表示默认位置）
     bool  show_fab_spit     = true;

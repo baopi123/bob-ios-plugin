@@ -24,6 +24,7 @@ il2cpp::FieldInfo*        g_f_core_inst = nullptr;
 const il2cpp::MethodInfo* g_m_core_inst = nullptr;
 size_t                    g_off_self_pid = 0;
 size_t                    g_off_joy_dir = 0;
+size_t                    g_off_last_joy = 0;
 size_t                    g_off_last_nonzero = 0;
 size_t                    g_off_ban_voice = 0;
 size_t                    g_off_unban_voice = 0;
@@ -44,14 +45,19 @@ float    g_baseline_max_div = 0.0f;
 float    g_smooth_div = 0.0f;
 float    g_last_written_div = -1.0f;
 bool     g_was_view_active = false;
+bool     g_guards_installed = false;
 float    g_last_time_scale = 1.0f;
 int      g_last_target_fps = -999;
 uint64_t g_last_fps_keep_ms = 0;
+uint64_t g_last_force_move_ms = 0;
 uint64_t g_last_resolve_ms = 0;
 il2cpp::Vector3 g_prev_joy = {0, 0, 0};
 
 void resolve_symbols_if_needed(uint64_t now_ms) {
-    compat_guard::install_sdk_guards();
+    if (!g_guards_installed) {
+        compat_guard::install_sdk_guards();
+        g_guards_installed = true;
+    }
     if (g_status.camera_ready && g_status.core_ready && g_status.spit_cmd_ready && g_status.skin_ready) {
         return;
     }
@@ -77,6 +83,7 @@ void resolve_symbols_if_needed(uint64_t now_ms) {
             g_m_core_inst      = il2cpp::find_singleton_getter(g_cls_core);
             g_off_self_pid     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "SelfPlayerID"));
             g_off_joy_dir      = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, sym.joy_dir_field.c_str()));
+            g_off_last_joy     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "lastJostickDir"));
             g_off_last_nonzero = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, sym.last_nonzero_joy_field.c_str()));
             g_off_ban_voice    = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "BanVoice"));
             g_off_unban_voice  = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "UnBanVoiceTime"));
@@ -223,12 +230,17 @@ void tick_main_thread(uint64_t now_ms) {
                             il2cpp::write_field<float>(cam, g_off_view_max_div, target * 1.08f);
                         }
                     }
+                    if (!g_was_view_active && cur > 1.0f && cur < 10.0f) {
+                        g_smooth_div = cur;
+                    }
                     if (cfg.view_smooth && g_smooth_div > 1.0f && g_smooth_div < 10.0f) {
-                        g_smooth_div += (target - g_smooth_div) * 0.14f;
+                        g_smooth_div += (target - g_smooth_div) * 0.12f;
                     } else {
                         g_smooth_div = target;
                     }
-                    il2cpp::write_field<float>(cam, g_off_view_div, g_smooth_div);
+                    if (fabsf(cur - g_smooth_div) > 0.002f) {
+                        il2cpp::write_field<float>(cam, g_off_view_div, g_smooth_div);
+                    }
                     g_last_written_div = g_smooth_div;
                     g_status.cur_view_div = g_smooth_div;
                     g_was_view_active = true;
@@ -237,7 +249,7 @@ void tick_main_thread(uint64_t now_ms) {
         }
     }
 
-    // 2. 去皮 / 本地实时皮肤美化 / 大视野名字同步放大 / 合球动画
+    // 2. 去皮 / 本地实时皮肤美化 / 炫彩箭头 / 音效包 / 实时排名 / 大视野名字放大
     skin_mod::tick_apply(in_match, core, self_pid64);
 
     // 3. 一键解除语音禁言
@@ -246,7 +258,7 @@ void tick_main_thread(uint64_t now_ms) {
         if (g_off_unban_voice) il2cpp::write_field<int64_t>(core, g_off_unban_voice, 0);
     }
 
-    // 4. 时间流速 + 高帧率解锁（支持 60/90/120/144 + 每 2s 防游戏切场景重置保活）
+    // 4. 时间流速 + 游戏原生高帧率解锁（最高 240Hz，自动关闭 VSync + 每 2s 防切场重置保活）
     if (g_m_set_time_scale && fabsf(cfg.time_scale - g_last_time_scale) > 0.01f) {
         float ts = cfg.time_scale;
         void* args[1] = { &ts };
@@ -254,56 +266,71 @@ void tick_main_thread(uint64_t now_ms) {
         g_last_time_scale = ts;
     }
     if (g_m_set_target_fps) {
-        bool fps_changed = (cfg.target_fps != g_last_target_fps);
-        bool keep_alive  = (cfg.target_fps > 0 && now_ms - g_last_fps_keep_ms >= 2000);
+        int clamped_fps = cfg.target_fps;
+        if (clamped_fps > 240) clamped_fps = 240;
+        if (clamped_fps < 0) clamped_fps = 0;
+        bool fps_changed = (clamped_fps != g_last_target_fps);
+        bool keep_alive  = (clamped_fps > 0 && now_ms - g_last_fps_keep_ms >= 2000);
         if (fps_changed || keep_alive) {
-            if (cfg.target_fps > 0 && g_m_set_vsync) {
-                int32_t vs = 0;
+            if (g_m_set_vsync) {
+                int32_t vs = (clamped_fps > 0) ? 0 : 1;
                 void* vargs[1] = { &vs };
                 il2cpp::runtime_invoke(g_m_set_vsync, nullptr, vargs);
             }
-            int32_t fps_val = (cfg.target_fps > 0) ? cfg.target_fps : -1;
+            int32_t fps_val = (clamped_fps > 0) ? clamped_fps : -1;
             void* fargs[1] = { &fps_val };
             il2cpp::runtime_invoke(g_m_set_target_fps, nullptr, fargs);
-            g_last_target_fps = cfg.target_fps;
+            g_last_target_fps = clamped_fps;
             g_last_fps_keep_ms = now_ms;
         }
     }
 
-    // 5. 摇杆 3 档曲线引擎 + 角度突变强发包
+    // 5. 摇杆 3 档曲线引擎（死区重映射 + 3 向量全同步 + 16ms 节流转向强发包 + 松手归零防误触）
     if (core && g_off_joy_dir) {
         il2cpp::Vector3 dir{};
         if (il2cpp::read_field(core, g_off_joy_dir, dir)) {
             float len = sqrtf(dir.x * dir.x + dir.y * dir.y);
-            if (cfg.joy_boost && len > 0.01f) {
-                float out_len = len;
+            constexpr float kDeadzone = 0.03f;
+            if (cfg.joy_boost && len > kDeadzone) {
+                float norm = (len - kDeadzone) / (1.0f - kDeadzone);
+                if (norm < 0.0f) norm = 0.0f;
+                if (norm > 1.0f) norm = 1.0f;
+
+                float out_len = norm;
                 if (cfg.joy_curve_mode == 2) {
-                    // 瞬间满速
+                    // 瞬间满速（零延迟拉满）
                     out_len = 1.0f;
                 } else if (cfg.joy_curve_mode == 1) {
-                    // 指数跟手曲线 Expo: 微调细腻、中大推瞬间满速
-                    float norm = fminf(len, 1.0f);
-                    out_len = fminf(powf(norm, 1.0f / fmaxf(cfg.joy_sensitivity, 0.5f)), 1.0f);
+                    // 指数跟手曲线 Expo：微小推量细腻控向、中大推瞬间满速
+                    float sens = fmaxf(cfg.joy_sensitivity, 0.5f);
+                    out_len = fminf(powf(norm, 1.0f / sens), 1.0f);
                 } else {
                     // 线性倍率放大
-                    out_len = fminf(len * cfg.joy_sensitivity, 1.0f);
+                    out_len = fminf(norm * fmaxf(cfg.joy_sensitivity, 0.5f), 1.0f);
                 }
+
                 float mult = out_len / len;
                 dir.x *= mult;
                 dir.y *= mult;
                 il2cpp::write_field(core, g_off_joy_dir, dir);
+                if (g_off_last_joy)     il2cpp::write_field(core, g_off_last_joy, dir);
                 if (g_off_last_nonzero) il2cpp::write_field(core, g_off_last_nonzero, dir);
 
-                // Check angle delta against user threshold (cos(deg))
-                float cos_thresh = cosf(cfg.joy_force_angle * 3.14159265f / 180.0f);
+                // 角度突变强发包（带 16ms 节流，防 120/240Hz 高刷下过量发包导致延迟波动）
                 float p_len = sqrtf(g_prev_joy.x * g_prev_joy.x + g_prev_joy.y * g_prev_joy.y);
-                if (g_m_force_move && p_len > 0.01f && out_len > 0.01f) {
+                if (g_m_force_move && p_len > kDeadzone && out_len > kDeadzone &&
+                    (now_ms - g_last_force_move_ms >= 16)) {
+                    float cos_thresh = cosf(cfg.joy_force_angle * 3.14159265f / 180.0f);
                     float cos_a = (g_prev_joy.x * dir.x + g_prev_joy.y * dir.y) / (p_len * out_len);
                     if (cos_a < cos_thresh) {
                         il2cpp::runtime_invoke(g_m_force_move, core, nullptr);
+                        g_last_force_move_ms = now_ms;
                     }
                 }
                 g_prev_joy = dir;
+            } else {
+                // 松手归零立刻重置历史方向，杜绝下次起步误触发强发包瞬拐
+                g_prev_joy = {0.0f, 0.0f, 0.0f};
             }
             g_status.joy_x = dir.x;
             g_status.joy_y = dir.y;
