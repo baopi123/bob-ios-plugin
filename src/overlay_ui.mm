@@ -8,6 +8,14 @@
 // 替换为你自己的静态托管地址（GitHub Raw / OSS / 自建 HTTPS），即可免重编译热更新符号表
 static const char* kCloudManifestURL = "https://raw.githubusercontent.com/baopi123/bob-ios-plugin/main/cloud_manifest.example.json";
 
+@interface BobOverlayVC : UIViewController
+@end
+
+@implementation BobOverlayVC
+- (BOOL)prefersStatusBarHidden { return YES; }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAll; }
+@end
+
 @interface BobPassThroughWindow : UIWindow
 @end
 
@@ -94,7 +102,7 @@ static const char* kCloudManifestURL = "https://raw.githubusercontent.com/baopi1
     self.overlayWindow.frame = win.bounds;
     self.overlayWindow.windowLevel = UIWindowLevelAlert + 100;
     self.overlayWindow.backgroundColor = [UIColor clearColor];
-    UIViewController *vc = [[UIViewController alloc] init];
+    BobOverlayVC *vc = [[BobOverlayVC alloc] init];
     vc.view.backgroundColor = [UIColor clearColor];
     self.overlayWindow.rootViewController = vc;
     self.overlayWindow.hidden = NO;

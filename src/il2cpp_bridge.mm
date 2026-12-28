@@ -63,8 +63,10 @@ bool init() {
 bool is_ready() { return g_ready; }
 
 Thread* thread_attach() {
-    if (!g_ready || !p_thread_attach) return nullptr;
-    return p_thread_attach(p_domain_get());
+    if (!g_ready || !p_thread_attach || !p_domain_get) return nullptr;
+    Domain* dom = p_domain_get();
+    if (!dom) return nullptr;
+    return p_thread_attach(dom);
 }
 
 Class* find_class(const char* name_space, const char* class_name) {
@@ -73,8 +75,10 @@ Class* find_class(const char* name_space, const char* class_name) {
     if (!dom) return nullptr;
     size_t count = 0;
     const Assembly** asms = p_domain_get_assemblies(dom, &count);
+    if (!asms || count == 0) return nullptr;
     const char* ns = name_space ? name_space : "";
     for (size_t i = 0; i < count; ++i) {
+        if (!asms[i]) continue;
         const Image* img = p_assembly_get_image(asms[i]);
         if (!img) continue;
         Class* cls = p_class_from_name(img, ns, class_name);
@@ -108,7 +112,10 @@ void set_static_field_value(FieldInfo* field, void* val) {
 
 Object* runtime_invoke(const MethodInfo* method, void* obj, void** params, Object** exc) {
     if (!g_ready || !method || !p_runtime_invoke) return nullptr;
-    return p_runtime_invoke(method, obj, params, exc);
+    // Always capture managed exceptions to prevent IL2CPP aborting the process
+    Object* local_exc = nullptr;
+    Object* ret = p_runtime_invoke(method, obj, params, exc ? exc : &local_exc);
+    return (local_exc != nullptr) ? nullptr : ret;
 }
 
 } // namespace il2cpp
