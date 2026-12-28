@@ -309,7 +309,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.panelView addSubview:header];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 7, 260, 22)];
-    title.text = @"Bob iOS Ultra v2.7 (19.6.4+)";
+    title.text = @"Bob iOS Ultra v2.7.1 (19.6.4+)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:14];
     [header addSubview:title];
@@ -325,6 +325,12 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     self.tabControl = [[UISegmentedControl alloc] initWithItems:@[@"视野", @"吐球", @"分身摇杆", @"去皮美化", @"系统按钮"]];
     self.tabControl.frame = CGRectMake(10, 42, pw - 20, 28);
     self.tabControl.selectedSegmentIndex = 0;
+    self.tabControl.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12];
+    if (@available(iOS 13.0, *)) {
+        self.tabControl.selectedSegmentTintColor = [UIColor systemTealColor];
+    }
+    [self.tabControl setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightMedium]} forState:UIControlStateNormal];
+    [self.tabControl setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:12]} forState:UIControlStateSelected];
     [self.tabControl addTarget:self action:@selector(rebuildTabContent) forControlEvents:UIControlEventValueChanged];
     [self.panelView addSubview:self.tabControl];
 
@@ -355,14 +361,15 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
         auto st = scene_ctrl::get_status();
         [self updateFabVisibility:st.in_match];
-        self.statusBar.text = [NSString stringWithFormat:@"IL:%d Cam:%d(%.2f) Core:%d Cmd:%d Spit:%u %s",
+        self.statusBar.text = [NSString stringWithFormat:@"IL:%d Cam:%d(%.1f->%.1f) Core:%d Cmd:%d Spit:%u %@",
                                st.il2cpp_ready ? 1 : 0,
                                st.camera_ready ? 1 : 0,
+                               st.orig_view_div,
                                st.cur_view_div,
                                st.core_ready ? 1 : 0,
                                st.spit_cmd_ready ? 1 : 0,
                                st.spit_sent,
-                               st.in_match ? "[对局]" : "[大厅]"];
+                               st.in_match ? @"[对局]" : @"[大厅]"];
         if (self.diagLabel) {
             self.diagLabel.text = [NSString stringWithFormat:
                 @"云端:%s | 伪装版本:%s\nPID:%u | 原Div:%.3f 现Div:%.3f\nIL:%d Cam:%d Core:%d Cmd:%d Skin:%d",
@@ -476,6 +483,10 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         UISegmentedControl *curve = [[UISegmentedControl alloc] initWithItems:@[@"线性放大", @"指数跟手", @"瞬间满速"]];
         curve.frame = CGRectMake(14, y, 326, 26);
         curve.selectedSegmentIndex = (cfg.joy_curve_mode >= 0 && cfg.joy_curve_mode <= 2) ? cfg.joy_curve_mode : 1;
+        curve.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12];
+        if (@available(iOS 13.0, *)) curve.selectedSegmentTintColor = [UIColor systemTealColor];
+        [curve setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]} forState:UIControlStateNormal];
+        [curve setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]} forState:UIControlStateSelected];
         curve.tag = 301;
         [curve addTarget:self action:@selector(onSegChanged:) forControlEvents:UIControlEventValueChanged];
         [self.contentScroll addSubview:curve]; y += 34;
@@ -496,6 +507,10 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         combo.frame = CGRectMake(14, y, 326, 26);
         int idx = cfg.active_combo - 3;
         combo.selectedSegmentIndex = (idx >= 0 && idx <= 5) ? idx : 0;
+        combo.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12];
+        if (@available(iOS 13.0, *)) combo.selectedSegmentTintColor = [UIColor systemPinkColor];
+        [combo setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]} forState:UIControlStateNormal];
+        [combo setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]} forState:UIControlStateSelected];
         combo.tag = 302;
         [combo addTarget:self action:@selector(onSegChanged:) forControlEvents:UIControlEventValueChanged];
         [self.contentScroll addSubview:combo]; y += 34;
@@ -590,6 +605,11 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     switch (sl.tag) {
         case 201:
             cfg.view_scale = sl.value;
+            if (cfg.desktop_view) {
+                cfg.desktop_view = false;
+                UISwitch *dsw = (UISwitch *)[self.contentScroll viewWithTag:102];
+                if ([dsw isKindOfClass:[UISwitch class]]) dsw.on = NO;
+            }
             if (!cfg.view_enabled && sl.value > 1.02f) {
                 cfg.view_enabled = true;
                 UISwitch *sw = (UISwitch *)[self.contentScroll viewWithTag:101];
