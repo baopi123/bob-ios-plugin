@@ -21,6 +21,8 @@ il2cpp::FieldInfo*        g_f_core_inst = nullptr;
 size_t                    g_off_self_pid = 0;
 size_t                    g_off_joy_dir = 0;
 size_t                    g_off_last_nonzero = 0;
+size_t                    g_off_ban_voice = 0;
+size_t                    g_off_unban_voice = 0;
 const il2cpp::MethodInfo* g_m_force_move = nullptr;
 
 il2cpp::Class*            g_cls_time = nullptr;
@@ -34,7 +36,6 @@ uint64_t g_last_resolve_ms = 0;
 il2cpp::Vector3 g_prev_joy = {0, 0, 0};
 
 void resolve_symbols_if_needed(uint64_t now_ms) {
-    // Retry missing HybridCLR classes once per second so hot-update assemblies are caught automatically
     if (g_status.camera_ready && g_status.core_ready && g_status.spit_cmd_ready && g_status.skin_ready) {
         return;
     }
@@ -58,6 +59,8 @@ void resolve_symbols_if_needed(uint64_t now_ms) {
             g_off_self_pid     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "SelfPlayerID"));
             g_off_joy_dir      = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, sym.joy_dir_field.c_str()));
             g_off_last_nonzero = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, sym.last_nonzero_joy_field.c_str()));
+            g_off_ban_voice    = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "BanVoice"));
+            g_off_unban_voice  = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "UnBanVoiceTime"));
             g_m_force_move     = il2cpp::find_method(g_cls_core, sym.force_send_move_method.c_str(), 0);
             g_status.core_ready = (g_f_core_inst != nullptr);
         }
@@ -92,7 +95,6 @@ void tick_main_thread(uint64_t now_ms) {
     resolve_symbols_if_needed(now_ms);
     const auto& cfg = bob_cfg::get();
 
-    // Read GameCoreCenter.instance & SelfPlayerID
     void* core = nullptr;
     uint32_t self_pid = 0;
     if (g_f_core_inst) {
@@ -106,7 +108,7 @@ void tick_main_thread(uint64_t now_ms) {
         }
     }
 
-    // 1. 视野模块（自动采样原版 baseline_div，倍率越大除数越小=视野越宽，关闭开关自动还原）
+    // 1. 视野控制（自动基准值采样 + 关闭自动恢复原视野）
     if (g_f_cam_inst && g_off_view_div) {
         void* cam = nullptr;
         il2cpp::get_static_field_value(g_f_cam_inst, &cam);
@@ -133,7 +135,6 @@ void tick_main_thread(uint64_t now_ms) {
                     }
                     float scale = cfg.desktop_view ? cfg.desktop_scale : cfg.view_scale;
                     if (scale < 0.3f) scale = 0.3f;
-                    // divisor: smaller divisor => larger camera orthographic view
                     float base = (g_has_baseline_cam && g_baseline_div > 0.01f) ? g_baseline_div : 1.0f;
                     float target = base / scale;
                     il2cpp::write_field<float>(cam, g_off_view_div, target);
@@ -144,10 +145,16 @@ void tick_main_thread(uint64_t now_ms) {
         }
     }
 
-    // 2. 皮肤与动画模块
+    // 2. 皮肤与合球动画
     skin_mod::tick_apply();
 
-    // 3. 时间流速（仅在值变化时在主线程安全调用，避免每帧重复调用）
+    // 3. 一键解除语音禁言 (TSBM1: GameCoreCenter.BanVoice / UnBanVoiceTime)
+    if (cfg.unban_voice && core) {
+        if (g_off_ban_voice)   il2cpp::write_field<uint32_t>(core, g_off_ban_voice, 0);
+        if (g_off_unban_voice) il2cpp::write_field<int64_t>(core, g_off_unban_voice, 0);
+    }
+
+    // 4. 时间流速
     if (g_m_set_time_scale && fabsf(cfg.time_scale - g_last_time_scale) > 0.01f) {
         float ts = cfg.time_scale;
         void* args[1] = { &ts };
@@ -155,13 +162,13 @@ void tick_main_thread(uint64_t now_ms) {
         g_last_time_scale = ts;
     }
 
-    // 4. 摇杆灵敏度增强与转向跟手
-    if (cfg.joy_boost && core && g_off_joy_dir) {
+    // 5. 摇杆读取 + 灵敏度增强 + 瞬间满速 + 角度突变强发包
+    if (core && g_off_joy_dir) {
         il2cpp::Vector3 dir{};
         if (il2cpp::read_field(core, g_off_joy_dir, dir)) {
             float len = sqrtf(dir.x * dir.x + dir.y * dir.y);
-            if (len > 0.01f) {
-                float mult = fminf(len * cfg.joy_sensitivity, 1.0f) / len;
+            if (cfg.joy_boost && len > 0.01f) {
+                float mult = cfg.joy_instant_full ? (1.0f / len) : (fminf(len * cfg.joy_sensitivity, 1.0f) / len);
                 dir.x *= mult;
                 dir.y *= mult;
                 il2cpp::write_field(core, g_off_joy_dir, dir);
@@ -172,20 +179,22 @@ void tick_main_thread(uint64_t now_ms) {
                 }
                 g_prev_joy = dir;
             }
+            g_status.joy_x = dir.x;
+            g_status.joy_y = dir.y;
         }
     }
 
-    // 5. 分身宏非阻塞状态机
+    // 6. 分身与花式合球宏
     split_macro::tick_frame(now_ms, core, self_pid);
 
-    // 6. 吐球高频非阻塞调度
+    // 7. 高频吐球
     spit_mod::tick_frame(now_ms, self_pid);
 }
 
 void set_spit_holding(bool holding) { spit_mod::set_holding(holding); }
 
-void trigger_split(int count) {
-    split_macro::trigger(count >= 4 ? split_macro::MacroType::Split16 : split_macro::MacroType::Split4);
+void trigger_macro(int macro_type_int) {
+    split_macro::trigger(static_cast<split_macro::MacroType>(macro_type_int));
 }
 
 void cancel_active_macro() { split_macro::cancel(); }

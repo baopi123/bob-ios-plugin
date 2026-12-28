@@ -12,16 +12,15 @@ struct RuntimeStatus {
     uint32_t self_pid       = 0;
     float    orig_view_div  = 0.0f;
     float    cur_view_div   = 0.0f;
+    float    joy_x          = 0.0f;
+    float    joy_y          = 0.0f;
     uint32_t spit_sent      = 0;
 };
 
 RuntimeStatus get_status();
-
-// Main-thread frame tick driven by CADisplayLink (100% thread-safe with Unity!)
 void tick_main_thread(uint64_t now_ms);
-
 void set_spit_holding(bool holding);
-void trigger_split(int count);
+void trigger_macro(int macro_type_int);
 void cancel_active_macro();
 
 } // namespace scene_ctrl

@@ -6,7 +6,8 @@ namespace cloud_upd {
 // Cloud-updatable symbol & protocol mapping (no IPA rebuild needed on game updates)
 struct SymbolMap {
     std::string version                = "builtin-19.6.4";
-    std::string notice                 = "本地默认配置";
+    std::string spoof_version          = "19.7.6"; // 去强制更新：伪装最新客户端版本号
+    std::string notice                 = "已启用去更新与全功能引擎";
     std::string camera_class           = "CameraFollow";
     std::string view_divisor_field     = "viewScale_divisor";
     std::string core_center_class      = "GameCoreCenter";

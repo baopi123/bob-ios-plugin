@@ -2,6 +2,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include "config_store.h"
 #include "cloud_updater.h"
+#include "compat_guard.h"
 #include "scene_controller.h"
 #include "skin_module.h"
 #include "split_macro.h"
@@ -45,6 +46,9 @@ static uint64_t monotonic_ms() {
 @property (nonatomic, strong) UIButton *spitFab;
 @property (nonatomic, strong) UIButton *fovFab;
 @property (nonatomic, strong) UIButton *split16Fab;
+@property (nonatomic, strong) UIButton *stayFab;
+@property (nonatomic, strong) UIView *joyHudBg;
+@property (nonatomic, strong) UIView *joyHudDot;
 @property (nonatomic, strong) UIView *panelView;
 @property (nonatomic, strong) UISegmentedControl *tabControl;
 @property (nonatomic, strong) UIScrollView *contentScroll;
@@ -136,6 +140,25 @@ static uint64_t monotonic_ms() {
     self.split16Fab.hidden = !bob_cfg::get().show_fab_split16;
     [host addSubview:self.split16Fab];
 
+    self.stayFab = [self makeFab:@"原地" frame:CGRectMake(vw - 152, vh - 216, 52, 52) color:[UIColor systemPinkColor]];
+    [self.stayFab addTarget:self action:@selector(onTriggerStayMerge) forControlEvents:UIControlEventTouchUpInside];
+    self.stayFab.hidden = !bob_cfg::get().show_fab_stay;
+    [host addSubview:self.stayFab];
+
+    // Real-time joystick direction HUD disc
+    self.joyHudBg = [[UIView alloc] initWithFrame:CGRectMake(86, 52, 52, 52)];
+    self.joyHudBg.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.5];
+    self.joyHudBg.layer.cornerRadius = 26;
+    self.joyHudBg.layer.borderWidth = 1.2;
+    self.joyHudBg.layer.borderColor = [UIColor systemTealColor].CGColor;
+    self.joyHudBg.userInteractionEnabled = NO;
+    self.joyHudDot = [[UIView alloc] initWithFrame:CGRectMake(21, 21, 10, 10)];
+    self.joyHudDot.backgroundColor = [UIColor systemTealColor];
+    self.joyHudDot.layer.cornerRadius = 5;
+    [self.joyHudBg addSubview:self.joyHudDot];
+    self.joyHudBg.hidden = !bob_cfg::get().joy_hud;
+    [host addSubview:self.joyHudBg];
+
     // 2. Main Glassmorphism Panel (centered for landscape)
     CGFloat pw = 340, ph = 290;
     self.panelView = [[UIView alloc] initWithFrame:CGRectMake((vw - pw) / 2.0, (vh - ph) / 2.0, pw, ph)];
@@ -218,6 +241,12 @@ static uint64_t monotonic_ms() {
 
 - (void)onFrameTick:(CADisplayLink *)link {
     scene_ctrl::tick_main_thread(monotonic_ms());
+    if (!self.joyHudBg.hidden) {
+        auto st = scene_ctrl::get_status();
+        CGFloat cx = 26.0 + st.joy_x * 18.0;
+        CGFloat cy = 26.0 - st.joy_y * 18.0;
+        self.joyHudDot.center = CGPointMake(cx, cy);
+    }
 }
 
 - (void)addSwitchRow:(NSString *)label y:(CGFloat)y on:(BOOL)on tag:(NSInteger)tag {
@@ -270,13 +299,17 @@ static uint64_t monotonic_ms() {
         [self addSwitchRow:@"分身宏后自动接吐球" y:y on:cfg.after_spit tag:104]; y += 38;
         [self addSwitchRow:@"显示吐球快捷球 (按住连吐)" y:y on:cfg.show_fab_spit tag:107]; y += 38;
     } else if (tab == 2) { // 分身/摇杆
-        [self addSwitchRow:@"摇杆灵敏度增强 + 强发包" y:y on:cfg.joy_boost tag:105]; y += 38;
-        [self addSliderRow:[NSString stringWithFormat:@"摇杆灵敏度: %.2fx", cfg.joy_sensitivity] y:y min:1.0f max:3.0f val:cfg.joy_sensitivity tag:204]; y += 52;
-        [self addSwitchRow:@"推摇杆打断分身宏" y:y on:cfg.joy_break tag:106]; y += 38;
-        [self addSliderRow:[NSString stringWithFormat:@"16分身间隔: %d ms", cfg.split16_ms] y:y min:15 max:100 val:(float)cfg.split16_ms tag:205]; y += 52;
-        [self addSwitchRow:@"显示16分快捷球" y:y on:cfg.show_fab_split16 tag:109]; y += 38;
+        [self addSwitchRow:@"摇杆灵敏度增强 + 强发包" y:y on:cfg.joy_boost tag:105]; y += 36;
+        [self addSwitchRow:@"超死区瞬间满速转向" y:y on:cfg.joy_instant_full tag:112]; y += 36;
+        [self addSwitchRow:@"显示屏幕摇杆向量 HUD" y:y on:cfg.joy_hud tag:113]; y += 36;
+        [self addSliderRow:[NSString stringWithFormat:@"摇杆灵敏度: %.2fx", cfg.joy_sensitivity] y:y min:1.0f max:3.0f val:cfg.joy_sensitivity tag:204]; y += 50;
+        [self addSwitchRow:@"推摇杆打断分身宏" y:y on:cfg.joy_break tag:106]; y += 36;
+        [self addSliderRow:[NSString stringWithFormat:@"16分/合球间隔: %d ms", cfg.split16_ms] y:y min:15 max:100 val:(float)cfg.split16_ms tag:205]; y += 50;
+        [self addSwitchRow:@"显示 16分 快捷球" y:y on:cfg.show_fab_split16 tag:109]; y += 36;
+        [self addSwitchRow:@"显示 原地合球 快捷球" y:y on:cfg.show_fab_stay tag:114]; y += 36;
     } else if (tab == 3) { // 皮肤/动画
         [self addSwitchRow:@"内存去皮 (团战提帧)" y:y on:cfg.skinless tag:110]; y += 38;
+        [self addSwitchRow:@"解除语音禁言 (BanVoice=0)" y:y on:cfg.unban_voice tag:115]; y += 38;
         [self addSliderRow:[NSString stringWithFormat:@"合球动画时长: %.3fs (越小越快)", cfg.merge_anim] y:y min:0.01f max:0.15f val:cfg.merge_anim tag:207]; y += 54;
         UIButton *rstSkin = [UIButton buttonWithType:UIButtonTypeSystem];
         rstSkin.frame = CGRectMake(16, y, 308, 32);
@@ -288,6 +321,7 @@ static uint64_t monotonic_ms() {
         [self.contentScroll addSubview:rstSkin];
         y += 42;
     } else { // 系统/诊断
+        [self addSwitchRow:@"去强制更新 (伪装最新版本号)" y:y on:cfg.block_update tag:116]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"时间流速: %.2fx", cfg.time_scale] y:y min:0.5f max:2.0f val:cfg.time_scale tag:206]; y += 52;
 
         UIButton *saveBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -333,6 +367,11 @@ static uint64_t monotonic_ms() {
         case 108: cfg.show_fab_fov = sw.isOn; self.fovFab.hidden = !sw.isOn; break;
         case 109: cfg.show_fab_split16 = sw.isOn; self.split16Fab.hidden = !sw.isOn; break;
         case 110: cfg.skinless = sw.isOn; break;
+        case 112: cfg.joy_instant_full = sw.isOn; break;
+        case 113: cfg.joy_hud = sw.isOn; self.joyHudBg.hidden = !sw.isOn; break;
+        case 114: cfg.show_fab_stay = sw.isOn; self.stayFab.hidden = !sw.isOn; break;
+        case 115: cfg.unban_voice = sw.isOn; break;
+        case 116: cfg.block_update = sw.isOn; compat_guard::set_block_update(sw.isOn); break;
     }
     bob_cfg::save();
 }
@@ -366,7 +405,8 @@ static uint64_t monotonic_ms() {
     bob_cfg::get().desktop_view = !bob_cfg::get().desktop_view;
     self.fovFab.layer.borderColor = bob_cfg::get().desktop_view ? [UIColor systemGreenColor].CGColor : [UIColor systemBlueColor].CGColor;
 }
-- (void)onTriggerSplit16 { scene_ctrl::trigger_split(4); }
+- (void)onTriggerSplit16   { scene_ctrl::trigger_macro((int)split_macro::MacroType::Split16); }
+- (void)onTriggerStayMerge { scene_ctrl::trigger_macro((int)split_macro::MacroType::StayMerge); }
 
 - (void)handleDrag:(UIPanGestureRecognizer *)gr {
     UIView *v = gr.view;

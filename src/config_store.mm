@@ -27,31 +27,36 @@ void load() {
     while (fgets(line, sizeof(line), fp)) {
         char k[64] = {0};
         float fv = 0.0f;
-        int iv = 0;
         if (sscanf(line, "%63[^=]=%f", k, &fv) == 2) {
-            iv = (int)fv;
-            if (!strcmp(k, "view_enabled"))     g_settings.view_enabled = (iv != 0);
-            else if (!strcmp(k, "desktop_view")) g_settings.desktop_view = (iv != 0);
-            else if (!strcmp(k, "view_scale"))   g_settings.view_scale = fv;
-            else if (!strcmp(k, "desktop_scale"))g_settings.desktop_scale = fv;
-            else if (!strcmp(k, "name_size"))    g_settings.name_size = fv;
-            else if (!strcmp(k, "spit_enabled")) g_settings.spit_enabled = (iv != 0);
-            else if (!strcmp(k, "spit_rate"))    g_settings.spit_rate = iv;
-            else if (!strcmp(k, "spit_ms"))      g_settings.spit_ms = iv;
-            else if (!strcmp(k, "after_spit"))   g_settings.after_spit = (iv != 0);
-            else if (!strcmp(k, "split4_ms"))    g_settings.split4_ms = iv;
-            else if (!strcmp(k, "split16_ms"))   g_settings.split16_ms = iv;
-            else if (!strcmp(k, "joy_break"))    g_settings.joy_break = (iv != 0);
-            else if (!strcmp(k, "joy_boost"))    g_settings.joy_boost = (iv != 0);
-            else if (!strcmp(k, "joy_sensitivity")) g_settings.joy_sensitivity = fv;
-            else if (!strcmp(k, "joy_deadzone")) g_settings.joy_deadzone = fv;
-            else if (!strcmp(k, "merge_anim"))   g_settings.merge_anim = fv;
-            else if (!strcmp(k, "time_scale"))   g_settings.time_scale = fv;
-            else if (!strcmp(k, "skinless"))     g_settings.skinless = (iv != 0);
-            else if (!strcmp(k, "anti_record"))  g_settings.anti_record = (iv != 0);
-            else if (!strcmp(k, "show_fab_spit"))g_settings.show_fab_spit = (iv != 0);
-            else if (!strcmp(k, "show_fab_fov")) g_settings.show_fab_fov = (iv != 0);
+            int iv = (int)fv;
+            if (!strcmp(k, "view_enabled"))          g_settings.view_enabled = (iv != 0);
+            else if (!strcmp(k, "desktop_view"))     g_settings.desktop_view = (iv != 0);
+            else if (!strcmp(k, "view_scale"))       g_settings.view_scale = fv;
+            else if (!strcmp(k, "desktop_scale"))    g_settings.desktop_scale = fv;
+            else if (!strcmp(k, "name_size"))        g_settings.name_size = fv;
+            else if (!strcmp(k, "spit_enabled"))     g_settings.spit_enabled = (iv != 0);
+            else if (!strcmp(k, "spit_rate"))        g_settings.spit_rate = iv;
+            else if (!strcmp(k, "spit_ms"))          g_settings.spit_ms = iv;
+            else if (!strcmp(k, "after_spit"))       g_settings.after_spit = (iv != 0);
+            else if (!strcmp(k, "split4_ms"))        g_settings.split4_ms = iv;
+            else if (!strcmp(k, "split16_ms"))       g_settings.split16_ms = iv;
+            else if (!strcmp(k, "joy_break"))        g_settings.joy_break = (iv != 0);
+            else if (!strcmp(k, "joy_boost"))        g_settings.joy_boost = (iv != 0);
+            else if (!strcmp(k, "joy_instant_full")) g_settings.joy_instant_full = (iv != 0);
+            else if (!strcmp(k, "joy_hud"))          g_settings.joy_hud = (iv != 0);
+            else if (!strcmp(k, "joy_sensitivity"))  g_settings.joy_sensitivity = fv;
+            else if (!strcmp(k, "joy_deadzone"))     g_settings.joy_deadzone = fv;
+            else if (!strcmp(k, "merge_anim"))       g_settings.merge_anim = fv;
+            else if (!strcmp(k, "time_scale"))       g_settings.time_scale = fv;
+            else if (!strcmp(k, "skinless"))         g_settings.skinless = (iv != 0);
+            else if (!strcmp(k, "unban_voice"))      g_settings.unban_voice = (iv != 0);
+            else if (!strcmp(k, "custom_skin_id"))   g_settings.custom_skin_id = iv;
+            else if (!strcmp(k, "block_update"))     g_settings.block_update = (iv != 0);
+            else if (!strcmp(k, "anti_record"))      g_settings.anti_record = (iv != 0);
+            else if (!strcmp(k, "show_fab_spit"))    g_settings.show_fab_spit = (iv != 0);
+            else if (!strcmp(k, "show_fab_fov"))     g_settings.show_fab_fov = (iv != 0);
             else if (!strcmp(k, "show_fab_split16")) g_settings.show_fab_split16 = (iv != 0);
+            else if (!strcmp(k, "show_fab_stay"))    g_settings.show_fab_stay = (iv != 0);
         }
     }
     fclose(fp);
@@ -73,15 +78,21 @@ void save() {
     fprintf(fp, "split16_ms=%d\n",       g_settings.split16_ms);
     fprintf(fp, "joy_break=%d\n",        g_settings.joy_break ? 1 : 0);
     fprintf(fp, "joy_boost=%d\n",        g_settings.joy_boost ? 1 : 0);
+    fprintf(fp, "joy_instant_full=%d\n", g_settings.joy_instant_full ? 1 : 0);
+    fprintf(fp, "joy_hud=%d\n",          g_settings.joy_hud ? 1 : 0);
     fprintf(fp, "joy_sensitivity=%.2f\n",g_settings.joy_sensitivity);
     fprintf(fp, "joy_deadzone=%.2f\n",   g_settings.joy_deadzone);
     fprintf(fp, "merge_anim=%.3f\n",     g_settings.merge_anim);
     fprintf(fp, "time_scale=%.2f\n",     g_settings.time_scale);
     fprintf(fp, "skinless=%d\n",         g_settings.skinless ? 1 : 0);
+    fprintf(fp, "unban_voice=%d\n",      g_settings.unban_voice ? 1 : 0);
+    fprintf(fp, "custom_skin_id=%d\n",   g_settings.custom_skin_id);
+    fprintf(fp, "block_update=%d\n",     g_settings.block_update ? 1 : 0);
     fprintf(fp, "anti_record=%d\n",      g_settings.anti_record ? 1 : 0);
     fprintf(fp, "show_fab_spit=%d\n",    g_settings.show_fab_spit ? 1 : 0);
     fprintf(fp, "show_fab_fov=%d\n",     g_settings.show_fab_fov ? 1 : 0);
     fprintf(fp, "show_fab_split16=%d\n", g_settings.show_fab_split16 ? 1 : 0);
+    fprintf(fp, "show_fab_stay=%d\n",    g_settings.show_fab_stay ? 1 : 0);
     fclose(fp);
 }
 

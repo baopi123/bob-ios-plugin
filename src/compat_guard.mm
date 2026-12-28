@@ -1,10 +1,18 @@
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #include "compat_guard.h"
+#include "cloud_updater.h"
+#include "config_store.h"
 
 static NSString* g_orig_bundle_id = @"com.juzi.balls";
+static NSString* g_spoof_version  = @"19.7.6";
+static BOOL      g_block_update   = YES;
+
 static IMP g_orig_bundleIdentifier = nullptr;
-static IMP g_orig_infoDictionary = nullptr;
+static IMP g_orig_infoDictionary   = nullptr;
+static IMP g_orig_objectForInfoKey = nullptr;
+static IMP g_orig_openURLOptions   = nullptr;
 
 static NSString* hooked_bundleIdentifier(id self, SEL _cmd) {
     NSString* orig = ((NSString* (*)(id, SEL))g_orig_bundleIdentifier)(self, _cmd);
@@ -16,31 +24,85 @@ static NSString* hooked_bundleIdentifier(id self, SEL _cmd) {
 
 static NSDictionary* hooked_infoDictionary(id self, SEL _cmd) {
     NSDictionary* orig = ((NSDictionary* (*)(id, SEL))g_orig_infoDictionary)(self, _cmd);
-    if (self == [NSBundle mainBundle] && orig && g_orig_bundle_id.length > 0) {
+    if (self == [NSBundle mainBundle] && orig) {
         NSMutableDictionary* copy = [orig mutableCopy];
-        copy[@"CFBundleIdentifier"] = g_orig_bundle_id;
+        if (g_orig_bundle_id.length > 0) {
+            copy[@"CFBundleIdentifier"] = g_orig_bundle_id;
+        }
+        if (g_block_update && g_spoof_version.length > 0) {
+            copy[@"CFBundleShortVersionString"] = g_spoof_version;
+            copy[@"CFBundleVersion"] = g_spoof_version;
+        }
         return copy;
     }
     return orig;
 }
 
+static id hooked_objectForInfoKey(id self, SEL _cmd, NSString* key) {
+    if (self == [NSBundle mainBundle] && key) {
+        if ([key isEqualToString:@"CFBundleIdentifier"] && g_orig_bundle_id.length > 0) {
+            return g_orig_bundle_id;
+        }
+        if (g_block_update && g_spoof_version.length > 0 &&
+            ([key isEqualToString:@"CFBundleShortVersionString"] || [key isEqualToString:@"CFBundleVersion"])) {
+            return g_spoof_version;
+        }
+    }
+    return ((id (*)(id, SEL, NSString*))g_orig_objectForInfoKey)(self, _cmd, key);
+}
+
+static void hooked_openURLOptions(id self, SEL _cmd, NSURL* url, NSDictionary* options, void (^completion)(BOOL)) {
+    if (g_block_update && url) {
+        NSString* s = url.absoluteString.lowercaseString;
+        if ([s containsString:@"itunes.apple.com"] ||
+            [s containsString:@"apps.apple.com"] ||
+            [s hasPrefix:@"itms-apps://"] ||
+            [s hasPrefix:@"itms-appss://"]) {
+            // Silently block forced App Store update redirect
+            if (completion) completion(NO);
+            return;
+        }
+    }
+    ((void (*)(id, SEL, NSURL*, NSDictionary*, void (^)(BOOL)))g_orig_openURLOptions)(self, _cmd, url, options, completion);
+}
+
 namespace compat_guard {
 
-void install_bundle_id_guard(const char* orig_bundle_id) {
+void set_block_update(bool enabled) { g_block_update = enabled ? YES : NO; }
+
+void set_spoof_version(const char* version_str) {
+    if (version_str && version_str[0]) {
+        g_spoof_version = [NSString stringWithUTF8String:version_str];
+    }
+}
+
+void install_guards(const char* orig_bundle_id) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         if (orig_bundle_id && orig_bundle_id[0]) {
             g_orig_bundle_id = [NSString stringWithUTF8String:orig_bundle_id];
         }
-        Class cls = [NSBundle class];
-        Method m1 = class_getInstanceMethod(cls, @selector(bundleIdentifier));
-        if (m1) {
-            g_orig_bundleIdentifier = method_setImplementation(m1, (IMP)hooked_bundleIdentifier);
+        // Load cached cloud version & config early before Unity reads Info.plist!
+        bob_cfg::load();
+        cloud_upd::load_cached();
+        g_block_update = bob_cfg::get().block_update ? YES : NO;
+        if (!cloud_upd::symbols().spoof_version.empty()) {
+            g_spoof_version = [NSString stringWithUTF8String:cloud_upd::symbols().spoof_version.c_str()];
         }
-        Method m2 = class_getInstanceMethod(cls, @selector(infoDictionary));
-        if (m2) {
-            g_orig_infoDictionary = method_setImplementation(m2, (IMP)hooked_infoDictionary);
-        }
+
+        Class bundleCls = [NSBundle class];
+        Method m1 = class_getInstanceMethod(bundleCls, @selector(bundleIdentifier));
+        if (m1) g_orig_bundleIdentifier = method_setImplementation(m1, (IMP)hooked_bundleIdentifier);
+
+        Method m2 = class_getInstanceMethod(bundleCls, @selector(infoDictionary));
+        if (m2) g_orig_infoDictionary = method_setImplementation(m2, (IMP)hooked_infoDictionary);
+
+        Method m3 = class_getInstanceMethod(bundleCls, @selector(objectForInfoDictionaryKey:));
+        if (m3) g_orig_objectForInfoKey = method_setImplementation(m3, (IMP)hooked_objectForInfoKey);
+
+        Class appCls = [UIApplication class];
+        Method m4 = class_getInstanceMethod(appCls, @selector(openURL:options:completionHandler:));
+        if (m4) g_orig_openURLOptions = method_setImplementation(m4, (IMP)hooked_openURLOptions);
     });
 }
 
@@ -51,7 +113,6 @@ void install_bundle_id_guard(const char* orig_bundle_id) {
 
 @implementation BobCompatLoader
 + (void)load {
-    // Runs before UnityAppController initializes
-    compat_guard::install_bundle_id_guard("com.juzi.balls");
+    compat_guard::install_guards("com.juzi.balls");
 }
 @end

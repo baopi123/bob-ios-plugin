@@ -2,7 +2,12 @@
 
 namespace compat_guard {
 
-// Install early ObjC runtime hooks to preserve original bundle identity after re-signing
-void install_bundle_id_guard(const char* orig_bundle_id);
+// Install early ObjC runtime guards:
+// 1. Preserve original BundleID (com.juzi.balls) after resigning
+// 2. Spoof CFBundleShortVersionString / CFBundleVersion to latest to bypass force update
+// 3. Block forced App Store redirect URLs when anti-update is enabled
+void install_guards(const char* orig_bundle_id);
+void set_block_update(bool enabled);
+void set_spoof_version(const char* version_str);
 
 } // namespace compat_guard

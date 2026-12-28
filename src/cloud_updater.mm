@@ -22,6 +22,7 @@ static void apply_json_dict(NSDictionary* d) {
         }
     };
     assign_str(@"version",                g_sym.version);
+    assign_str(@"spoof_version",          g_sym.spoof_version);
     assign_str(@"notice",                 g_sym.notice);
     assign_str(@"camera_class",           g_sym.camera_class);
     assign_str(@"view_divisor_field",     g_sym.view_divisor_field);
