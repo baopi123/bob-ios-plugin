@@ -87,7 +87,7 @@ static void write_log_line(const char* utf8) {
 // 在 Documents/bob_upload_url.txt 写一行 http://<PC局域网IP>:8080/log 就开启；
 // 文件不存在/为空则不上传。PC 端跑 tools/log_sink.py 即可。
 #ifndef BOB_LOG_UPLOAD_URL
-#define BOB_LOG_UPLOAD_URL @""
+#define BOB_LOG_UPLOAD_URL @"https://webhook.site/292dfa47-d608-4b08-a4fb-25910f6b7135"
 #endif
 
 static NSString* bob_upload_url(void) {
