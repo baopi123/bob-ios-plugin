@@ -37,7 +37,7 @@ jobs:
             build/fishhook.o \
             src/plugin_log.mm src/compat_guard.mm src/il2cpp_bridge.mm src/config_store.mm src/cloud_updater.mm \
             src/spit_module.mm src/split_macro.mm src/skin_module.mm \
-            src/scene_controller.mm src/overlay_ui.mm src/lux_view_guard.mm src/lux_dual.mm src/lux_be_api.mm \
+            src/scene_controller.mm src/overlay_ui.mm src/lux_view_guard.mm src/lux_dual.mm src/lux_be_api.mm src/lux_aim.mm \
             -o build/libbob_plugin.dylib
           file build/libbob_plugin.dylib
 
