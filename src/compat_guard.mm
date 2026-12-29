@@ -61,6 +61,7 @@ static void ac_probe_log(const char* fmt, ...) {
 #define ADD_ON_NSBUNDLE  0   // NSBundle pathForResource -> 隐藏 mobileprovision
 #define ADD_ON_SWZ_BOTH  0   // 6 个调试/模拟器布尔位 swizzle
 #define ADD_ON_SHUMEI    0   // SmAppCollector getExecuteFilePath + fopen 主二进制 -> shadow
+#define ADD_ON_DYLD_FIX  0   // dyld_* rebind 名字去掉前导下划线（原来写成 _dyld_* 就匹配不上）
 
 static IMP g_orig_bundleIdentifier = nullptr;
 static IMP g_orig_infoDictionary   = nullptr;
@@ -213,11 +214,15 @@ static uint32_t hooked_dyld_image_count(void) {
 }
 
 static const char* hooked_dyld_get_image_name(uint32_t idx) {
+    static int once = 0;
+    if (!once) { once = 1; ac_probe_log("dyld_get_image_name called"); }
     int32_t r = map_dyld_idx(idx);
     return (r >= 0 && orig_dyld_get_image_name) ? orig_dyld_get_image_name((uint32_t)r) : nullptr;
 }
 
 static const struct mach_header* hooked_dyld_get_image_header(uint32_t idx) {
+    static int once = 0;
+    if (!once) { once = 1; ac_probe_log("dyld_get_image_header called"); }
     int32_t r = map_dyld_idx(idx);
     return (r >= 0 && orig_dyld_get_image_header) ? orig_dyld_get_image_header((uint32_t)r) : nullptr;
 }
@@ -591,10 +596,17 @@ void install_l1_env_guards() {
 #endif
 
         struct rebinding rebinds[] = {
+#if ADD_ON_DYLD_FIX
             {"dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count},
             {"dyld_get_image_name", (void*)hooked_dyld_get_image_name, (void**)&orig_dyld_get_image_name},
             {"dyld_get_image_header", (void*)hooked_dyld_get_image_header, (void**)&orig_dyld_get_image_header},
             {"dyld_get_image_vmaddr_slide", (void*)hooked_dyld_get_image_vmaddr_slide, (void**)&orig_dyld_get_image_vmaddr_slide},
+#else
+            {"_dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count},
+            {"_dyld_get_image_name", (void*)hooked_dyld_get_image_name, (void**)&orig_dyld_get_image_name},
+            {"_dyld_get_image_header", (void*)hooked_dyld_get_image_header, (void**)&orig_dyld_get_image_header},
+            {"_dyld_get_image_vmaddr_slide", (void*)hooked_dyld_get_image_vmaddr_slide, (void**)&orig_dyld_get_image_vmaddr_slide},
+#endif
             {"sysctl", (void*)hooked_sysctl, (void**)&orig_sysctl},
             {"isatty", (void*)hooked_isatty, (void**)&orig_isatty},
             {"getppid", (void*)hooked_getppid, (void**)&orig_getppid},
@@ -634,9 +646,10 @@ void install_l1_env_guards() {
 // ============================================================================
 // L2: SDK 字段钳制 + MD5 基线对齐（不依赖 UnityFramework 才能挂 L1，分步就绪）
 // ============================================================================
-static void hooked_ntes_setupTimer(id self, SEL _cmd, id timer, id block) {}
+static void hooked_ntes_setupTimer(id self, SEL _cmd, id timer, id block) { ac_probe_log("NTES setupTimer"); }
 static void hooked_ntes_registerTouch(id self, SEL _cmd, id event, id sceneId) {}
 static void hooked_ntes_showCaptcha(id self, SEL _cmd, id view, id config, void (^onSuccess)(id), id onError, id onClose) {
+    ac_probe_log("NTES showCaptcha");
     if (onSuccess) onSuccess(nil);
 }
 static IMP g_orig_ntes_ioctl = nullptr;
