@@ -196,6 +196,8 @@ static int32_t map_dyld_idx(uint32_t idx) {
 }
 
 static uint32_t hooked_dyld_image_count(void) {
+    static int once = 0;
+    if (!once) { once = 1; ac_probe_log("dyld_image_count hooked"); }
     uint32_t n = orig_dyld_image_count ? orig_dyld_image_count() : 0;
     uint32_t cnt = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -548,7 +550,7 @@ void install_l1_env_guards() {
             if (shData && [shData writeToFile:sh atomically:YES] && sh.length < sizeof(g_balls_shadow)) {
                 strlcpy(g_balls_shadow, sh.UTF8String, sizeof(g_balls_shadow));
             }
-            bob_log::logf("[AC-BYPASS] L1 env guards active; shadow=%s", g_balls_shadow);
+            bob_log::logf("[AC-BYPASS] L1 env guards active; build=diag2 shadow=%s", g_balls_shadow);
         }
         // 预先通过 dlsym 解析真实系统地址，防止 orig_* 指向某镜像的 stub_helper 触发 dyld_stub_binder 覆写回原地址
         orig_dyld_image_count = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "_dyld_image_count");
