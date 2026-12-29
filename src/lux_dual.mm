@@ -35,7 +35,7 @@ struct St {
 };
 
 St g;
-NSString* g_task = nil;      // NSURLSessionWebSocketTask (retained)
+NSURLSessionWebSocketTask* g_task = nil;   // retained websocket task
 NSTimer*  g_ping = nil;
 NSString* g_role_observer_peer = nil;
 

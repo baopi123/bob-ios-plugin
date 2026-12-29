@@ -52,7 +52,7 @@ inline IOFixed_t fixed16(float v) { return (IOFixed_t)(v * 65536.0f); }
 
 bool send_locked(int finger, float x, float y, uint32_t mask, bool range, bool touch) {
     if (!g_ok) return false;
-    IOHIDEventRef ev = g_create(kCFAllocatorDefault, mach_absolute_time(),
+    IOHIDEventRef ev = g_create((void*)kCFAllocatorDefault, mach_absolute_time(),
                                 kTransducerFinger,
                                 (uint32_t)finger,   // index
                                 (uint32_t)finger,   // identity
