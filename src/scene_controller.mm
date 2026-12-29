@@ -12,6 +12,8 @@
 #include "lux_touch.h"
 #include "lux_feed.h"
 #include "lux_feed_bind.h"
+#include "lux_skin_off.h"
+#include "lux_antidetect.h"
 #include <vector>
 #include <ctime>
 #include <cmath>
@@ -25,6 +27,8 @@ bool g_lux_feed_enabled = false;
 bool g_lux_feed_boot = false;
 lux_feed::State g_lux_feed_state{};
 uint32_t g_lux_feed_mate = 0;
+bool g_lux_skin_enabled = false;
+bool g_lux_antidetect_once = false;
 
 uint64_t lux_now_ms() {
     struct timespec ts;
@@ -469,6 +473,16 @@ void tick_main_thread(uint64_t now_ms) {
         }
     }
 
+    // 10. LUX 其他：去皮 / 过检测（opt-in）
+    if (g_lux_skin_enabled) {
+        static bool s_lux_skin_done = false;
+        if (!s_lux_skin_done) { s_lux_skin_done = true; lux_skin_off::apply(true); }
+    }
+    if (g_lux_antidetect_once) {
+        g_lux_antidetect_once = false;
+        lux_antidetect::bypass();
+    }
+
     // 9. LUX 吐球：lux_feed 状态机（默认关闭，lux_feed_set_enabled(true) 打开）
     if (g_lux_feed_enabled) {
         if (!g_lux_feed_boot) g_lux_feed_boot = lux_feed_bind::init();
@@ -507,6 +521,9 @@ void lux_burst_at(float x, float y, int count) {
 void lux_feed_set_enabled(bool en) { g_lux_feed_enabled = en; }
 bool lux_feed_enabled() { return g_lux_feed_enabled; }
 void lux_feed_set_mate(uint32_t pid) { g_lux_feed_mate = pid; }
+
+void lux_skin_set_enabled(bool en) { g_lux_skin_enabled = en; }
+void lux_antidetect_run_once() { g_lux_antidetect_once = true; }
 
 void on_app_background() {
     spit_mod::set_holding(false);

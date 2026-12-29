@@ -32,5 +32,7 @@ void lux_burst_at(float x, float y, int count);
 void lux_feed_set_enabled(bool en);
 bool lux_feed_enabled();
 void lux_feed_set_mate(uint32_t pid);
+void lux_skin_set_enabled(bool en);
+void lux_antidetect_run_once();
 
 } // namespace scene_ctrl
