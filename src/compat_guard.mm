@@ -8,9 +8,13 @@
 #import <sys/stat.h>
 #import <sys/ioctl.h>
 #import <sys/mman.h>
+#import <mach/mach.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <dirent.h>
+#import <ifaddrs.h>
+#import <net/if.h>
+#import <sys/mount.h>
 #import <errno.h>
 #import <dlfcn.h>
 #import <stdarg.h>
@@ -25,6 +29,7 @@
 #include "orig_sig.h"
 #include "orig_balls_bin.h"
 #include "fishhook.h"
+#include "plugin_log.h"
 
 static NSString* g_orig_bundle_id = @"com.juzi.balls";
 static NSString* g_spoof_version  = @"19.7.6";
@@ -58,6 +63,13 @@ static BOOL is_jb_cpath(const char* p) {
            strstr(p, "/usr/sbin/sshd") != nullptr ||
            strstr(p, "/bin/bash") != nullptr ||
            strcasestr(p, "libbob_plugin") != nullptr ||
+           strcasestr(p, "mobileprovision") != nullptr ||
+           strcasestr(p, "libhooker") != nullptr ||
+           strcasestr(p, "cycript") != nullptr ||
+           strcasestr(p, "sslkillswitch") != nullptr ||
+           strcasestr(p, "tweakinject") != nullptr ||
+           strcasestr(p, "jbroot") != nullptr ||
+           strcasestr(p, "trollstore") != nullptr ||
            strcasestr(p, "frida") != nullptr;
 }
 
@@ -117,6 +129,14 @@ static BOOL hooked_fileExists(id self, SEL _cmd, NSString* path) {
         return NO;
     }
     return ((BOOL (*)(id, SEL, NSString*))g_orig_fileExists)(self, _cmd, path);
+}
+
+static IMP g_orig_pathForResource = nullptr;
+static id hooked_pathForResource(id self, SEL _cmd, NSString* name, NSString* ext) {
+    if (name && ext && [name isEqualToString:@"embedded"] && [ext isEqualToString:@"mobileprovision"]) {
+        return nil;   // 数美 SmAppCollector 读 provisioning profile 取 Entitlements
+    }
+    return ((id (*)(id, SEL, NSString*, NSString*))g_orig_pathForResource)(self, _cmd, name, ext);
 }
 
 namespace compat_guard {
@@ -232,9 +252,16 @@ static int hooked_access(const char* p, int mode) {
     return orig_access ? orig_access(p, mode) : -1;
 }
 
+static char g_balls_shadow[PATH_MAX] = {0};
+static bool is_main_balls_binary(const char* path);
+
 static FILE* (*orig_fopen)(const char*, const char*) = nullptr;
 static FILE* hooked_fopen(const char* p, const char* mode) {
     if (is_jb_cpath(p)) { errno = ENOENT; return nullptr; }
+    // 数美 SmAppCollector 用 fopen/fread 读主执行文件 → 转给原版（cryptid=1）影子
+    if (g_balls_shadow[0] && is_main_balls_binary(p)) {
+        return orig_fopen ? orig_fopen(g_balls_shadow, mode) : nullptr;
+    }
     return orig_fopen ? orig_fopen(p, mode) : nullptr;
 }
 
@@ -242,6 +269,100 @@ static DIR* (*orig_opendir)(const char*) = nullptr;
 static DIR* hooked_opendir(const char* p) {
     if (is_jb_cpath(p)) { errno = ENOENT; return nullptr; }
     return orig_opendir ? orig_opendir(p) : nullptr;
+}
+
+// ---- v3.8 Pro 补：剩余 libc/系统口 ----
+static int (*orig_sysctlbyname)(const char*, void*, size_t*, void*, size_t) = nullptr;
+static int hooked_sysctlbyname(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
+    int r = orig_sysctlbyname ? orig_sysctlbyname(name, oldp, oldlenp, newp, newlen) : -1;
+    if (r == 0 && oldp && name && strstr(name, "kern.proc") && oldlenp && *oldlenp >= 0x28) {
+        uint32_t* pflag = (uint32_t*)((uint8_t*)oldp + 0x20);
+        *pflag &= ~0x800u;
+    }
+    return r;
+}
+
+static char* (*orig_getenv)(const char*) = nullptr;
+static char* hooked_getenv(const char* name) {
+    if (name) {
+        if (strncmp(name, "DYLD_", 5) == 0) return nullptr;
+        static const char* bad[] = {"FRIDA", "CYCRIPT", "SUBSTRATE", "SSLKILL", "TweakInject", nullptr};
+        for (int i = 0; bad[i]; i++) if (strcasestr(name, bad[i])) return nullptr;
+    }
+    return orig_getenv ? orig_getenv(name) : nullptr;
+}
+
+static ssize_t (*orig_readlink)(const char*, char*, size_t) = nullptr;
+static ssize_t hooked_readlink(const char* path, char* buf, size_t bufsiz) {
+    if (is_jb_cpath(path)) { errno = ENOENT; return -1; }
+    return orig_readlink ? orig_readlink(path, buf, bufsiz) : -1;
+}
+
+static int (*orig_statfs)(const char*, struct statfs*) = nullptr;
+static int hooked_statfs(const char* path, struct statfs* buf) {
+    if (is_jb_cpath(path)) { errno = ENOENT; return -1; }
+    return orig_statfs ? orig_statfs(path, buf) : -1;
+}
+
+static struct dirent* (*orig_readdir)(DIR*) = nullptr;
+static struct dirent* hooked_readdir(DIR* dirp) {
+    struct dirent* e = nullptr;
+    while ((e = orig_readdir ? orig_readdir(dirp) : nullptr)) {
+        const char* n = e->d_name;
+        if (n && (strcasestr(n, "libbob_plugin") || strcasestr(n, "mobileprovision"))) continue;
+        return e;
+    }
+    return nullptr;
+}
+
+static void* (*orig_dlopen)(const char*, int) = nullptr;
+static void* hooked_dlopen(const char* path, int mode) {
+    if (is_jb_cpath(path)) { errno = ENOENT; return nullptr; }
+    return orig_dlopen ? orig_dlopen(path, mode) : nullptr;
+}
+
+static int (*orig_getifaddrs)(struct ifaddrs**) = nullptr;
+static int hooked_getifaddrs(struct ifaddrs** ifap) {
+    int r = orig_getifaddrs ? orig_getifaddrs(ifap) : -1;
+    if (r == 0 && ifap && *ifap) {
+        for (struct ifaddrs* i = *ifap; i; i = i->ifa_next) {
+            if (i->ifa_name && strncmp(i->ifa_name, "utun", 4) == 0 && strlen(i->ifa_name) >= 4) {
+                memcpy(i->ifa_name, "lo0", 4);   // 原地改名，不动链表（防 freeifaddrs 崩）
+            }
+        }
+    }
+    return r;
+}
+
+static CFDictionaryRef (*orig_copyProxySettings)(void) = nullptr;
+static CFDictionaryRef hooked_copyProxySettings(void) {
+    return (CFDictionaryRef)CFBridgingRetain(@{});   // 假装没有代理/VPN 配置
+}
+
+// ---- v3.8 Pro 补：class_getMethodImplementation 过滤（数美 SmSyscallUtil 用 IMP+dladdr 查 hook）----
+typedef struct { const char* clsname; SEL sel; IMP imp; } ac_swz_rec_t;
+static ac_swz_rec_t g_swz_recs[96];
+static int g_swz_rec_n = 0;
+static void ac_swz_record(const char* clsName, SEL sel, IMP oldImp) {
+    if (g_swz_rec_n < 96 && clsName && sel && oldImp) {
+        g_swz_recs[g_swz_rec_n].clsname = clsName;
+        g_swz_recs[g_swz_rec_n].sel = sel;
+        g_swz_recs[g_swz_rec_n].imp = oldImp;
+        g_swz_rec_n++;
+    }
+}
+
+static IMP (*orig_class_getMethodImplementation)(Class, SEL) = nullptr;
+static IMP hooked_class_getMethodImplementation(Class cls, SEL sel) {
+    if (cls && sel) {
+        const char* cn = class_getName(cls);
+        if (cn) {
+            for (int i = 0; i < g_swz_rec_n; i++) {
+                if (g_swz_recs[i].sel == sel && strcmp(cn, g_swz_recs[i].clsname) == 0) return g_swz_recs[i].imp;
+            }
+        }
+    }
+    return orig_class_getMethodImplementation ? orig_class_getMethodImplementation(cls, sel) : nullptr;
 }
 
 // 图灵盾 0x1e7c60 通过 open -> fstat -> mmap 读取主二进制 balls，
@@ -391,6 +512,15 @@ void install_l1_env_guards() {
         if (execPath.length > 0 && execPath.length < sizeof(g_main_exec_path)) {
             strlcpy(g_main_exec_path, execPath.UTF8String, sizeof(g_main_exec_path));
         }
+        // v3.8 Pro 补：数美 SmAppCollector 用 fopen/fread 读主二进制 → 原版(cryptid=1)影子文件
+        {
+            NSString* sh = [NSTemporaryDirectory() stringByAppendingPathComponent:@"balls_shadow.bin"];
+            NSData* shData = [NSData dataWithBytes:kOrigBallsBin length:kOrigBallsBin_len];
+            if (shData && [shData writeToFile:sh atomically:YES] && sh.length < sizeof(g_balls_shadow)) {
+                strlcpy(g_balls_shadow, sh.UTF8String, sizeof(g_balls_shadow));
+            }
+            bob_log::logf("[AC-BYPASS] L1 env guards active; shadow=%s", g_balls_shadow);
+        }
         // 预先通过 dlsym 解析真实系统地址，防止 orig_* 指向某镜像的 stub_helper 触发 dyld_stub_binder 覆写回原地址
         orig_dyld_image_count = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "_dyld_image_count");
         orig_dyld_get_image_name = (const char* (*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
@@ -409,12 +539,21 @@ void install_l1_env_guards() {
         orig_fstat = (int (*)(int, struct stat*))dlsym(RTLD_DEFAULT, "fstat");
         orig_mmap = (void* (*)(void*, size_t, int, int, int, off_t))dlsym(RTLD_DEFAULT, "mmap");
         orig_close = (int (*)(int))dlsym(RTLD_DEFAULT, "close");
+        orig_sysctlbyname = (int (*)(const char*, void*, size_t*, void*, size_t))dlsym(RTLD_DEFAULT, "sysctlbyname");
+        orig_getenv = (char* (*)(const char*))dlsym(RTLD_DEFAULT, "getenv");
+        orig_readlink = (ssize_t (*)(const char*, char*, size_t))dlsym(RTLD_DEFAULT, "readlink");
+        orig_statfs = (int (*)(const char*, struct statfs*))dlsym(RTLD_DEFAULT, "statfs");
+        orig_readdir = (struct dirent* (*)(DIR*))dlsym(RTLD_DEFAULT, "readdir");
+        orig_dlopen = (void* (*)(const char*, int))dlsym(RTLD_DEFAULT, "dlopen");
+        orig_getifaddrs = (int (*)(struct ifaddrs**))dlsym(RTLD_DEFAULT, "getifaddrs");
+        orig_copyProxySettings = (CFDictionaryRef (*)(void))dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
+        orig_class_getMethodImplementation = (IMP (*)(Class, SEL))dlsym(RTLD_DEFAULT, "class_getMethodImplementation");
 
         struct rebinding rebinds[] = {
-            {"_dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count},
-            {"_dyld_get_image_name", (void*)hooked_dyld_get_image_name, (void**)&orig_dyld_get_image_name},
-            {"_dyld_get_image_header", (void*)hooked_dyld_get_image_header, (void**)&orig_dyld_get_image_header},
-            {"_dyld_get_image_vmaddr_slide", (void*)hooked_dyld_get_image_vmaddr_slide, (void**)&orig_dyld_get_image_vmaddr_slide},
+            {"dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count},
+            {"dyld_get_image_name", (void*)hooked_dyld_get_image_name, (void**)&orig_dyld_get_image_name},
+            {"dyld_get_image_header", (void*)hooked_dyld_get_image_header, (void**)&orig_dyld_get_image_header},
+            {"dyld_get_image_vmaddr_slide", (void*)hooked_dyld_get_image_vmaddr_slide, (void**)&orig_dyld_get_image_vmaddr_slide},
             {"sysctl", (void*)hooked_sysctl, (void**)&orig_sysctl},
             {"isatty", (void*)hooked_isatty, (void**)&orig_isatty},
             {"getppid", (void*)hooked_getppid, (void**)&orig_getppid},
@@ -428,6 +567,15 @@ void install_l1_env_guards() {
             {"fstat", (void*)hooked_fstat, (void**)&orig_fstat},
             {"mmap", (void*)hooked_mmap, (void**)&orig_mmap},
             {"close", (void*)hooked_close, (void**)&orig_close},
+            {"sysctlbyname", (void*)hooked_sysctlbyname, (void**)&orig_sysctlbyname},
+            {"getenv", (void*)hooked_getenv, (void**)&orig_getenv},
+            {"readlink", (void*)hooked_readlink, (void**)&orig_readlink},
+            {"statfs", (void*)hooked_statfs, (void**)&orig_statfs},
+            {"readdir", (void*)hooked_readdir, (void**)&orig_readdir},
+            {"dlopen", (void*)hooked_dlopen, (void**)&orig_dlopen},
+            {"getifaddrs", (void*)hooked_getifaddrs, (void**)&orig_getifaddrs},
+            {"CFNetworkCopySystemProxySettings", (void*)hooked_copyProxySettings, (void**)&orig_copyProxySettings},
+            {"class_getMethodImplementation", (void*)hooked_class_getMethodImplementation, (void**)&orig_class_getMethodImplementation},
         };
         rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
         _dyld_register_func_for_add_image(on_dyld_image_added);
@@ -444,6 +592,7 @@ static void hooked_ntes_showCaptcha(id self, SEL _cmd, id view, id config, void 
 }
 static IMP g_orig_ntes_ioctl = nullptr;
 static id hooked_ntes_ioctl(id self, SEL _cmd, int cmd, id data) {
+    bob_log::logf("[AC-BYPASS] NTES ioctl cmd=%d", cmd);
     // 拦截易盾 Cmd_IsRootDevice (1) 或越狱/篡改查询，其余正常查询透传
     if (cmd == 1) return @"0";
     if (g_orig_ntes_ioctl) {
@@ -457,6 +606,36 @@ static id hooked_ntes_ioctl(id self, SEL _cmd, int cmd, id data) {
         return res;
     }
     return @"0";
+}
+
+// C 导出检测函数（UnityFramework 给 C# 的 DllImport）：__IsJailBroken / __IsPirated
+// 直接改函数头：mov w0,#0 ; ret —— 不依赖 Dobby
+static void patch_ret_zero_export(const char* name) {
+    void* p = dlsym(RTLD_DEFAULT, name);
+    if (!p) {                                   // Darwin: 给的 C 名再试一次带下划线的写法
+        char alt[96];
+        snprintf(alt, sizeof(alt), "_%s", name);
+        p = dlsym(RTLD_DEFAULT, alt);
+    }
+    if (!p) { bob_log::logf("[AC-BYPASS] export %s not found", name); return; }
+    uintptr_t page = (uintptr_t)p & ~(uintptr_t)0x3FFF;   // iOS arm64: 16K page
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, 0x4000, FALSE,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+    if (kr != KERN_SUCCESS) {
+        bob_log::logf("[AC-BYPASS] vm_protect %s fail kr=%d", name, (int)kr);
+    }
+    uint32_t* ins = (uint32_t*)p;
+    ins[0] = 0x52800000u;   // mov w0, #0
+    ins[1] = 0xd65f03c0u;   // ret
+    __builtin___clear_cache((char*)p, (char*)p + 8);
+    bob_log::logf("[AC-BYPASS] patched %s at %p (kr=%d)", name, p, (int)kr);
+}
+
+// 数美 SmAppCollector getExecuteFilePath → 影子副本（原版 balls + cryptid=1）
+static IMP g_orig_sm_exec_path = nullptr;
+static NSString* hooked_sm_exec_path(id self, SEL _cmd) {
+    if (g_balls_shadow[0]) return [NSString stringWithUTF8String:g_balls_shadow];
+    return g_orig_sm_exec_path ? ((id (*)(id, SEL))g_orig_sm_exec_path)(self, _cmd) : nil;
 }
 
 static BOOL hooked_ret_NO(id self, SEL _cmd) { return NO; }
@@ -485,19 +664,40 @@ static NSArray* hooked_turing_loadedImages(id self, SEL _cmd) {
 static void swizzle_cls_method(const char* clsName, const char* selName, IMP newImp, IMP* outOrig = nullptr) {
     Class c = objc_getClass(clsName);
     if (!c) return;
-    Method m = class_getClassMethod(c, sel_registerName(selName));
+    SEL s = sel_registerName(selName);
+    Method m = class_getClassMethod(c, s);
     if (!m) return;
     IMP old = method_setImplementation(m, newImp);
     if (outOrig) *outOrig = old;
+    ac_swz_record(clsName, s, old);
 }
 
 static void swizzle_inst_method(const char* clsName, const char* selName, IMP newImp, IMP* outOrig = nullptr) {
     Class c = objc_getClass(clsName);
     if (!c) return;
-    Method m = class_getInstanceMethod(c, sel_registerName(selName));
+    SEL s = sel_registerName(selName);
+    Method m = class_getInstanceMethod(c, s);
     if (!m) return;
     IMP old = method_setImplementation(m, newImp);
     if (outOrig) *outOrig = old;
+    ac_swz_record(clsName, s, old);
+}
+
+// 类方法/实例方法都试（不知道某个布尔位是 + 还是 -）
+static void swizzle_both(const char* clsName, const char* selName, IMP newImp) {
+    Class c = objc_getClass(clsName);
+    if (!c) return;
+    SEL s = sel_registerName(selName);
+    Method mc = class_getClassMethod(c, s);
+    if (mc && method_getImplementation(mc) != newImp) {
+        IMP old = method_setImplementation(mc, newImp);
+        ac_swz_record(clsName, s, old);
+    }
+    Method mi = class_getInstanceMethod(c, s);
+    if (mi && method_getImplementation(mi) != newImp) {
+        IMP old = method_setImplementation(mi, newImp);
+        ac_swz_record(clsName, s, old);
+    }
 }
 
 void install_sdk_guards() {
@@ -516,6 +716,9 @@ void install_sdk_guards() {
         swizzle_inst_method("NTESRiskUniPerception", "showCaptcha:config:onSuccessBlock:onErrorBlock:onCloseBlock:", (IMP)hooked_ntes_showCaptcha);
         swizzle_inst_method("AntiCheatResult", "code", (IMP)hooked_ac_code);
         swizzle_inst_method("AntiCheatResult", "codeStr", (IMP)hooked_ac_codeStr);
+        swizzle_inst_method("SmAppCollector", "getExecuteFilePath", (IMP)hooked_sm_exec_path, &g_orig_sm_exec_path);
+        patch_ret_zero_export("_IsJailBroken");
+        patch_ret_zero_export("_IsPirated");
 
         // 2. 腾讯图灵盾 turing_3D6MXIYgOZGQcADBC
         swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "isBeingDebugged", (IMP)hooked_ret_NO);
@@ -535,6 +738,16 @@ void install_sdk_guards() {
         swizzle_cls_method("GADCDeviceInfo", "isJailBreak", (IMP)hooked_ret_NO);
         swizzle_cls_method("BLYDevice", "isJailBreak", (IMP)hooked_ret_NO);
         swizzle_inst_method("BLYDevice", "isJailbroken", (IMP)hooked_ret_NO);
+
+        // 4. v3.8 Pro 补：其余调试/模拟器布尔位（补漏）
+        swizzle_both("GADCDeviceInfo", "AmIBeingDebugged", (IMP)hooked_ret_NO);
+        swizzle_both("GADCDeviceInfo", "isDebug", (IMP)hooked_ret_NO);
+        swizzle_both("GADCDeviceInfo", "isSimulator", (IMP)hooked_ret_NO);
+        swizzle_both("ShumeiSystemUtils", "isDebugging", (IMP)hooked_ret_NO);
+        swizzle_both("UMANUtil", "isDebugging", (IMP)hooked_ret_NO);
+        swizzle_both("BLYHelper", "isDebuggerAttached", (IMP)hooked_ret_NO);
+
+        bob_log::logf("[AC-BYPASS] SDK guards installed (ntes/turing/umeng/extra)");
     });
 }
 
@@ -571,6 +784,9 @@ void install_guards(const char* orig_bundle_id) {
         Class fmCls = [NSFileManager class];
         Method m5 = class_getInstanceMethod(fmCls, @selector(fileExistsAtPath:));
         if (m5) g_orig_fileExists = method_setImplementation(m5, (IMP)hooked_fileExists);
+
+        Method m6 = class_getInstanceMethod(bundleCls, @selector(pathForResource:ofType:));
+        if (m6) g_orig_pathForResource = method_setImplementation(m6, (IMP)hooked_pathForResource);
 
         install_sdk_guards();
     });
