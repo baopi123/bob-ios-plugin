@@ -34,5 +34,7 @@ bool lux_feed_enabled();
 void lux_feed_set_mate(uint32_t pid);
 void lux_skin_set_enabled(bool en);
 void lux_antidetect_run_once();
+void lux_rank_set_enabled(bool en);
+bool lux_rank_enabled();
 
 } // namespace scene_ctrl

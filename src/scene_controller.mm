@@ -14,6 +14,7 @@
 #include "lux_feed_bind.h"
 #include "lux_skin_off.h"
 #include "lux_antidetect.h"
+#include "lux_rank.h"
 #include <vector>
 #include <ctime>
 #include <cmath>
@@ -29,6 +30,10 @@ lux_feed::State g_lux_feed_state{};
 uint32_t g_lux_feed_mate = 0;
 bool g_lux_skin_enabled = false;
 bool g_lux_antidetect_once = false;
+bool g_lux_rank_enabled = false;
+lux_rank::HudState g_lux_rank_hud{};
+std::vector<uint32_t> g_lux_rank_pids;
+std::vector<lux_rank::Entry> g_lux_rank_entries;
 
 uint64_t lux_now_ms() {
     struct timespec ts;
@@ -502,6 +507,39 @@ void tick_main_thread(uint64_t now_ms) {
             }
         }
     }
+
+    // 11. LUX 排名显示：lux_rank 模型管线（默认关闭，lux_rank_set_enabled(true) 打开）
+    if (g_lux_rank_enabled) {
+        if (!g_lux_feed_boot) g_lux_feed_boot = lux_feed_bind::init();
+        if (g_lux_feed_boot) {
+            std::vector<lux_feed::Ball> rb;
+            if (lux_feed_bind::collect(rb) > 0) {
+                g_lux_rank_entries.clear();
+                g_lux_rank_entries.reserve(rb.size());
+                for (const lux_feed::Ball& b : rb) {
+                    lux_rank::Entry e{};
+                    e.rankId  = static_cast<int>(b.rankId);
+                    e.pid     = b.pid;
+                    e.worldX  = b.x;
+                    e.worldY  = b.y;
+                    e.worldR  = b.r;
+                    e.isSelf  = b.isSelf;
+                    e.isSpike = b.isSpike;
+                    g_lux_rank_entries.push_back(e);
+                }
+                // TODO(需动态): 绑定 curTLifeRankList (0x3898f40) 写入 g_lux_rank_pids，并绑定 ortho 相机与视口尺寸
+                lux_rank::assign_ranks(g_lux_rank_entries, g_lux_rank_pids);
+                lux_rank::CameraParams cam{};
+                float ray_x = 0.0f, ray_y = 0.0f;
+                bool has_self = false;
+                lux_rank::project(g_lux_rank_entries, 1280.0f, 720.0f, cam, &ray_x, &ray_y, &has_self);
+                lux_rank::dedup_by_pid_max_r(g_lux_rank_entries);
+                auto vis = lux_rank::visible_entries(g_lux_rank_entries, g_lux_rank_hud);
+                (void)vis;
+                (void)has_self;
+            }
+        }
+    }
 }
 
 void set_spit_holding(bool holding) { spit_mod::set_holding(holding); }
@@ -524,6 +562,8 @@ void lux_feed_set_mate(uint32_t pid) { g_lux_feed_mate = pid; }
 
 void lux_skin_set_enabled(bool en) { g_lux_skin_enabled = en; }
 void lux_antidetect_run_once() { g_lux_antidetect_once = true; }
+void lux_rank_set_enabled(bool en) { g_lux_rank_enabled = en; }
+bool lux_rank_enabled() { return g_lux_rank_enabled; }
 
 void on_app_background() {
     spit_mod::set_holding(false);
