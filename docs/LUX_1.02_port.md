@@ -29,3 +29,11 @@
 - 反汇编：吐球/修改目标 完成；去皮/排名显示/过检测 部分
 - 代码：6 个模块已落（纯逻辑），主循环已接
 - 编译验证：**待 push**（GitHub TLS 断连，本地 commit 已排队）
+
+
+## 编译验证（本地 g++ -fsyntax-only，MinGW）
+
+通过：lux_feed / lux_target / lux_rank / lux_aim / lux_macro / lux_touch / lux_view_guard /
+      lux_feed_bind / lux_antidetect（dlfcn 桩）/ lux_be_api（CommonCrypto 桩）
+修过：lux_touch.h 三处对 C 数组调用 .empty()/.clear()/.size() → 改成 used_ 判断（commit b557f6e）
+未验：lux_dual.mm / lux_hid.mm / scene_controller.mm 等（Foundation/UIKit 依赖，需 macOS）
