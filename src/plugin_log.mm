@@ -79,6 +79,75 @@ static void write_log_line(const char* utf8) {
     }
 }
 
+
+// ======================= 远程日志上传（可选） =======================
+// 在 Documents/bob_upload_url.txt 写一行 http://<PC局域网IP>:8080/log 就开启；
+// 文件不存在/为空则不上传。PC 端跑 tools/log_sink.py 即可。
+#ifndef BOB_LOG_UPLOAD_URL
+#define BOB_LOG_UPLOAD_URL @""
+#endif
+
+static NSString* bob_upload_url(void) {
+    static NSString* s_url = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSString* base = dirs.firstObject;
+        if (base) {
+            NSString* f = [base stringByAppendingPathComponent:@"bob_upload_url.txt"];
+            NSString* t = [NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil];
+            if (t.length > 0) {
+                NSArray<NSString*>* lines = [t componentsSeparatedByCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                for (NSString* l in lines) {
+                    if (l.length > 8 && [l hasPrefix:@"http"]) { s_url = [l copy]; break; }
+                }
+            }
+        }
+        if (!s_url) s_url = BOB_LOG_UPLOAD_URL;
+    });
+    return s_url;
+}
+
+static void bob_log_upload_once(void) {
+    NSString* us = bob_upload_url();
+    if (us.length < 8) return;
+    NSString* path = bob_log_path_ns();
+    NSData* d = [NSData dataWithContentsOfFile:path];
+    if (!d || d.length == 0) return;
+    static NSUInteger s_last = 0;
+    if (d.length == s_last) return;
+    s_last = d.length;
+    NSURL* url = [NSURL URLWithString:us];
+    if (!url) return;
+    NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 10;
+    [req setValue:@"text/plain" forHTTPHeaderField:@"Content-Type"];
+    req.HTTPBody = d;
+    NSURLSessionDataTask* t = [[NSURLSession sharedSession]
+        dataTaskWithRequest:req completionHandler:^(NSData* _Nullable data, NSURLResponse* _Nullable resp, NSError* _Nullable err) {
+            (void)data; (void)resp; (void)err;
+        }];
+    [t resume];
+}
+
+static void bob_log_start_uploader(void) {
+    static dispatch_once_t once;
+    static dispatch_source_t g_up_timer = nil;
+    dispatch_once(&once, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3ull * NSEC_PER_SEC),
+                       dispatch_get_global_queue(0, 0), ^{ bob_log_upload_once(); });
+        g_up_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                            dispatch_get_global_queue(0, 0));
+        dispatch_source_set_timer(g_up_timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, 10ull * NSEC_PER_SEC),
+                                  10ull * NSEC_PER_SEC, 2ull * NSEC_PER_SEC);
+        dispatch_source_set_event_handler(g_up_timer, ^{ bob_log_upload_once(); });
+        dispatch_resume(g_up_timer);
+    });
+}
+
 // 异步信号安全崩溃落盘：只使用 open / write / backtrace_symbols_fd / fsync / close，绝不死锁或二次崩溃
 static void bob_signal_handler(int sig, siginfo_t* info, void* __unused uctx) {
     if (g_log_cpath[0] != '\0') {
@@ -163,6 +232,7 @@ void install_crash_handlers() {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         (void)bob_log_path_ns();
+        bob_log_start_uploader();
         g_prev_exc_handler = NSGetUncaughtExceptionHandler();
         NSSetUncaughtExceptionHandler(&bob_uncaught_exception_handler);
 
