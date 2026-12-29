@@ -9,6 +9,7 @@
 #import <sys/ioctl.h>
 #import <sys/mman.h>
 #import <mach/mach.h>
+#import <libkern/OSCacheControl.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <dirent.h>
@@ -18,6 +19,7 @@
 #import <errno.h>
 #import <dlfcn.h>
 #import <stdarg.h>
+#import <stdio.h>
 #import <string.h>
 #import <strings.h>
 #import <limits.h>
@@ -627,7 +629,7 @@ static void patch_ret_zero_export(const char* name) {
     uint32_t* ins = (uint32_t*)p;
     ins[0] = 0x52800000u;   // mov w0, #0
     ins[1] = 0xd65f03c0u;   // ret
-    __builtin___clear_cache((char*)p, (char*)p + 8);
+    sys_icache_invalidate(p, 8);   // iOS SDK 无 ___clear_cache，用 libkern 的
     bob_log::logf("[AC-BYPASS] patched %s at %p (kr=%d)", name, p, (int)kr);
 }
 
