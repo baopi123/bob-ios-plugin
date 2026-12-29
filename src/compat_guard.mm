@@ -37,6 +37,20 @@ static NSString* g_orig_bundle_id = @"com.juzi.balls";
 static NSString* g_spoof_version  = @"19.7.6";
 static BOOL      g_block_update   = YES;
 
+// 诊断 probe（限 400 条）：定位入局卡死前最后调到的 hook
+static int g_probe_n = 0;
+static void ac_probe_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ac_probe_log(const char* fmt, ...) {
+    if (g_probe_n > 400) return;
+    g_probe_n++;
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    bob_log::logf("[AC-BYPASS] probe: %s", buf);
+}
+
 // 安全版开关：下面三项风险最高（写代码页 / 全局重绑 runtime 函数 / 改 getifaddrs 内存），先关掉定位闪退
 #define ENABLE_EXPORT_PATCH   0   // _IsJailBroken/_IsPirated inline patch (vm_protect+写 __TEXT)
 #define ENABLE_IMP_HOOK       0   // class_getMethodImplementation 全局 rebind
@@ -141,6 +155,7 @@ static BOOL hooked_fileExists(id self, SEL _cmd, NSString* path) {
 static IMP g_orig_pathForResource = nullptr;
 static id hooked_pathForResource(id self, SEL _cmd, NSString* name, NSString* ext) {
     if (name && ext && [name isEqualToString:@"embedded"] && [ext isEqualToString:@"mobileprovision"]) {
+        ac_probe_log("hide mobileprovision");
         return nil;   // 数美 SmAppCollector 读 provisioning profile 取 Entitlements
     }
     return ((id (*)(id, SEL, NSString*, NSString*))g_orig_pathForResource)(self, _cmd, name, ext);
@@ -267,6 +282,7 @@ static FILE* hooked_fopen(const char* p, const char* mode) {
     if (is_jb_cpath(p)) { errno = ENOENT; return nullptr; }
     // 数美 SmAppCollector 用 fopen/fread 读主执行文件 → 转给原版（cryptid=1）影子
     if (g_balls_shadow[0] && is_main_balls_binary(p)) {
+        ac_probe_log("fopen main-balls -> shadow");
         return orig_fopen ? orig_fopen(g_balls_shadow, mode) : nullptr;
     }
     return orig_fopen ? orig_fopen(p, mode) : nullptr;
@@ -281,6 +297,7 @@ static DIR* hooked_opendir(const char* p) {
 // ---- v3.8 Pro 补：剩余 libc/系统口 ----
 static int (*orig_sysctlbyname)(const char*, void*, size_t*, void*, size_t) = nullptr;
 static int hooked_sysctlbyname(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
+    ac_probe_log("sysctlbyname(%s)", name ? name : "?");
     int r = orig_sysctlbyname ? orig_sysctlbyname(name, oldp, oldlenp, newp, newlen) : -1;
     if (r == 0 && oldp && name && strstr(name, "kern.proc") && oldlenp && *oldlenp >= 0x28) {
         uint32_t* pflag = (uint32_t*)((uint8_t*)oldp + 0x20);
@@ -292,22 +309,22 @@ static int hooked_sysctlbyname(const char* name, void* oldp, size_t* oldlenp, vo
 static char* (*orig_getenv)(const char*) = nullptr;
 static char* hooked_getenv(const char* name) {
     if (name) {
-        if (strncmp(name, "DYLD_", 5) == 0) return nullptr;
+        if (strncmp(name, "DYLD_", 5) == 0) { ac_probe_log("getenv block %s", name); return nullptr; }
         static const char* bad[] = {"FRIDA", "CYCRIPT", "SUBSTRATE", "SSLKILL", "TweakInject", nullptr};
-        for (int i = 0; bad[i]; i++) if (strcasestr(name, bad[i])) return nullptr;
+        for (int i = 0; bad[i]; i++) if (strcasestr(name, bad[i])) { ac_probe_log("getenv block %s", name); return nullptr; }
     }
     return orig_getenv ? orig_getenv(name) : nullptr;
 }
 
 static ssize_t (*orig_readlink)(const char*, char*, size_t) = nullptr;
 static ssize_t hooked_readlink(const char* path, char* buf, size_t bufsiz) {
-    if (is_jb_cpath(path)) { errno = ENOENT; return -1; }
+    if (is_jb_cpath(path)) { ac_probe_log("readlink block %s", path ? path : "?"); errno = ENOENT; return -1; }
     return orig_readlink ? orig_readlink(path, buf, bufsiz) : -1;
 }
 
 static int (*orig_statfs)(const char*, struct statfs*) = nullptr;
 static int hooked_statfs(const char* path, struct statfs* buf) {
-    if (is_jb_cpath(path)) { errno = ENOENT; return -1; }
+    if (is_jb_cpath(path)) { ac_probe_log("statfs block %s", path ? path : "?"); errno = ENOENT; return -1; }
     return orig_statfs ? orig_statfs(path, buf) : -1;
 }
 
@@ -316,7 +333,10 @@ static struct dirent* hooked_readdir(DIR* dirp) {
     struct dirent* e = nullptr;
     while ((e = orig_readdir ? orig_readdir(dirp) : nullptr)) {
         const char* n = e->d_name;
-        if (n && (strcasestr(n, "libbob_plugin") || strcasestr(n, "mobileprovision"))) continue;
+        if (n && (strcasestr(n, "libbob_plugin") || strcasestr(n, "mobileprovision"))) {
+            ac_probe_log("readdir hide %s", n);
+            continue;
+        }
         return e;
     }
     return nullptr;
@@ -324,6 +344,7 @@ static struct dirent* hooked_readdir(DIR* dirp) {
 
 static void* (*orig_dlopen)(const char*, int) = nullptr;
 static void* hooked_dlopen(const char* path, int mode) {
+    ac_probe_log("dlopen(%s)", path ? path : "NULL");
     if (is_jb_cpath(path)) { errno = ENOENT; return nullptr; }
     return orig_dlopen ? orig_dlopen(path, mode) : nullptr;
 }
@@ -343,6 +364,7 @@ static int hooked_getifaddrs(struct ifaddrs** ifap) {
 
 static CFDictionaryRef (*orig_copyProxySettings)(void) = nullptr;
 static CFDictionaryRef hooked_copyProxySettings(void) {
+    ac_probe_log("copyProxySettings -> {}");
     return (CFDictionaryRef)CFBridgingRetain(@{});   // 假装没有代理/VPN 配置
 }
 
@@ -647,13 +669,23 @@ static void patch_ret_zero_export(const char* name) {
 // 数美 SmAppCollector getExecuteFilePath → 影子副本（原版 balls + cryptid=1）
 static IMP g_orig_sm_exec_path = nullptr;
 static NSString* hooked_sm_exec_path(id self, SEL _cmd) {
+    ac_probe_log("sm getExecuteFilePath");
     if (g_balls_shadow[0]) return [NSString stringWithUTF8String:g_balls_shadow];
     return g_orig_sm_exec_path ? ((id (*)(id, SEL))g_orig_sm_exec_path)(self, _cmd) : nil;
 }
 
-static BOOL hooked_ret_NO(id self, SEL _cmd) { return NO; }
-static int  hooked_ret_0(id self, SEL _cmd) { return 0; }
-static NSArray* hooked_ret_empty_arr(id self, SEL _cmd) { return @[]; }
+static BOOL hooked_ret_NO(id self, SEL _cmd) {
+    ac_probe_log("ret_NO %s", sel_getName(_cmd));
+    return NO;
+}
+static int  hooked_ret_0(id self, SEL _cmd) {
+    ac_probe_log("ret_0 %s", sel_getName(_cmd));
+    return 0;
+}
+static NSArray* hooked_ret_empty_arr(id self, SEL _cmd) {
+    ac_probe_log("empty_arr %s", sel_getName(_cmd));
+    return @[];
+}
 static short hooked_ac_code(id self, SEL _cmd) { return 0; }
 static NSString* hooked_ac_codeStr(id self, SEL _cmd) { return nil; }
 
