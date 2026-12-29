@@ -56,6 +56,12 @@ static void ac_probe_log(const char* fmt, ...) {
 #define ENABLE_IMP_HOOK       0   // class_getMethodImplementation 全局 rebind
 #define ENABLE_IFADDRS_HOOK   0   // getifaddrs utun -> lo0 原地改名
 
+// ---- 二分定位用分组开关（bisect）----
+#define ADD_ON_REBINDS   0   // sysctlbyname/getenv/readlink/statfs/readdir/dlopen/CFNetwork 代理
+#define ADD_ON_NSBUNDLE  0   // NSBundle pathForResource -> 隐藏 mobileprovision
+#define ADD_ON_SWZ_BOTH  0   // 6 个调试/模拟器布尔位 swizzle
+#define ADD_ON_SHUMEI    0   // SmAppCollector getExecuteFilePath + fopen 主二进制 -> shadow
+
 static IMP g_orig_bundleIdentifier = nullptr;
 static IMP g_orig_infoDictionary   = nullptr;
 static IMP g_orig_objectForInfoKey = nullptr;
@@ -282,11 +288,13 @@ static bool is_main_balls_binary(const char* path);
 static FILE* (*orig_fopen)(const char*, const char*) = nullptr;
 static FILE* hooked_fopen(const char* p, const char* mode) {
     if (is_jb_cpath(p)) { errno = ENOENT; return nullptr; }
+#if ADD_ON_SHUMEI
     // 数美 SmAppCollector 用 fopen/fread 读主执行文件 → 转给原版（cryptid=1）影子
     if (g_balls_shadow[0] && is_main_balls_binary(p)) {
         ac_probe_log("fopen main-balls -> shadow");
         return orig_fopen ? orig_fopen(g_balls_shadow, mode) : nullptr;
     }
+#endif
     return orig_fopen ? orig_fopen(p, mode) : nullptr;
 }
 
@@ -550,7 +558,7 @@ void install_l1_env_guards() {
             if (shData && [shData writeToFile:sh atomically:YES] && sh.length < sizeof(g_balls_shadow)) {
                 strlcpy(g_balls_shadow, sh.UTF8String, sizeof(g_balls_shadow));
             }
-            bob_log::logf("[AC-BYPASS] L1 env guards active; build=diag2 shadow=%s", g_balls_shadow);
+            bob_log::logf("[AC-BYPASS] L1 env guards active; build=bisect0 shadow=%s", g_balls_shadow);
         }
         // 预先通过 dlsym 解析真实系统地址，防止 orig_* 指向某镜像的 stub_helper 触发 dyld_stub_binder 覆写回原地址
         orig_dyld_image_count = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "_dyld_image_count");
@@ -600,16 +608,20 @@ void install_l1_env_guards() {
             {"fstat", (void*)hooked_fstat, (void**)&orig_fstat},
             {"mmap", (void*)hooked_mmap, (void**)&orig_mmap},
             {"close", (void*)hooked_close, (void**)&orig_close},
+#if ADD_ON_REBINDS
             {"sysctlbyname", (void*)hooked_sysctlbyname, (void**)&orig_sysctlbyname},
             {"getenv", (void*)hooked_getenv, (void**)&orig_getenv},
             {"readlink", (void*)hooked_readlink, (void**)&orig_readlink},
             {"statfs", (void*)hooked_statfs, (void**)&orig_statfs},
             {"readdir", (void*)hooked_readdir, (void**)&orig_readdir},
             {"dlopen", (void*)hooked_dlopen, (void**)&orig_dlopen},
+#endif
 #if ENABLE_IFADDRS_HOOK
             {"getifaddrs", (void*)hooked_getifaddrs, (void**)&orig_getifaddrs},
 #endif
+#if ADD_ON_REBINDS
             {"CFNetworkCopySystemProxySettings", (void*)hooked_copyProxySettings, (void**)&orig_copyProxySettings},
+#endif
 #if ENABLE_IMP_HOOK
             {"class_getMethodImplementation", (void*)hooked_class_getMethodImplementation, (void**)&orig_class_getMethodImplementation},
 #endif
@@ -763,7 +775,9 @@ void install_sdk_guards() {
         swizzle_inst_method("NTESRiskUniPerception", "showCaptcha:config:onSuccessBlock:onErrorBlock:onCloseBlock:", (IMP)hooked_ntes_showCaptcha);
         swizzle_inst_method("AntiCheatResult", "code", (IMP)hooked_ac_code);
         swizzle_inst_method("AntiCheatResult", "codeStr", (IMP)hooked_ac_codeStr);
+#if ADD_ON_SHUMEI
         swizzle_inst_method("SmAppCollector", "getExecuteFilePath", (IMP)hooked_sm_exec_path, &g_orig_sm_exec_path);
+#endif
 #if ENABLE_EXPORT_PATCH
         patch_ret_zero_export("_IsJailBroken");
         patch_ret_zero_export("_IsPirated");
@@ -788,6 +802,7 @@ void install_sdk_guards() {
         swizzle_cls_method("BLYDevice", "isJailBreak", (IMP)hooked_ret_NO);
         swizzle_inst_method("BLYDevice", "isJailbroken", (IMP)hooked_ret_NO);
 
+#if ADD_ON_SWZ_BOTH
         // 4. v3.8 Pro 补：其余调试/模拟器布尔位（补漏）
         swizzle_both("GADCDeviceInfo", "AmIBeingDebugged", (IMP)hooked_ret_NO);
         swizzle_both("GADCDeviceInfo", "isDebug", (IMP)hooked_ret_NO);
@@ -795,6 +810,7 @@ void install_sdk_guards() {
         swizzle_both("ShumeiSystemUtils", "isDebugging", (IMP)hooked_ret_NO);
         swizzle_both("UMANUtil", "isDebugging", (IMP)hooked_ret_NO);
         swizzle_both("BLYHelper", "isDebuggerAttached", (IMP)hooked_ret_NO);
+#endif
 
         bob_log::logf("[AC-BYPASS] SDK guards installed (ntes/turing/umeng/extra)");
     });
@@ -834,8 +850,10 @@ void install_guards(const char* orig_bundle_id) {
         Method m5 = class_getInstanceMethod(fmCls, @selector(fileExistsAtPath:));
         if (m5) g_orig_fileExists = method_setImplementation(m5, (IMP)hooked_fileExists);
 
+#if ADD_ON_NSBUNDLE
         Method m6 = class_getInstanceMethod(bundleCls, @selector(pathForResource:ofType:));
         if (m6) g_orig_pathForResource = method_setImplementation(m6, (IMP)hooked_pathForResource);
+#endif
 
         install_sdk_guards();
     });
