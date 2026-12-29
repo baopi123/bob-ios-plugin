@@ -10,6 +10,9 @@
 #include "lux_view_guard.h"
 #include "lux_dual.h"
 #include "lux_touch.h"
+#include "lux_feed.h"
+#include "lux_feed_bind.h"
+#include <vector>
 #include <ctime>
 #include <cmath>
 
@@ -18,6 +21,10 @@ namespace scene_ctrl {
 namespace {
 RuntimeStatus g_status;
 lux_touch::Burst g_lux_burst;
+bool g_lux_feed_enabled = false;
+bool g_lux_feed_boot = false;
+lux_feed::State g_lux_feed_state{};
+uint32_t g_lux_feed_mate = 0;
 
 uint64_t lux_now_ms() {
     struct timespec ts;
@@ -461,6 +468,26 @@ void tick_main_thread(uint64_t now_ms) {
             lux_touch::pump(g_lux_burst, (double)now_ms);
         }
     }
+
+    // 9. LUX 吐球：lux_feed 状态机（默认关闭，lux_feed_set_enabled(true) 打开）
+    if (g_lux_feed_enabled) {
+        if (!g_lux_feed_boot) g_lux_feed_boot = lux_feed_bind::init();
+        if (g_lux_feed_boot) {
+            std::vector<lux_feed::Ball> fb;
+            if (lux_feed_bind::collect(fb) > 0) {
+                float deg = 0.0f;
+                lux_feed::Vec2 st{};
+                int act = lux_feed::tick(g_lux_feed_state, fb, (uint32_t)g_status.self_pid,
+                                         g_lux_feed_mate, (double)now_ms / 1000.0,
+                                         0.55f, 1.0f, 1.0f, deg, st);
+                if (act == 1) {
+                    static float s_last_deg = 0.0f;
+                    s_last_deg = deg;
+                    (void)s_last_deg;
+                }
+            }
+        }
+    }
 }
 
 void set_spit_holding(bool holding) { spit_mod::set_holding(holding); }
@@ -476,6 +503,10 @@ void cancel_active_macro() { split_macro::cancel(); }
 void lux_burst_at(float x, float y, int count) {
     g_lux_burst.start((double)lux_now_ms(), x, y, count);
 }
+
+void lux_feed_set_enabled(bool en) { g_lux_feed_enabled = en; }
+bool lux_feed_enabled() { return g_lux_feed_enabled; }
+void lux_feed_set_mate(uint32_t pid) { g_lux_feed_mate = pid; }
 
 void on_app_background() {
     spit_mod::set_holding(false);

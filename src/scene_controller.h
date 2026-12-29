@@ -29,5 +29,8 @@ bool is_macro_active();
 void cancel_active_macro();
 void on_app_background();
 void lux_burst_at(float x, float y, int count);
+void lux_feed_set_enabled(bool en);
+bool lux_feed_enabled();
+void lux_feed_set_mate(uint32_t pid);
 
 } // namespace scene_ctrl
