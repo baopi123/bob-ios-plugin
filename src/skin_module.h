@@ -13,13 +13,11 @@ struct SkinEntry {
     std::string aux_str;       // Arrow FX asset name (RareSkinConfig.ballArrowFx)
 };
 
-struct RankEntry {
-    uint64_t    pid = 0;
-    int         rank = 0;
-    int         balls = 0;
-    float       score = 0.0f;
-    bool        is_self = false;
-    std::string name;
+struct SelfMetrics {
+    float score = 0.0f;
+    float max_ball = 0.0f;
+    float spread = 0.0f;         // 分身集群最大跨度（驱动真实分身动态呼吸视野）
+    int   balls = 0;
 };
 
 void init_symbols();
@@ -37,10 +35,9 @@ bool is_favorite(int id);
 void toggle_favorite(int id);
 bool pick_random_skin(int cat_filter, SkinEntry* out_picked = nullptr);
 
-// Live in-match leaderboard snapshot aggregated from BallUpdateList / DrawCircle.curScore
-std::vector<RankEntry> get_live_ranks();
-// Live self player metrics (total score & ball count) for natural dynamic FOV breathing
+// Live self player metrics (total score, max ball, split spread & count)
 void get_self_metrics(float& out_score, int& out_balls);
+SelfMetrics get_self_tactical();
 
 // Tick called on main thread: handles instant skinless refresh,
 // real-time local PlayerBase skin override, name ranking, and big-FOV ball name scaling.

@@ -33,6 +33,8 @@ using fn_string_new_t              = void* (*)(const char*);
 using fn_class_is_subclass_of_t    = bool (*)(Class*, Class*, bool);
 using fn_field_get_type_t          = const void* (*)(FieldInfo*);
 using fn_method_get_param_t        = const void* (*)(const MethodInfo*, uint32_t);
+using fn_method_get_return_type_t  = const void* (*)(const MethodInfo*);
+using fn_method_get_flags_t        = uint32_t (*)(const MethodInfo*, uint32_t*);
 using fn_type_get_type_t           = int (*)(const void*);
 
 void*                      g_uf_handle = nullptr;
@@ -62,6 +64,8 @@ fn_string_new_t            p_string_new = nullptr;
 fn_class_is_subclass_of_t  p_class_is_subclass_of = nullptr;
 fn_field_get_type_t        p_field_get_type = nullptr;
 fn_method_get_param_t      p_method_get_param = nullptr;
+fn_method_get_return_type_t p_method_get_return_type = nullptr;
+fn_method_get_flags_t      p_method_get_flags = nullptr;
 fn_type_get_type_t         p_type_get_type = nullptr;
 std::atomic<void*>         g_captured_scene_mgr{nullptr};
 bool g_ready = false;
@@ -122,7 +126,7 @@ bool init() {
     p_class_get_field       = (fn_class_get_field_t)resolve_symbol_with_va("il2cpp_class_get_field_from_name", 0x1711dfc);
     p_class_get_fields      = (fn_class_get_fields_t)resolve_symbol_with_va("il2cpp_class_get_fields", 0x1711de8);
     p_field_get_flags       = (fn_field_get_flags_t)resolve_symbol_with_va("il2cpp_field_get_flags", 0x17125e8);
-    p_field_get_name        = (fn_field_get_name_t)resolve_symbol_with_va("il2cpp_field_get_name", 0x17125ec);
+    p_field_get_name        = (fn_field_get_name_t)resolve_symbol_with_va("il2cpp_field_get_name", 0x17125e4);
     p_field_get_offset      = (fn_field_get_offset_t)resolve_symbol_with_va("il2cpp_field_get_offset", 0x17125f0);
     p_field_static_get      = (fn_field_static_get_t)resolve_symbol_with_va("il2cpp_field_static_get_value", 0x171260c);
     p_field_static_set      = (fn_field_static_set_t)resolve_symbol_with_va("il2cpp_field_static_set_value", 0x1712610);
@@ -138,6 +142,8 @@ bool init() {
     p_class_is_subclass_of  = (fn_class_is_subclass_of_t)resolve_symbol_with_va("il2cpp_class_is_subclass_of", 0x1711dcc);
     p_field_get_type        = (fn_field_get_type_t)resolve_symbol_with_va("il2cpp_field_get_type", 0x17125f4);
     p_method_get_param      = (fn_method_get_param_t)resolve_symbol_with_va("il2cpp_method_get_param", 0x1712798);
+    p_method_get_return_type = (fn_method_get_return_type_t)resolve_symbol_with_va("il2cpp_method_get_return_type", 0x1712778);
+    p_method_get_flags      = (fn_method_get_flags_t)resolve_symbol_with_va("il2cpp_method_get_flags", 0x17127a8);
     p_type_get_type         = (fn_type_get_type_t)resolve_symbol_with_va("il2cpp_type_get_type", 0x1712908);
 
     if (p_domain_get && p_domain_get_assemblies && p_assembly_get_image &&
@@ -186,11 +192,32 @@ bool is_instance_of(void* obj, Class* base_cls) {
     return false;
 }
 
+int field_type_enum(FieldInfo* field) {
+    if (!g_ready || !field || !p_field_get_type || !p_type_get_type) return -1;
+    const void* t = p_field_get_type(field);
+    if (!is_valid_ptr(t)) return -1;
+    return p_type_get_type(t);
+}
+
 int method_param_type(const MethodInfo* method, uint32_t index) {
     if (!g_ready || !method || !p_method_get_param || !p_type_get_type) return -1;
     const void* t = p_method_get_param(method, index);
     if (!is_valid_ptr(t)) return -1;
     return p_type_get_type(t);
+}
+
+int method_return_type(const MethodInfo* method) {
+    if (!g_ready || !method || !p_method_get_return_type || !p_type_get_type) return -1;
+    const void* t = p_method_get_return_type(method);
+    if (!is_valid_ptr(t)) return -1;
+    return p_type_get_type(t);
+}
+
+bool method_is_static(const MethodInfo* method) {
+    if (!g_ready || !method || !p_method_get_flags) return false;
+    uint32_t iflags = 0;
+    uint32_t flags = p_method_get_flags(method, &iflags);
+    return (flags & 0x0010u) != 0; // METHOD_ATTRIBUTE_STATIC
 }
 
 void set_captured_scene_mgr(void* mgr) {

@@ -6,6 +6,7 @@
 #include "scene_controller.h"
 #include "skin_module.h"
 #include "split_macro.h"
+#include <cmath>
 #include <mach/mach_time.h>
 
 static const char* kCloudManifestURL = "https://raw.githubusercontent.com/baopi123/bob-ios-plugin/main/cloud_manifest.example.json";
@@ -92,6 +93,14 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 @interface BobOverlayController : NSObject <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate> {
     std::vector<skin_mod::SkinEntry> _filteredSkins;
     int _selectedSkinCat;
+    uint64_t _spitDownMs;
+    BOOL _spitDragged;
+    int _lastInMatch;
+    uint32_t _toastSeq;
+    float _lastHudJoyX;
+    float _lastHudJoyY;
+    UIImpactFeedbackGenerator *_hapticLight;
+    UIImpactFeedbackGenerator *_hapticMedium;
 }
 @property (nonatomic, strong) BobPassThroughWindow *overlayWindow;
 @property (nonatomic, strong) BobAntiRecordField *antiRecordField;
@@ -103,8 +112,6 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 @property (nonatomic, strong) UIButton *comboFab;
 @property (nonatomic, strong) UIView *joyHudBg;
 @property (nonatomic, strong) UIView *joyHudDot;
-@property (nonatomic, strong) UIView *rankHudView;
-@property (nonatomic, strong) UILabel *rankHudLabel;
 @property (nonatomic, strong) UIView *panelView;
 @property (nonatomic, strong) UISegmentedControl *tabControl;
 @property (nonatomic, strong) UIScrollView *contentScroll;
@@ -132,9 +139,13 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 
 - (void)triggerHaptic:(UIImpactFeedbackStyle)style {
     if (!bob_cfg::get().haptic_feedback) return;
-    UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:style];
-    [gen prepare];
-    [gen impactOccurred];
+    if (style == UIImpactFeedbackStyleMedium) {
+        if (!_hapticMedium) _hapticMedium = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [_hapticMedium impactOccurred];
+    } else {
+        if (!_hapticLight) _hapticLight = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [_hapticLight impactOccurred];
+    }
 }
 
 - (void)showToast:(NSString *)msg {
@@ -153,16 +164,19 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         self.toastLabel.alpha = 0.0;
         [self.uiHostView addSubview:self.toastLabel];
     }
+    uint32_t seq = ++_toastSeq;
     self.toastLabel.text = [NSString stringWithFormat:@"  %@  ", msg];
     [self.toastLabel sizeToFit];
     CGSize sz = self.uiHostView.bounds.size;
     CGFloat w = MAX(120.0, MIN(sz.width - 60.0, self.toastLabel.bounds.size.width + 20.0));
     self.toastLabel.frame = CGRectMake((sz.width - w) / 2.0, 18.0, w, 28.0);
     [self.uiHostView bringSubviewToFront:self.toastLabel];
-    [UIView animateWithDuration:0.15 animations:^{ self.toastLabel.alpha = 1.0; }];
+    [UIView animateWithDuration:0.12 animations:^{ self.toastLabel.alpha = 1.0; }];
     __weak BobOverlayController *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [UIView animateWithDuration:0.25 animations:^{ weakSelf.toastLabel.alpha = 0.0; }];
+        BobOverlayController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_toastSeq != seq) return;
+        [UIView animateWithDuration:0.22 animations:^{ strongSelf.toastLabel.alpha = 0.0; }];
     });
 }
 
@@ -324,14 +338,18 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     CGFloat vw = host.bounds.size.width > 100 ? host.bounds.size.width : W;
     CGFloat vh = host.bounds.size.height > 100 ? host.bounds.size.height : H;
 
-    // 1. 4 个可拖动、可调大小、持久化记忆的悬浮快捷按钮（已移除单独视野按钮，视野在悬浮窗内滑块调节）
+    // 1. 4 个可拖动、可调大小、持久化记忆的悬浮快捷按钮（长按菜单球一键秒切全图侦查，不增加多余按钮）
     self.mainFab = [self makeFab:@"菜单" baseSize:48.0 color:[UIColor systemTealColor] tag:901];
     [self.mainFab addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+    UILongPressGestureRecognizer *mainLP = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onMainFabLongPress:)];
+    mainLP.minimumPressDuration = 0.36;
+    [self.mainFab addGestureRecognizer:mainLP];
     [host addSubview:self.mainFab];
 
     self.spitFab = [self makeFab:@"吐球" baseSize:58.0 color:[UIColor systemOrangeColor] tag:902];
     [self.spitFab addTarget:self action:@selector(onSpitDown) forControlEvents:UIControlEventTouchDown];
-    [self.spitFab addTarget:self action:@selector(onSpitUp) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    [self.spitFab addTarget:self action:@selector(onSpitUp) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
+    [self.spitFab addTarget:self action:@selector(onSpitCancel) forControlEvents:UIControlEventTouchCancel];
     [host addSubview:self.spitFab];
 
     self.split16Fab = [self makeFab:@"16分" baseSize:54.0 color:[UIColor systemPurpleColor] tag:903];
@@ -362,23 +380,6 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.joyHudBg addSubview:self.joyHudDot];
     [host addSubview:self.joyHudBg];
 
-    // 2.6 局内实时排名悬浮小卡（name_rank 开启且在对局中显示，可拖动，防录屏同步隐身）
-    self.rankHudView = [[UIView alloc] initWithFrame:CGRectMake(vw - 186, 46, 174, 118)];
-    self.rankHudView.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.56];
-    self.rankHudView.layer.cornerRadius = 10;
-    self.rankHudView.layer.borderWidth = 0.8;
-    self.rankHudView.layer.borderColor = [[UIColor systemTealColor] colorWithAlphaComponent:0.65].CGColor;
-    self.rankHudView.hidden = YES;
-    UIPanGestureRecognizer *rankPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleRankHudDrag:)];
-    [self.rankHudView addGestureRecognizer:rankPan];
-    self.rankHudLabel = [[UILabel alloc] initWithFrame:CGRectMake(8, 5, 158, 108)];
-    self.rankHudLabel.numberOfLines = 0;
-    self.rankHudLabel.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightMedium];
-    self.rankHudLabel.textColor = [UIColor whiteColor];
-    self.rankHudLabel.text = @"视野战况排名\n等待对局数据...";
-    [self.rankHudView addSubview:self.rankHudLabel];
-    [host addSubview:self.rankHudView];
-
     // 3. 毛玻璃 5-Tab 主悬浮窗 (380x316 横屏黄金比例)
     CGFloat pw = 380, ph = 316;
     self.panelView = [[UIView alloc] initWithFrame:CGRectMake((vw - pw) / 2.0, (vh - ph) / 2.0, pw, ph)];
@@ -400,7 +401,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.panelView addSubview:header];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 280, 22)];
-    title.text = @"Bob iOS Ultra v3.4 Pro (19.6.4+)";
+    title.text = @"Bob iOS Ultra v3.7 Pro (19.6.4+)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:14];
     [header addSubview:title];
@@ -442,8 +443,9 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [host addSubview:self.panelView];
 
     // 注册白名单交互视图（面板优先于悬浮球，其余一切空白穿透给游戏）
-    self.antiRecordField.interactiveViews = @[self.panelView, self.mainFab, self.spitFab, self.split16Fab, self.comboFab, self.rankHudView];
+    self.antiRecordField.interactiveViews = @[self.panelView, self.mainFab, self.spitFab, self.split16Fab, self.comboFab];
 
+    _lastInMatch = -1;
     [self rebuildTabContent];
     [self updateFabVisibility:NO];
 
@@ -452,59 +454,30 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self applyDisplayLinkFps];
     [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 
-    // 5. Diagnostics & visibility refresh
+    // 5. Diagnostics & visibility refresh (对局中面板隐藏时零多余 UIKit 写入)
     [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
         auto st = scene_ctrl::get_status();
-        [self updateFabVisibility:st.in_match];
-        if (!self.rankHudView.hidden) {
-            auto ranks = skin_mod::get_live_ranks();
-            NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] init];
-            NSDictionary *hdrAttr = @{
-                NSForegroundColorAttributeName: [UIColor systemTealColor],
-                NSFontAttributeName: [UIFont boldSystemFontOfSize:10.5]
-            };
-            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:@"视野实时排名 (可拖动)\n" attributes:hdrAttr]];
-            if (ranks.empty()) {
-                NSDictionary *dimAttr = @{
-                    NSForegroundColorAttributeName: [UIColor lightGrayColor],
-                    NSFontAttributeName: [UIFont systemFontOfSize:10]
-                };
-                [attr appendAttributedString:[[NSAttributedString alloc] initWithString:@"等待场上球体数据..." attributes:dimAttr]];
-            } else {
-                size_t showN = ranks.size() < 6 ? ranks.size() : 6;
-                for (size_t i = 0; i < showN; ++i) {
-                    const auto &r = ranks[i];
-                    NSString *nm = [NSString stringWithUTF8String:r.name.c_str()] ?: @"玩家";
-                    if (nm.length > 7) nm = [[nm substringToIndex:7] stringByAppendingString:@".."];
-                    NSString *line = [NSString stringWithFormat:@"#%d %@ · %.0f (%d球)%s",
-                                      r.rank, nm, r.score, r.balls, (i + 1 < showN) ? "\n" : ""];
-                    UIColor *col = r.is_self ? [UIColor systemGreenColor]
-                                             : (r.rank == 1 ? [UIColor systemYellowColor] : [UIColor whiteColor]);
-                    NSDictionary *rowAttr = @{
-                        NSForegroundColorAttributeName: col,
-                        NSFontAttributeName: [UIFont monospacedSystemFontOfSize:10 weight:(r.is_self || r.rank == 1) ? UIFontWeightBold : UIFontWeightRegular]
-                    };
-                    [attr appendAttributedString:[[NSAttributedString alloc] initWithString:line attributes:rowAttr]];
-                }
-            }
-            self.rankHudLabel.attributedText = attr;
+        int curMatch = st.in_match ? 1 : 0;
+        if (curMatch != _lastInMatch) {
+            _lastInMatch = curMatch;
+            [self updateFabVisibility:st.in_match];
         }
         if (!self.panelView.hidden) {
-            self.statusBar.text = [NSString stringWithFormat:@"IL:%d Cam:%d(%.1f->%.1f) Core:%d Spit:%u(%s) %@",
+            self.statusBar.text = [NSString stringWithFormat:@"IL:%d Cam:%d(%.2f->%.2f) Spit:%u(%s/%dcd) %@",
                                    st.il2cpp_ready ? 1 : 0,
                                    st.camera_ready ? 1 : 0,
                                    st.orig_view_div,
                                    st.cur_view_div,
-                                   st.core_ready ? 1 : 0,
                                    st.spit_sent,
                                    st.spit_mode ? st.spit_mode : "-",
+                                   st.spit_cd_cnt,
                                    st.in_match ? @"[对局]" : @"[大厅]"];
             if (self.diagLabel) {
                 self.diagLabel.text = [NSString stringWithFormat:
-                    @"云端:%s | 伪装版本:%s\nPID:%u | 原Div:%.3f 现Div:%.3f\nIL:%d Cam:%d Core:%d Cmd:%d Skin:%d",
+                    @"云端:%s | 伪装版本:%s\nPID:%u | 原Div:%.3f 现Div:%.3f | CD:%d\nIL:%d Cam:%d Core:%d Spit:%d Skin:%d",
                     cloud_upd::symbols().version.c_str(),
                     cloud_upd::symbols().spoof_version.c_str(),
-                    st.self_pid, st.orig_view_div, st.cur_view_div,
+                    st.self_pid, st.orig_view_div, st.cur_view_div, st.spit_cd_cnt,
                     st.il2cpp_ready ? 1 : 0, st.camera_ready ? 1 : 0,
                     st.core_ready ? 1 : 0, st.spit_cmd_ready ? 1 : 0, st.skin_ready ? 1 : 0];
             }
@@ -519,7 +492,6 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     self.split16Fab.hidden = !(allow && cfg.show_fab_split16);
     self.comboFab.hidden   = !(allow && cfg.show_fab_combo);
     self.joyHudBg.hidden   = !(allow && cfg.joy_hud);
-    self.rankHudView.hidden = !(inMatch && cfg.name_rank);
 }
 
 - (void)applyDisplayLinkFps {
@@ -538,24 +510,17 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     }
 }
 
-- (void)handleRankHudDrag:(UIPanGestureRecognizer *)gr {
-    UIView *v = gr.view;
-    if (!v || !v.superview) return;
-    CGPoint tr = [gr translationInView:v.superview];
-    CGPoint c = CGPointMake(v.center.x + tr.x, v.center.y + tr.y);
-    CGRect b = v.superview.bounds;
-    CGFloat hw = v.bounds.size.width * 0.5, hh = v.bounds.size.height * 0.5;
-    c.x = clampf_ui((float)c.x, (float)hw, (float)(b.size.width - hw));
-    c.y = clampf_ui((float)c.y, (float)hh, (float)(b.size.height - hh));
-    v.center = c;
-    [gr setTranslation:CGPointZero inView:v.superview];
-}
-
 - (void)onFrameTick:(CADisplayLink *)link {
     scene_ctrl::tick_main_thread(monotonic_ms());
     if (!self.joyHudBg.hidden) {
         auto st = scene_ctrl::get_status();
-        self.joyHudDot.center = CGPointMake(26.0 + st.joy_x * 18.0, 26.0 - st.joy_y * 18.0);
+        if (fabsf(st.joy_x - _lastHudJoyX) > 0.005f || fabsf(st.joy_y - _lastHudJoyY) > 0.005f) {
+            _lastHudJoyX = st.joy_x;
+            _lastHudJoyY = st.joy_y;
+            float cx = clampf_ui(st.joy_x, -1.0f, 1.0f);
+            float cy = clampf_ui(st.joy_y, -1.0f, 1.0f);
+            self.joyHudDot.center = CGPointMake(26.0 + cx * 18.0, 26.0 - cy * 18.0);
+        }
     }
 }
 
@@ -629,12 +594,13 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         [self addSwitchRow:@"一键全图宽视野" y:y on:cfg.desktop_view tag:102]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"全图视野倍率: %.2fx (不超地图)", cfg.desktop_scale] y:y min:1.40f max:2.25f val:cfg.desktop_scale tag:202]; y += 48;
         [self addSwitchRow:@"视野平滑阻尼 (Smooth Lerp)" y:y on:cfg.view_smooth tag:120]; y += 36;
-        [self addSwitchRow:@"实时排名显示 (球名#1 + 战况小卡)" y:y on:cfg.name_rank tag:118]; y += 36;
+        [self addSwitchRow:@"球名实时排名显示 (#1 前缀)" y:y on:cfg.name_rank tag:118]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"大视野名字同步放大: %.2fx", cfg.name_size] y:y min:0.80f max:2.50f val:cfg.name_size tag:208]; y += 48;
     } else if (tab == 1) { // 吐球
         [self addSwitchRow:@"持续自动吐球 (实战原生链路)" y:y on:cfg.spit_enabled tag:103]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"吐球间隔: %d ms", cfg.spit_ms] y:y min:12 max:150 val:(float)cfg.spit_ms tag:203]; y += 48;
         [self addSliderRow:[NSString stringWithFormat:@"防风控微抖动: ±%d ms (防周期检测)", cfg.spit_jitter_ms] y:y min:0 max:10 val:(float)cfg.spit_jitter_ms tag:209]; y += 48;
+        [self addSwitchRow:@"吐球键短按点吐 3 发 (长按连吐)" y:y on:cfg.spit_tap_burst tag:126]; y += 36;
         [self addSwitchRow:@"分身宏后自动接吐球" y:y on:cfg.after_spit tag:104]; y += 36;
         [self addSwitchRow:@"显示吐球快捷球 (按住连吐)" y:y on:cfg.show_fab_spit tag:107]; y += 36;
         [self addActionButton:@"测试点吐 5 发" frame:CGRectMake(14, y, 326, 30) bg:[UIColor systemOrangeColor] action:@selector(onBurstSpit5)]; y += 38;
@@ -651,26 +617,26 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         [curve addTarget:self action:@selector(onSegChanged:) forControlEvents:UIControlEventValueChanged];
         [self.contentScroll addSubview:curve]; y += 34;
 
-        [self addSliderRow:[NSString stringWithFormat:@"摇杆灵敏度: %.2fx", cfg.joy_sensitivity] y:y min:1.0f max:3.0f val:cfg.joy_sensitivity tag:204]; y += 48;
-        [self addSliderRow:[NSString stringWithFormat:@"转向强发包阈值: %.1f°", cfg.joy_force_angle] y:y min:1.0f max:10.0f val:cfg.joy_force_angle tag:210]; y += 48;
+        [self addSliderRow:[NSString stringWithFormat:@"摇杆灵敏度: %.2fx", cfg.joy_sensitivity] y:y min:1.0f max:2.5f val:cfg.joy_sensitivity tag:204]; y += 48;
+        [self addSliderRow:[NSString stringWithFormat:@"急转弯强发包阈值: %.0f°", cfg.joy_force_angle] y:y min:5.0f max:30.0f val:cfg.joy_force_angle tag:210]; y += 48;
         [self addSwitchRow:@"屏幕实时摇杆向量 HUD" y:y on:cfg.joy_hud tag:113]; y += 36;
         [self addSwitchRow:@"推摇杆瞬间打断宏" y:y on:cfg.joy_break tag:106]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"16分/合球间隔: %d ms", cfg.split16_ms] y:y min:15 max:100 val:(float)cfg.split16_ms tag:205]; y += 48;
 
-        UILabel *cLbl = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 326, 18)];
-        cLbl.text = @"连招快捷球绑定模式 (6大花式):";
+        UILabel *cLbl = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 352, 18)];
+        cLbl.text = @"连招快捷球绑定 (8大花式 · 运行中再点即停):";
         cLbl.textColor = [UIColor lightGrayColor];
         cLbl.font = [UIFont systemFontOfSize:12];
         [self.contentScroll addSubview:cLbl]; y += 20;
 
-        UISegmentedControl *combo = [[UISegmentedControl alloc] initWithItems:@[@"原地", @"拖尾", @"旋转", @"后仰", @"蛇手", @"三角"]];
-        combo.frame = CGRectMake(14, y, 326, 26);
+        UISegmentedControl *combo = [[UISegmentedControl alloc] initWithItems:@[@"原地", @"拖尾", @"旋转", @"后仰", @"蛇手", @"三角", @"中吐", @"四合"]];
+        combo.frame = CGRectMake(14, y, 352, 26);
         int idx = cfg.active_combo - 3;
-        combo.selectedSegmentIndex = (idx >= 0 && idx <= 5) ? idx : 0;
+        combo.selectedSegmentIndex = (idx >= 0 && idx <= 7) ? idx : 0;
         combo.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12];
         if (@available(iOS 13.0, *)) combo.selectedSegmentTintColor = [UIColor systemPinkColor];
-        [combo setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]} forState:UIControlStateNormal];
-        [combo setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]} forState:UIControlStateSelected];
+        [combo setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont systemFontOfSize:11]} forState:UIControlStateNormal];
+        [combo setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:11]} forState:UIControlStateSelected];
         combo.tag = 302;
         [combo addTarget:self action:@selector(onSegChanged:) forControlEvents:UIControlEventValueChanged];
         [self.contentScroll addSubview:combo]; y += 34;
@@ -766,7 +732,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     auto &cfg = bob_cfg::get();
     cfg.view_enabled = true; cfg.desktop_view = false; cfg.view_scale = 1.80f; cfg.view_smooth = true;
     cfg.skinless = true; cfg.skinless_in_match = false;
-    cfg.joy_boost = true; cfg.joy_curve_mode = 1; cfg.joy_sensitivity = 1.75f;
+    cfg.joy_boost = false; cfg.joy_curve_mode = 1; cfg.joy_sensitivity = 1.35f; cfg.joy_force_angle = 12.0f;
     cfg.spit_ms = 35; cfg.spit_jitter_ms = 3; cfg.show_fab_spit = true; cfg.show_fab_split16 = true; cfg.show_fab_combo = true;
     bob_cfg::save();
     [self updateFabVisibility:scene_ctrl::get_status().in_match];
@@ -778,7 +744,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 - (void)onPresetStealth {
     auto &cfg = bob_cfg::get();
     cfg.view_enabled = true; cfg.desktop_view = false; cfg.view_scale = 1.35f; cfg.view_smooth = true;
-    cfg.joy_boost = true; cfg.joy_curve_mode = 1; cfg.joy_sensitivity = 1.40f;
+    cfg.joy_boost = false; cfg.joy_curve_mode = 1; cfg.joy_sensitivity = 1.25f; cfg.joy_force_angle = 12.0f;
     cfg.spit_ms = 48; cfg.spit_jitter_ms = 6; cfg.fab_match_only = true; cfg.fab_alpha = 0.55f;
     bob_cfg::save();
     [self applyFabAlpha];
@@ -800,11 +766,23 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self rebuildTabContent];
 }
 
+- (void)onMainFabLongPress:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    auto &cfg = bob_cfg::get();
+    cfg.desktop_view = !cfg.desktop_view;
+    bob_cfg::save();
+    [self triggerHaptic:UIImpactFeedbackStyleMedium];
+    [self showToast:cfg.desktop_view ? @"全图侦查视野: 已开启" : @"全图侦查视野: 已切回常规"];
+    if (!self.panelView.hidden && self.tabControl.selectedSegmentIndex == 0) {
+        [self rebuildTabContent];
+    }
+}
+
 - (void)onComboLongPress:(UILongPressGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateBegan) return;
     auto &cfg = bob_cfg::get();
     int next = cfg.active_combo + 1;
-    if (next < 3 || next > 8) next = 3;
+    if (next < 3 || next > 10) next = 3;
     cfg.active_combo = next;
     bob_cfg::save();
     [self refreshComboFabTitle];
@@ -1154,6 +1132,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         case 123: cfg.fab_match_only = sw.isOn; break;
         case 124: cfg.fab_lock_pos = sw.isOn; [self applyFabLockState]; break;
         case 125: cfg.haptic_feedback = sw.isOn; break;
+        case 126: cfg.spit_tap_burst = sw.isOn; break;
     }
     [self triggerHaptic:UIImpactFeedbackStyleLight];
     [self updateFabVisibility:scene_ctrl::get_status().in_match];
@@ -1193,7 +1172,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         case 206: cfg.time_scale = sl.value; lbl.text = [NSString stringWithFormat:@"时间流速: %.2fx", sl.value]; break;
         case 208: cfg.name_size = sl.value; lbl.text = [NSString stringWithFormat:@"大视野名字同步放大: %.2fx", sl.value]; break;
         case 209: cfg.spit_jitter_ms = (int)sl.value; lbl.text = [NSString stringWithFormat:@"防风控微抖动: ±%d ms (防周期检测)", cfg.spit_jitter_ms]; break;
-        case 210: cfg.joy_force_angle = sl.value; lbl.text = [NSString stringWithFormat:@"转向强发包阈值: %.1f°", sl.value]; break;
+        case 210: cfg.joy_force_angle = sl.value; lbl.text = [NSString stringWithFormat:@"急转弯强发包阈值: %.0f°", sl.value]; break;
         case 211:
             cfg.fab_scale = sl.value;
             lbl.text = [NSString stringWithFormat:@"悬浮按钮大小: %.0f%% (拖动自动记位置)", sl.value * 100.0f];
@@ -1285,17 +1264,44 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     self.panelView.hidden = !self.panelView.hidden;
 }
 - (void)onSpitDown {
+    _spitDownMs = monotonic_ms();
+    _spitDragged = NO;
     scene_ctrl::set_spit_holding(true);
     self.spitFab.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.82];
     self.spitFab.transform = CGAffineTransformMakeScale(0.92, 0.92);
 }
 - (void)onSpitUp {
+    uint64_t held = (_spitDownMs > 0) ? (monotonic_ms() - _spitDownMs) : 999;
+    scene_ctrl::set_spit_holding(false);
+    if (bob_cfg::get().spit_tap_burst && !_spitDragged && held < 150) {
+        scene_ctrl::fire_spit_burst(3);
+    }
+    _spitDragged = NO;
+    self.spitFab.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.76];
+    self.spitFab.transform = CGAffineTransformIdentity;
+}
+- (void)onSpitCancel {
+    _spitDragged = YES;
     scene_ctrl::set_spit_holding(false);
     self.spitFab.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.76];
     self.spitFab.transform = CGAffineTransformIdentity;
 }
-- (void)onTriggerSplit16     { scene_ctrl::trigger_macro((int)split_macro::MacroType::Split16); }
-- (void)onTriggerActiveCombo { scene_ctrl::trigger_macro(bob_cfg::get().active_combo); }
+- (void)onTriggerSplit16 {
+    if (scene_ctrl::is_macro_active()) {
+        scene_ctrl::cancel_active_macro();
+        [self showToast:@"已中断当前连招"];
+        return;
+    }
+    scene_ctrl::trigger_macro((int)split_macro::MacroType::Split16);
+}
+- (void)onTriggerActiveCombo {
+    if (scene_ctrl::is_macro_active()) {
+        scene_ctrl::cancel_active_macro();
+        [self showToast:@"已中断当前连招"];
+        return;
+    }
+    scene_ctrl::trigger_macro(bob_cfg::get().active_combo);
+}
 
 - (void)handleDrag:(UIPanGestureRecognizer *)gr {
     auto &cfg = bob_cfg::get();
@@ -1303,6 +1309,13 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     UIView *v = gr.view;
     UIView *sup = v.superview;
     if (!v || !sup || sup.bounds.size.width < 100 || sup.bounds.size.height < 100) return;
+
+    if (v == self.spitFab && gr.state == UIGestureRecognizerStateBegan) {
+        _spitDragged = YES;
+        scene_ctrl::set_spit_holding(false);
+        self.spitFab.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.76];
+        self.spitFab.transform = CGAffineTransformIdentity;
+    }
 
     CGPoint t = [gr translationInView:sup];
     CGFloat halfW = v.bounds.size.width / 2.0;
@@ -1345,6 +1358,13 @@ static void bob_plugin_entry(void) {
     bob_cfg::load();
     cloud_upd::load_cached();
     cloud_upd::fetch_async(kCloudManifestURL);
+
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillResignActiveNotification
+                                                    object:nil
+                                                     queue:[NSOperationQueue mainQueue]
+                                                usingBlock:^(NSNotification * _Nonnull note) {
+        scene_ctrl::on_app_background();
+    }];
 
     __block id obs = nil;
     obs = [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification

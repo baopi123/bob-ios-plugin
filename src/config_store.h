@@ -19,6 +19,7 @@ struct Settings {
     int   spit_rate         = 20;
     int   spit_ms           = 40;
     int   spit_jitter_ms    = 3;      // 随机微抖动防服务端周期风控（超越天枢）
+    bool  spit_tap_burst    = true;   // 吐球球短按点吐 3 发 / 长按连吐
     bool  after_spit        = false;
 
     // 3. 分身与 7 大花式连招宏
@@ -27,18 +28,19 @@ struct Settings {
     int   active_combo      = 3;      // 快捷宏按钮绑定连招: 3=原地 4=拖尾 5=旋转 6=后仰 7=蛇手 8=三角
     bool  joy_break         = true;
 
-    // 4. 摇杆（3 档曲线 + HUD，超越天枢）
+    // 4. 摇杆（默认关闭保 100% 原生顺滑；开启后仅增强急转弯响应与轻推灵敏度，绝不吞原生移动）
     bool  joy_boost         = false;
     int   joy_curve_mode    = 1;      // 0=线性放大, 1=指数跟手(Expo), 2=瞬间满速
     bool  joy_hud           = false;
-    float joy_sensitivity   = 1.70f;
-    float joy_force_angle   = 3.0f;   // 转向突变强制发包夹角阈值(度)
+    float joy_sensitivity   = 1.35f;
+    float joy_force_angle   = 12.0f;  // 急转弯强发包夹角阈值(度, 5~30°)
 
     // 5. 去皮与美化
     bool  skinless          = false;
     bool  skinless_in_match = false;  // 开启去皮立即生效（可选仅对局去皮）
     bool  skin_override     = false;  // 开启本地皮肤 ID 实时替换
     int   custom_icon_id    = 0;      // PlayerBase.IconID
+    int   custom_equip_type = -1;     // 持久化已选皮肤 EquipType 槽位
     int   custom_morph_id   = 0;      // PlayerBase.MorphKeySkinID
     int   custom_team_id    = 0;      // PlayerBase.BallTeamKeySkinID
     int   custom_audio_id   = 0;      // GameCoreCenter.GetAudioGroup(sound_id)

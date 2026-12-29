@@ -13,10 +13,13 @@ enum class MacroType : int {
     LeanMerge     = 6, // 后仰合球（反向拉杆 + 归心回拉）
     SnakeMerge    = 7, // 蛇手合球（±35° 左右交替摆动）
     TriangleMerge = 8, // 三角合球（120° 步进）
+    CenterSpit    = 9, // 中吐合球（归零方向 + 聚心 6 连吐）
+    QuadMerge     = 10,// 四分合球（2 连分 + 聚心 3 连吐）
 };
 
 void init_symbols();
 bool is_ready();
+bool is_active();
 const char* macro_name(MacroType type);
 void trigger(MacroType type);
 void cancel();

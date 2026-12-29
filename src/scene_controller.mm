@@ -24,8 +24,6 @@ il2cpp::FieldInfo*        g_f_core_inst = nullptr;
 const il2cpp::MethodInfo* g_m_core_inst = nullptr;
 size_t                    g_off_self_pid = 0;
 size_t                    g_off_joy_dir = 0;
-size_t                    g_off_last_joy = 0;
-size_t                    g_off_last_nonzero = 0;
 size_t                    g_off_ban_voice = 0;
 size_t                    g_off_unban_voice = 0;
 const il2cpp::MethodInfo* g_m_force_move = nullptr;
@@ -38,20 +36,31 @@ const il2cpp::MethodInfo* g_m_set_target_fps = nullptr;
 il2cpp::Class*            g_cls_quality = nullptr;
 const il2cpp::MethodInfo* g_m_set_vsync = nullptr;
 
+il2cpp::Class*            g_cls_uicenter = nullptr;
+il2cpp::FieldInfo*        g_f_ui_inst = nullptr;
+const il2cpp::MethodInfo* g_m_ui_inst = nullptr;
+size_t                    g_off_check_in_game = 0;
+
 void*    g_last_cam_ptr = nullptr;
 bool     g_has_baseline_cam = false;
 float    g_baseline_div = 0.0f;
 float    g_baseline_max_div = 0.0f;
+float    g_smooth_base = 2.05f;
+bool     g_has_smooth_base = false;
 float    g_smooth_div = 0.0f;
 float    g_last_written_div = -1.0f;
+float    g_last_req_scale = 1.0f;
 bool     g_was_view_active = false;
+bool     g_was_in_match = false;
 bool     g_guards_installed = false;
 float    g_last_time_scale = 1.0f;
 int      g_last_target_fps = -999;
+uint64_t g_last_tick_ms = 0;
 uint64_t g_last_fps_keep_ms = 0;
 uint64_t g_last_force_move_ms = 0;
 uint64_t g_last_resolve_ms = 0;
 il2cpp::Vector3 g_prev_joy = {0, 0, 0};
+il2cpp::Vector3 g_last_out_joy = {0, 0, 0};
 
 void resolve_symbols_if_needed(uint64_t now_ms) {
     if (!g_guards_installed) {
@@ -83,8 +92,6 @@ void resolve_symbols_if_needed(uint64_t now_ms) {
             g_m_core_inst      = il2cpp::find_singleton_getter(g_cls_core);
             g_off_self_pid     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "SelfPlayerID"));
             g_off_joy_dir      = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, sym.joy_dir_field.c_str()));
-            g_off_last_joy     = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "lastJostickDir"));
-            g_off_last_nonzero = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, sym.last_nonzero_joy_field.c_str()));
             g_off_ban_voice    = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "BanVoice"));
             g_off_unban_voice  = il2cpp::get_field_offset(il2cpp::find_field(g_cls_core, "UnBanVoiceTime"));
             g_m_force_move     = il2cpp::find_method(g_cls_core, sym.force_send_move_method.c_str(), 0);
@@ -103,6 +110,18 @@ void resolve_symbols_if_needed(uint64_t now_ms) {
         g_cls_quality = il2cpp::find_class("UnityEngine", "QualitySettings");
         if (g_cls_quality) g_m_set_vsync = il2cpp::find_method(g_cls_quality, "set_vSyncCount", 1);
     }
+    if (!g_cls_uicenter) {
+        g_cls_uicenter = il2cpp::find_class("", "UICenter");
+        if (g_cls_uicenter) {
+            g_f_ui_inst = il2cpp::find_singleton_field(g_cls_uicenter);
+            g_m_ui_inst = il2cpp::find_singleton_getter(g_cls_uicenter);
+            if (il2cpp::FieldInfo* f_cig = il2cpp::find_field(g_cls_uicenter, "CheckInGame")) {
+                if (!il2cpp::field_is_static(f_cig)) {
+                    g_off_check_in_game = il2cpp::get_field_offset(f_cig);
+                }
+            }
+        }
+    }
 
     spit_mod::init_symbols();
     split_macro::init_symbols();
@@ -114,8 +133,9 @@ void resolve_symbols_if_needed(uint64_t now_ms) {
 } // namespace
 
 RuntimeStatus get_status() {
-    g_status.spit_sent = spit_mod::sent_count();
-    g_status.spit_mode = spit_mod::mode_tag();
+    g_status.spit_sent   = spit_mod::sent_count();
+    g_status.spit_cd_cnt = spit_mod::cd_field_count();
+    g_status.spit_mode   = spit_mod::mode_tag();
     return g_status;
 }
 
@@ -143,10 +163,38 @@ void tick_main_thread(uint64_t now_ms) {
             g_status.self_pid = self_pid;
         }
     }
-    bool in_match = (il2cpp::is_valid_ptr(core) && self_pid64 != 0);
+    bool ui_in_game = false;
+    if ((g_f_ui_inst || g_m_ui_inst) && g_off_check_in_game >= 0x10) {
+        void* ui_inst = nullptr;
+        if (g_f_ui_inst) il2cpp::get_static_field_value(g_f_ui_inst, &ui_inst);
+        if (!il2cpp::is_valid_ptr(ui_inst) && g_m_ui_inst) ui_inst = il2cpp::runtime_invoke(g_m_ui_inst, nullptr, nullptr);
+        if (il2cpp::is_valid_ptr(ui_inst)) {
+            uint8_t flag = 0;
+            if (il2cpp::read_field(ui_inst, g_off_check_in_game, flag)) ui_in_game = (flag != 0);
+        }
+    }
+    bool in_match = ((il2cpp::is_valid_ptr(core) && self_pid64 != 0) || ui_in_game);
     g_status.in_match = in_match;
 
-    // 1. 无痕动态跟手视野（保留游戏原生随体积呼吸缩放，仅叠加柔和无痕倍率）
+    // 帧率无关 dt（60/90/120/240Hz 下视野平滑速度完全一致）
+    float dt = 0.016f;
+    if (g_last_tick_ms > 0 && now_ms > g_last_tick_ms) {
+        dt = (float)(now_ms - g_last_tick_ms) * 0.001f;
+        if (dt < 0.002f) dt = 0.002f;
+        if (dt > 0.100f) dt = 0.100f;
+    }
+    g_last_tick_ms = now_ms;
+
+    if (in_match != g_was_in_match) {
+        g_was_in_match = in_match;
+        if (!in_match) {
+            g_has_smooth_base = false;
+            g_prev_joy = {0.0f, 0.0f, 0.0f};
+            g_last_out_joy = {0.0f, 0.0f, 0.0f};
+        }
+    }
+
+    // 1. 实测校准动态呼吸视野（锚定 iOS 19.6.4 原生 1.70~2.55 呼吸曲线，dt 帧率无关平滑，严格全图 5.75 上限）
     if ((g_f_cam_inst || g_m_cam_inst) && g_off_view_div) {
         void* cam = nullptr;
         if (g_f_cam_inst) {
@@ -159,30 +207,43 @@ void tick_main_thread(uint64_t now_ms) {
             if (cam != g_last_cam_ptr) {
                 g_last_cam_ptr = cam;
                 g_has_baseline_cam = false;
+                g_has_smooth_base = false;
                 g_was_view_active = false;
                 g_last_written_div = -1.0f;
             }
             float cur = 0.0f;
             if (il2cpp::read_field(cam, g_off_view_div, cur)) {
-                bool active = (cfg.view_enabled || cfg.desktop_view);
-                // 仅在视野关闭时记录游戏原生基准，彻底杜绝写回值污染 baseline 导致滚雪球
-                if (!active && !g_was_view_active && cur > 0.5f && cur < 12.0f) {
+                bool active = in_match && (cfg.view_enabled || cfg.desktop_view);
+                float req_scale = cfg.desktop_view ? cfg.desktop_scale : cfg.view_scale;
+                if (active && !cfg.desktop_view && req_scale <= 1.01f) {
+                    active = false; // 滑到 1.00x 时完全交还原生视野
+                }
+                // 首次见到 CameraFollow 即记录原生上限，确保任何时候关闭视野都能干净还原
+                if (g_off_view_max_div && g_baseline_max_div <= 0.1f) {
+                    float mv = 0.0f;
+                    if (il2cpp::read_field(cam, g_off_view_max_div, mv) && mv > 0.5f && mv < 12.0f) {
+                        g_baseline_max_div = mv;
+                    }
+                }
+                // 仅在视野关闭时记录游戏原生基准，杜绝写回值污染 baseline
+                if (!active && !g_was_view_active && cur > 0.5f && cur < 8.0f) {
                     g_baseline_div = cur;
                     g_has_baseline_cam = true;
                     g_status.orig_view_div = cur;
-                    if (g_off_view_max_div && g_baseline_max_div <= 0.1f) {
-                        float mv = 0.0f;
-                        if (il2cpp::read_field(cam, g_off_view_max_div, mv) && mv > 0.5f) {
-                            g_baseline_max_div = mv;
-                        }
-                    }
                 }
 
                 if (!active) {
-                    if (g_was_view_active && g_has_baseline_cam && g_baseline_div > 0.5f) {
-                        float next_v = cfg.view_smooth ? (cur + (g_baseline_div - cur) * 0.22f) : g_baseline_div;
-                        if (fabsf(next_v - g_baseline_div) < 0.015f) {
-                            next_v = g_baseline_div;
+                    if (g_was_view_active) {
+                        // 即便开局前就已开视野（未采到 baseline），关闭时也平滑还原到原生推算基准
+                        float restore_div = (g_has_baseline_cam && g_baseline_div > 0.5f)
+                                          ? g_baseline_div
+                                          : (g_has_smooth_base ? g_smooth_base : 2.05f);
+                        if (restore_div < 1.68f) restore_div = 1.68f;
+                        if (restore_div > 2.65f) restore_div = 2.65f;
+                        float alpha_ret = 1.0f - expf(-12.0f * dt);
+                        float next_v = cfg.view_smooth ? (cur + (restore_div - cur) * alpha_ret) : restore_div;
+                        if (fabsf(next_v - restore_div) < 0.012f) {
+                            next_v = restore_div;
                             g_was_view_active = false;
                             g_last_written_div = -1.0f;
                             if (g_off_view_max_div && g_baseline_max_div > 0.5f) {
@@ -199,30 +260,40 @@ void tick_main_thread(uint64_t now_ms) {
                         g_status.cur_view_div = cur;
                     }
                 } else {
-                    // 自然呼吸无痕视野：按自己实时体重 + 分身球数计算动态呼吸基数，叠加无级倍率，绝不僵硬死锁、绝不滚雪球、严格不超全图
+                    // 严格对齐实测 iOS 19.6.4 原生缩放曲线（小球 ~1.72，5.3万吨实测 2.11，巨球/16分 ~2.58）
                     float scale = cfg.desktop_view ? cfg.desktop_scale : cfg.view_scale;
                     if (scale < 1.00f) scale = 1.00f;
                     if (scale > 2.25f) scale = 2.25f;
+                    bool user_adjusting = (fabsf(scale - g_last_req_scale) > 0.005f);
+                    g_last_req_scale = scale;
 
-                    float self_score = 0.0f;
-                    int self_balls = 0;
-                    skin_mod::get_self_metrics(self_score, self_balls);
+                    auto tact = skin_mod::get_self_tactical();
 
-                    float dyn_base = 2.85f;
-                    if (self_balls > 0) {
-                        // 对数体重呼吸 + 分身扩展呼吸（小球~2.55，中球~3.05，巨球/16分~3.55）
-                        float mass_term  = 0.19f * log10f(1.0f + fmaxf(self_score, 0.0f));
-                        float split_term = 0.042f * fminf((float)(self_balls - 1), 15.0f);
-                        dyn_base = 2.42f + mass_term + split_term;
-                        if (dyn_base < 2.45f) dyn_base = 2.45f;
-                        if (dyn_base > 3.65f) dyn_base = 3.65f;
-                    } else if (g_has_baseline_cam && g_baseline_div >= 2.2f && g_baseline_div <= 4.0f) {
-                        dyn_base = g_baseline_div;
+                    float raw_base = g_has_smooth_base ? g_smooth_base : 2.05f;
+                    if (tact.balls > 0) {
+                        // 对数体重 + 分身数量 + 真实集群跨度三合一呼吸（聚紧更清晰，16分铺开自动跟手外扩）
+                        float mass_term   = 0.125f * log10f(1.0f + fmaxf(tact.score, 0.0f));
+                        float split_term  = 0.018f * fminf((float)(tact.balls - 1), 15.0f);
+                        float spread_term = 0.012f * fminf(fmaxf(tact.spread, 0.0f), 32.0f);
+                        raw_base = 1.50f + mass_term + split_term + spread_term;
+                        if (raw_base < 1.68f) raw_base = 1.68f;
+                        if (raw_base > 2.68f) raw_base = 2.68f;
+                    } else if (!g_has_smooth_base && g_has_baseline_cam && g_baseline_div >= 1.4f && g_baseline_div <= 3.0f) {
+                        raw_base = g_baseline_div;
                     }
 
-                    constexpr float kFullMapMaxDiv = 6.60f;
-                    float target = dyn_base * scale;
-                    if (target < 2.35f) target = 2.35f;
+                    if (!g_has_smooth_base) {
+                        g_smooth_base = raw_base;
+                        g_has_smooth_base = true;
+                    } else {
+                        float alpha_base = 1.0f - expf(-5.0f * dt);
+                        g_smooth_base += (raw_base - g_smooth_base) * alpha_base;
+                    }
+
+                    // 实测全图贴边上限 5.75（10.4 时地图占屏高 ~55% -> 10.4*0.55 ≈ 5.72），绝不超出地图边界
+                    constexpr float kFullMapMaxDiv = 5.75f;
+                    float target = g_smooth_base * scale;
+                    if (target < 1.68f) target = 1.68f;
                     if (target > kFullMapMaxDiv) target = kFullMapMaxDiv;
                     if (g_off_view_max_div) {
                         float cur_max = 0.0f;
@@ -230,15 +301,18 @@ void tick_main_thread(uint64_t now_ms) {
                             il2cpp::write_field<float>(cam, g_off_view_max_div, target * 1.08f);
                         }
                     }
-                    if (!g_was_view_active && cur > 1.0f && cur < 10.0f) {
+                    if (!g_was_view_active && cur > 0.8f && cur < 8.0f) {
                         g_smooth_div = cur;
                     }
-                    if (cfg.view_smooth && g_smooth_div > 1.0f && g_smooth_div < 10.0f) {
-                        g_smooth_div += (target - g_smooth_div) * 0.12f;
+                    if (cfg.view_smooth && g_smooth_div > 0.8f && g_smooth_div < 8.0f) {
+                        // 手动拖滑块/秒切全图时加快响应(k=14)，对局内随体积呼吸保持柔和跟手(k=7)
+                        float k_speed = user_adjusting ? 14.0f : 7.0f;
+                        float alpha_div = 1.0f - expf(-k_speed * dt);
+                        g_smooth_div += (target - g_smooth_div) * alpha_div;
                     } else {
                         g_smooth_div = target;
                     }
-                    if (fabsf(cur - g_smooth_div) > 0.002f) {
+                    if (fabsf(cur - g_smooth_div) > 0.003f) {
                         il2cpp::write_field<float>(cam, g_off_view_div, g_smooth_div);
                     }
                     g_last_written_div = g_smooth_div;
@@ -285,52 +359,70 @@ void tick_main_thread(uint64_t now_ms) {
         }
     }
 
-    // 5. 摇杆 3 档曲线引擎（死区重映射 + 3 向量全同步 + 16ms 节流转向强发包 + 松手归零防误触）
-    if (core && g_off_joy_dir) {
+    // 5. 摇杆无卡顿增强引擎（绝不覆盖 lastJostickDir 以防吞原生移动；去重防叠加；绝不截断原生大模长向量）
+    if (in_match && core && g_off_joy_dir) {
         il2cpp::Vector3 dir{};
         if (il2cpp::read_field(core, g_off_joy_dir, dir)) {
             float len = sqrtf(dir.x * dir.x + dir.y * dir.y);
-            constexpr float kDeadzone = 0.03f;
+            constexpr float kDeadzone = 0.04f;
             if (cfg.joy_boost && len > kDeadzone) {
-                float norm = (len - kDeadzone) / (1.0f - kDeadzone);
-                if (norm < 0.0f) norm = 0.0f;
-                if (norm > 1.0f) norm = 1.0f;
+                // 仅当 Unity 新写入了摇杆向量时才做一次曲线映射，绝不对自己写回的向量二次叠加
+                bool fresh_input = (fabsf(dir.x - g_last_out_joy.x) > 1e-4f ||
+                                    fabsf(dir.y - g_last_out_joy.y) > 1e-4f);
+                if (fresh_input && len < 0.995f) {
+                    float norm = (len - kDeadzone) / (1.0f - kDeadzone);
+                    if (norm < 0.0f) norm = 0.0f;
+                    if (norm > 1.0f) norm = 1.0f;
 
-                float out_len = norm;
-                if (cfg.joy_curve_mode == 2) {
-                    // 瞬间满速（零延迟拉满）
-                    out_len = 1.0f;
-                } else if (cfg.joy_curve_mode == 1) {
-                    // 指数跟手曲线 Expo：微小推量细腻控向、中大推瞬间满速
-                    float sens = fmaxf(cfg.joy_sensitivity, 0.5f);
-                    out_len = fminf(powf(norm, 1.0f / sens), 1.0f);
-                } else {
-                    // 线性倍率放大
-                    out_len = fminf(norm * fmaxf(cfg.joy_sensitivity, 0.5f), 1.0f);
+                    float out_len = norm;
+                    if (cfg.joy_curve_mode == 2) {
+                        out_len = 1.0f;
+                    } else if (cfg.joy_curve_mode == 1) {
+                        float sens = fmaxf(cfg.joy_sensitivity, 0.5f);
+                        out_len = fminf(powf(norm, 1.0f / sens), 1.0f);
+                    } else {
+                        out_len = fminf(norm * fmaxf(cfg.joy_sensitivity, 0.5f), 1.0f);
+                    }
+
+                    // 只放大不缩小，绝不破坏原生手感
+                    if (out_len > len + 0.002f) {
+                        float mult = out_len / len;
+                        dir.x *= mult;
+                        dir.y *= mult;
+                        len = out_len;
+                        // 仅写 _JostickDir（严禁覆写 lastJostickDir，否则游戏会误判方向未变而吞掉移动！）
+                        il2cpp::write_field(core, g_off_joy_dir, dir);
+                    }
+                }
+                if (fresh_input) {
+                    g_last_out_joy = dir;
                 }
 
-                float mult = out_len / len;
-                dir.x *= mult;
-                dir.y *= mult;
-                il2cpp::write_field(core, g_off_joy_dir, dir);
-                if (g_off_last_joy)     il2cpp::write_field(core, g_off_last_joy, dir);
-                if (g_off_last_nonzero) il2cpp::write_field(core, g_off_last_nonzero, dir);
-
-                // 角度突变强发包（带 16ms 节流，防 120/240Hz 高刷下过量发包导致延迟波动）
+                // 仅在真正急转弯（>= 阈值且节流 >= 35ms）时触发 ForceSendMove 加速变向，平滑拖动完全走原生零卡顿管线
                 float p_len = sqrtf(g_prev_joy.x * g_prev_joy.x + g_prev_joy.y * g_prev_joy.y);
-                if (g_m_force_move && p_len > kDeadzone && out_len > kDeadzone &&
-                    (now_ms - g_last_force_move_ms >= 16)) {
-                    float cos_thresh = cosf(cfg.joy_force_angle * 3.14159265f / 180.0f);
-                    float cos_a = (g_prev_joy.x * dir.x + g_prev_joy.y * dir.y) / (p_len * out_len);
+                if (fresh_input && g_m_force_move && p_len > 0.15f && len > 0.15f &&
+                    (now_ms - g_last_force_move_ms >= 35)) {
+                    float min_deg = fmaxf(cfg.joy_force_angle, 5.0f);
+                    float cos_thresh = cosf(min_deg * 3.14159265f / 180.0f);
+                    float cos_a = (g_prev_joy.x * dir.x + g_prev_joy.y * dir.y) / (p_len * len);
                     if (cos_a < cos_thresh) {
                         il2cpp::runtime_invoke(g_m_force_move, core, nullptr);
                         g_last_force_move_ms = now_ms;
+                        g_prev_joy = dir;
                     }
+                } else if (p_len <= 0.15f) {
+                    g_prev_joy = dir;
                 }
-                g_prev_joy = dir;
             } else {
-                // 松手归零立刻重置历史方向，杜绝下次起步误触发强发包瞬拐
+                // 松手急停强发一包（仅由移动态切到零向量瞬间发 1 次），急停中吐/合球零拖尾
+                float p_len = sqrtf(g_prev_joy.x * g_prev_joy.x + g_prev_joy.y * g_prev_joy.y);
+                if (cfg.joy_boost && g_m_force_move && len <= 0.02f && p_len > 0.15f &&
+                    (now_ms - g_last_force_move_ms >= 35)) {
+                    il2cpp::runtime_invoke(g_m_force_move, core, nullptr);
+                    g_last_force_move_ms = now_ms;
+                }
                 g_prev_joy = {0.0f, 0.0f, 0.0f};
+                g_last_out_joy = {0.0f, 0.0f, 0.0f};
             }
             g_status.joy_x = dir.x;
             g_status.joy_y = dir.y;
@@ -351,6 +443,12 @@ void trigger_macro(int macro_type_int) {
     split_macro::trigger(static_cast<split_macro::MacroType>(macro_type_int));
 }
 
+bool is_macro_active() { return split_macro::is_active(); }
 void cancel_active_macro() { split_macro::cancel(); }
+
+void on_app_background() {
+    spit_mod::set_holding(false);
+    split_macro::cancel();
+}
 
 } // namespace scene_ctrl

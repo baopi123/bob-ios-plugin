@@ -5,7 +5,8 @@ namespace spit_mod {
 
 void init_symbols();
 bool is_ready();
-const char* mode_tag(); // "CS0" / "CS1" / "CMD" / "NONE"
+const char* mode_tag();
+int cd_field_count();
 void set_holding(bool holding);
 bool is_holding();
 void fire_burst(int count); // 固定 N 发点吐

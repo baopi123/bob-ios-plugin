@@ -16,6 +16,7 @@ struct RuntimeStatus {
     float    joy_x          = 0.0f;
     float    joy_y          = 0.0f;
     uint32_t spit_sent      = 0;
+    int      spit_cd_cnt    = 0;
     const char* spit_mode   = "NONE";
 };
 
@@ -24,6 +25,8 @@ void tick_main_thread(uint64_t now_ms);
 void set_spit_holding(bool holding);
 void fire_spit_burst(int count);
 void trigger_macro(int macro_type_int);
+bool is_macro_active();
 void cancel_active_macro();
+void on_app_background();
 
 } // namespace scene_ctrl

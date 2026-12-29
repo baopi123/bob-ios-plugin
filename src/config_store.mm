@@ -52,6 +52,7 @@ void load() {
             else if (!strcmp(k, "spit_rate"))        g_settings.spit_rate = iv;
             else if (!strcmp(k, "spit_ms"))          g_settings.spit_ms = iv;
             else if (!strcmp(k, "spit_jitter_ms"))   g_settings.spit_jitter_ms = iv;
+            else if (!strcmp(k, "spit_tap_burst"))   g_settings.spit_tap_burst = (iv != 0);
             else if (!strcmp(k, "after_spit"))       g_settings.after_spit = (iv != 0);
             else if (!strcmp(k, "split4_ms"))        g_settings.split4_ms = iv;
             else if (!strcmp(k, "split16_ms"))       g_settings.split16_ms = iv;
@@ -66,6 +67,7 @@ void load() {
             else if (!strcmp(k, "skinless_in_match"))g_settings.skinless_in_match = (iv != 0);
             else if (!strcmp(k, "skin_override"))    g_settings.skin_override = (iv != 0);
             else if (!strcmp(k, "custom_icon_id"))   g_settings.custom_icon_id = iv;
+            else if (!strcmp(k, "custom_equip_type"))g_settings.custom_equip_type = iv;
             else if (!strcmp(k, "custom_morph_id"))  g_settings.custom_morph_id = iv;
             else if (!strcmp(k, "custom_team_id"))   g_settings.custom_team_id = iv;
             else if (!strcmp(k, "custom_audio_id"))  g_settings.custom_audio_id = iv;
@@ -110,6 +112,7 @@ void save() {
     fprintf(fp, "spit_rate=%d\n",         g_settings.spit_rate);
     fprintf(fp, "spit_ms=%d\n",           g_settings.spit_ms);
     fprintf(fp, "spit_jitter_ms=%d\n",    g_settings.spit_jitter_ms);
+    fprintf(fp, "spit_tap_burst=%d\n",    g_settings.spit_tap_burst ? 1 : 0);
     fprintf(fp, "after_spit=%d\n",        g_settings.after_spit ? 1 : 0);
     fprintf(fp, "split4_ms=%d\n",         g_settings.split4_ms);
     fprintf(fp, "split16_ms=%d\n",        g_settings.split16_ms);
@@ -124,6 +127,7 @@ void save() {
     fprintf(fp, "skinless_in_match=%d\n", g_settings.skinless_in_match ? 1 : 0);
     fprintf(fp, "skin_override=%d\n",     g_settings.skin_override ? 1 : 0);
     fprintf(fp, "custom_icon_id=%d\n",    g_settings.custom_icon_id);
+    fprintf(fp, "custom_equip_type=%d\n", g_settings.custom_equip_type);
     fprintf(fp, "custom_morph_id=%d\n",   g_settings.custom_morph_id);
     fprintf(fp, "custom_team_id=%d\n",    g_settings.custom_team_id);
     fprintf(fp, "custom_audio_id=%d\n",   g_settings.custom_audio_id);
