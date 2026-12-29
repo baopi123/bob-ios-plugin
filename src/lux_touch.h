@@ -1,4 +1,4 @@
-﻿// LUX 1.02 port — synthetic touch burst scheduler
+// LUX 1.02 port — synthetic touch burst scheduler
 // Mirrors fireSplitTouchGroupAtX:y:group: (0xec484):
 //   [ctx burstTapHeldAtX:y:count:per finger:6 holdMicros:6000 gapMicros:3000
 //        completion:^(...) shouldAbortBeforeNextPair:^BOOL{...}]
@@ -30,14 +30,14 @@ public:
 
     // start a group of `count` taps at (x, y)
     bool start(double now_ms, float x, float y, int count);
-    bool active() const { return remaining_ > 0 || !events_.empty(); }
-    void abort() { events_.clear(); remaining_ = 0; }
+    bool active() const { return remaining_ > 0 || used_ > 0; }
+    void abort() { head_ = tail_ = used_ = 0; remaining_ = 0; }
 
     // pop next event if due at now_ms
     bool next(double now_ms, Event& out);
 
     int  remaining() const { return remaining_; }
-    size_t queued() const { return events_.size(); }
+    size_t queued() const { return used_; }
 
 private:
     BurstCfg cfg_{};
