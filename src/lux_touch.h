@@ -1,4 +1,4 @@
-// LUX 1.02 port — synthetic touch burst scheduler
+﻿// LUX 1.02 port — synthetic touch burst scheduler
 // Mirrors fireSplitTouchGroupAtX:y:group: (0xec484):
 //   [ctx burstTapHeldAtX:y:count:per finger:6 holdMicros:6000 gapMicros:3000
 //        completion:^(...) shouldAbortBeforeNextPair:^BOOL{...}]
@@ -50,5 +50,8 @@ private:
     bool push(const Event& e);
     bool pop(Event& e);
 };
+
+// drain due events and dispatch them through lux_hid (down/up)
+int pump(Burst& b, double now_ms);
 
 } // namespace lux_touch

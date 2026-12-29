@@ -1,4 +1,5 @@
-#include "lux_touch.h"
+﻿#include "lux_touch.h"
+#include "lux_hid.h"
 
 namespace lux_touch {
 
@@ -51,6 +52,17 @@ bool Burst::next(double now_ms, Event& out) {
     if (events_[head_].t_ms > now_ms) return false;
     if (remaining_ > 0 && events_[head_].down == false) remaining_--;
     return pop(out);
+}
+
+int pump(Burst& b, double now_ms) {
+    int n = 0;
+    Event e{};
+    while (b.next(now_ms, e)) {
+        if (e.down) lux_hid::down(e.finger, e.x, e.y);
+        else        lux_hid::up(e.finger, e.x, e.y);
+        n++;
+    }
+    return n;
 }
 
 } // namespace lux_touch

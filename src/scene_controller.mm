@@ -1,4 +1,4 @@
-﻿#include "scene_controller.h"
+#include "scene_controller.h"
 #include "config_store.h"
 #include "cloud_updater.h"
 #include "il2cpp_bridge.h"
@@ -9,12 +9,21 @@
 #include "plugin_log.h"
 #include "lux_view_guard.h"
 #include "lux_dual.h"
+#include "lux_touch.h"
+#include <ctime>
 #include <cmath>
 
 namespace scene_ctrl {
 
 namespace {
 RuntimeStatus g_status;
+lux_touch::Burst g_lux_burst;
+
+uint64_t lux_now_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000);
+}
 
 il2cpp::Class*            g_cls_cam = nullptr;
 il2cpp::FieldInfo*        g_f_cam_inst = nullptr;
@@ -449,6 +458,7 @@ void tick_main_thread(uint64_t now_ms) {
             lux_vg::set_frame_lock(cfg.target_fps > 0, cfg.target_fps);
             lux_vg::tick(now_ms);
             lux_dual::tick(now_ms);
+            lux_touch::pump(g_lux_burst, (double)now_ms);
         }
     }
 }
@@ -462,6 +472,10 @@ void trigger_macro(int macro_type_int) {
 
 bool is_macro_active() { return split_macro::is_active(); }
 void cancel_active_macro() { split_macro::cancel(); }
+
+void lux_burst_at(float x, float y, int count) {
+    g_lux_burst.start((double)lux_now_ms(), x, y, count);
+}
 
 void on_app_background() {
     spit_mod::set_holding(false);
