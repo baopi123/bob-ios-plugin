@@ -23,6 +23,7 @@ void reset_defaults() {
 void load() {
     FILE* fp = fopen(config_path().UTF8String, "r");
     if (!fp) return;
+    int cfg_schema = 0;
     char line[512];
     while (fgets(line, sizeof(line), fp)) {
         if (strncmp(line, "fav_skins=", 10) == 0) {
@@ -41,7 +42,8 @@ void load() {
         float fv = 0.0f;
         if (sscanf(line, "%63[^=]=%f", k, &fv) == 2) {
             int iv = (int)fv;
-            if (!strcmp(k, "view_enabled"))          g_settings.view_enabled = (iv != 0);
+            if (!strcmp(k, "cfg_schema"))            cfg_schema = iv;
+            else if (!strcmp(k, "view_enabled"))     g_settings.view_enabled = (iv != 0);
             else if (!strcmp(k, "desktop_view"))     g_settings.desktop_view = (iv != 0);
             else if (!strcmp(k, "view_smooth"))      g_settings.view_smooth = (iv != 0);
             else if (!strcmp(k, "view_scale"))       g_settings.view_scale = fv;
@@ -96,11 +98,29 @@ void load() {
         }
     }
     fclose(fp);
+
+    // 自动迁移旧版配置（清除 v2.7/v3.0 遗留的 desktop_view=1 / 3.80x 越界倍率与过低吐球间隔，保留皮肤与按钮布局）
+    if (cfg_schema < 38) {
+        g_settings.desktop_view = false;
+        if (g_settings.view_scale > 2.05f || g_settings.view_scale < 1.00f) g_settings.view_scale = 1.65f;
+        if (g_settings.desktop_scale > 2.05f || g_settings.desktop_scale < 1.30f) g_settings.desktop_scale = 1.95f;
+        if (g_settings.spit_ms < 35) g_settings.spit_ms = 55;
+        if (g_settings.spit_jitter_ms < 3) g_settings.spit_jitter_ms = 5;
+        if (g_settings.split16_ms < 25) g_settings.split16_ms = 40;
+        if (g_settings.joy_force_angle < 5.0f) g_settings.joy_force_angle = 12.0f;
+        save();
+    } else {
+        if (g_settings.view_scale > 2.05f) g_settings.view_scale = 2.05f;
+        if (g_settings.desktop_scale > 2.05f) g_settings.desktop_scale = 2.05f;
+        if (g_settings.spit_ms < 35) g_settings.spit_ms = 35;
+        if (g_settings.split16_ms < 25) g_settings.split16_ms = 25;
+    }
 }
 
 void save() {
     FILE* fp = fopen(config_path().UTF8String, "w");
     if (!fp) return;
+    fprintf(fp, "cfg_schema=38\n");
     fprintf(fp, "view_enabled=%d\n",      g_settings.view_enabled ? 1 : 0);
     fprintf(fp, "desktop_view=%d\n",      g_settings.desktop_view ? 1 : 0);
     fprintf(fp, "view_smooth=%d\n",       g_settings.view_smooth ? 1 : 0);

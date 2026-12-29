@@ -116,7 +116,7 @@ void trigger(MacroType type) {
         case MacroType::QuadMerge:     g_rem_splits = 2; g_rem_after_spits = 3; g_step_ms = cfg.split16_ms; break;
         default: g_rem_splits = 0; break;
     }
-    if (g_step_ms < 15) g_step_ms = 15;
+    if (g_step_ms < 25) g_step_ms = 25;
 }
 
 void cancel() {

@@ -442,6 +442,22 @@ static void hooked_ntes_registerTouch(id self, SEL _cmd, id event, id sceneId) {
 static void hooked_ntes_showCaptcha(id self, SEL _cmd, id view, id config, void (^onSuccess)(id), id onError, id onClose) {
     if (onSuccess) onSuccess(nil);
 }
+static IMP g_orig_ntes_ioctl = nullptr;
+static id hooked_ntes_ioctl(id self, SEL _cmd, int cmd, id data) {
+    // 拦截易盾 Cmd_IsRootDevice (1) 或越狱/篡改查询，其余正常查询透传
+    if (cmd == 1) return @"0";
+    if (g_orig_ntes_ioctl) {
+        id res = ((id (*)(id, SEL, int, id))g_orig_ntes_ioctl)(self, _cmd, cmd, data);
+        if ([res isKindOfClass:[NSString class]]) {
+            NSString* s = (NSString*)res;
+            if ([s containsString:@"root"] || [s containsString:@"jail"] || [s containsString:@"cheat"]) {
+                return @"0";
+            }
+        }
+        return res;
+    }
+    return @"0";
+}
 
 static BOOL hooked_ret_NO(id self, SEL _cmd) { return NO; }
 static int  hooked_ret_0(id self, SEL _cmd) { return 0; }
@@ -496,6 +512,7 @@ void install_sdk_guards() {
         // 1. 网易易盾 NTESRiskUniPerception + AntiCheatResult
         swizzle_inst_method("NTESRiskUniPerception", "setupTimer:andTimerBlock:", (IMP)hooked_ntes_setupTimer);
         swizzle_inst_method("NTESRiskUniPerception", "registerTouchEvent:andSceneId:", (IMP)hooked_ntes_registerTouch);
+        swizzle_inst_method("NTESRiskUniPerception", "ioctl:withData:", (IMP)hooked_ntes_ioctl, &g_orig_ntes_ioctl);
         swizzle_inst_method("NTESRiskUniPerception", "showCaptcha:config:onSuccessBlock:onErrorBlock:onCloseBlock:", (IMP)hooked_ntes_showCaptcha);
         swizzle_inst_method("AntiCheatResult", "code", (IMP)hooked_ac_code);
         swizzle_inst_method("AntiCheatResult", "codeStr", (IMP)hooked_ac_codeStr);

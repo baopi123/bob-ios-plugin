@@ -35,7 +35,7 @@ jobs:
             -install_name "@executable_path/Frameworks/libbob_plugin.dylib" \
             -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
             build/fishhook.o \
-            src/compat_guard.mm src/il2cpp_bridge.mm src/config_store.mm src/cloud_updater.mm \
+            src/plugin_log.mm src/compat_guard.mm src/il2cpp_bridge.mm src/config_store.mm src/cloud_updater.mm \
             src/spit_module.mm src/split_macro.mm src/skin_module.mm \
             src/scene_controller.mm src/overlay_ui.mm \
             -o build/libbob_plugin.dylib

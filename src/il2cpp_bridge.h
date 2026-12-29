@@ -53,6 +53,8 @@ void* find_member_object_by_class(void* obj, Class* target_cls);
 void* find_native_ptr_field(void* obj, bool (*predicate)(void*));
 // Scan static fields of a class to locate a native IntPtr satisfying a custom predicate
 void* find_static_native_ptr_field(Class* klass, bool (*predicate)(void*));
+// Scan static managed object fields of a class (1-hop) to locate a native IntPtr satisfying predicate
+void* find_native_ptr_via_static_objects(Class* klass, bool (*predicate)(void*));
 const MethodInfo* find_method(Class* klass, const char* method_name, int args_count);
 
 bool get_static_field_value(FieldInfo* field, void* out_val);

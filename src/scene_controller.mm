@@ -6,6 +6,7 @@
 #include "split_macro.h"
 #include "skin_module.h"
 #include "compat_guard.h"
+#include "plugin_log.h"
 #include <cmath>
 
 namespace scene_ctrl {
@@ -187,6 +188,9 @@ void tick_main_thread(uint64_t now_ms) {
 
     if (in_match != g_was_in_match) {
         g_was_in_match = in_match;
+        bob_log::logf("match_state=%d pid=%u ui_in_game=%d orig_div=%.2f cur_div=%.2f",
+                      in_match ? 1 : 0, self_pid, ui_in_game ? 1 : 0,
+                      g_status.orig_view_div, g_status.cur_view_div);
         if (!in_match) {
             g_has_smooth_base = false;
             g_prev_joy = {0.0f, 0.0f, 0.0f};
@@ -207,6 +211,7 @@ void tick_main_thread(uint64_t now_ms) {
             if (cam != g_last_cam_ptr) {
                 g_last_cam_ptr = cam;
                 g_has_baseline_cam = false;
+                g_baseline_max_div = 0.0f;
                 g_has_smooth_base = false;
                 g_was_view_active = false;
                 g_last_written_div = -1.0f;
@@ -260,25 +265,25 @@ void tick_main_thread(uint64_t now_ms) {
                         g_status.cur_view_div = cur;
                     }
                 } else {
-                    // 严格对齐实测 iOS 19.6.4 原生缩放曲线（小球 ~1.72，5.3万吨实测 2.11，巨球/16分 ~2.58）
+                    // 严格对齐服务端 AOI 有效同步区（像素实测 10.4 时豆子区占 33.7% 屏高 -> 3.50~4.10 为满屏不丢球黄金区间）
                     float scale = cfg.desktop_view ? cfg.desktop_scale : cfg.view_scale;
                     if (scale < 1.00f) scale = 1.00f;
-                    if (scale > 2.25f) scale = 2.25f;
+                    if (scale > 2.05f) scale = 2.05f;
                     bool user_adjusting = (fabsf(scale - g_last_req_scale) > 0.005f);
                     g_last_req_scale = scale;
 
                     auto tact = skin_mod::get_self_tactical();
 
-                    float raw_base = g_has_smooth_base ? g_smooth_base : 2.05f;
+                    float raw_base = g_has_smooth_base ? g_smooth_base : 1.90f;
                     if (tact.balls > 0) {
-                        // 对数体重 + 分身数量 + 真实集群跨度三合一呼吸（聚紧更清晰，16分铺开自动跟手外扩）
-                        float mass_term   = 0.125f * log10f(1.0f + fmaxf(tact.score, 0.0f));
-                        float split_term  = 0.018f * fminf((float)(tact.balls - 1), 15.0f);
-                        float spread_term = 0.012f * fminf(fmaxf(tact.spread, 0.0f), 32.0f);
-                        raw_base = 1.50f + mass_term + split_term + spread_term;
-                        if (raw_base < 1.68f) raw_base = 1.68f;
-                        if (raw_base > 2.68f) raw_base = 2.68f;
-                    } else if (!g_has_smooth_base && g_has_baseline_cam && g_baseline_div >= 1.4f && g_baseline_div <= 3.0f) {
+                        // 精准对齐 iOS 19.6.4 原生缩放曲线（小球 ~1.65，5.3万吨 ~2.00，巨球/16分 ~2.25）
+                        float mass_term   = 0.095f * log10f(1.0f + fmaxf(tact.score, 0.0f));
+                        float split_term  = 0.012f * fminf((float)(tact.balls - 1), 15.0f);
+                        float spread_term = 0.007f * fminf(fmaxf(tact.spread, 0.0f), 25.0f);
+                        raw_base = 1.48f + mass_term + split_term + spread_term;
+                        if (raw_base < 1.65f) raw_base = 1.65f;
+                        if (raw_base > 2.25f) raw_base = 2.25f;
+                    } else if (!g_has_smooth_base && g_has_baseline_cam && g_baseline_div >= 1.4f && g_baseline_div <= 2.6f) {
                         raw_base = g_baseline_div;
                     }
 
@@ -290,10 +295,10 @@ void tick_main_thread(uint64_t now_ms) {
                         g_smooth_base += (raw_base - g_smooth_base) * alpha_base;
                     }
 
-                    // 实测全图贴边上限 5.75（10.4 时地图占屏高 ~55% -> 10.4*0.55 ≈ 5.72），绝不超出地图边界
-                    constexpr float kFullMapMaxDiv = 5.75f;
+                    // 严格贴合服务端 AOI 同步上限（4.15），彻底杜绝视野拉出同步区导致周边空灰/黑边/看不到球
+                    constexpr float kFullMapMaxDiv = 4.15f;
                     float target = g_smooth_base * scale;
-                    if (target < 1.68f) target = 1.68f;
+                    if (target < 1.65f) target = 1.65f;
                     if (target > kFullMapMaxDiv) target = kFullMapMaxDiv;
                     if (g_off_view_max_div) {
                         float cur_max = 0.0f;
@@ -414,13 +419,6 @@ void tick_main_thread(uint64_t now_ms) {
                     g_prev_joy = dir;
                 }
             } else {
-                // 松手急停强发一包（仅由移动态切到零向量瞬间发 1 次），急停中吐/合球零拖尾
-                float p_len = sqrtf(g_prev_joy.x * g_prev_joy.x + g_prev_joy.y * g_prev_joy.y);
-                if (cfg.joy_boost && g_m_force_move && len <= 0.02f && p_len > 0.15f &&
-                    (now_ms - g_last_force_move_ms >= 35)) {
-                    il2cpp::runtime_invoke(g_m_force_move, core, nullptr);
-                    g_last_force_move_ms = now_ms;
-                }
                 g_prev_joy = {0.0f, 0.0f, 0.0f};
                 g_last_out_joy = {0.0f, 0.0f, 0.0f};
             }

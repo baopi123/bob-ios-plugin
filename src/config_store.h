@@ -5,26 +5,26 @@
 namespace bob_cfg {
 
 struct Settings {
-    // 1. 视野（标杆默认 1.80x，最大 2.40x 严格全图不超边界）
+    // 1. 视野（对齐服务端 AOI 有效同步区，标杆 1.65x~1.80x，最大 2.05x 满屏零空边不丢球）
     bool  view_enabled      = false;
     bool  desktop_view      = false;
     bool  view_smooth       = true;   // 镜头平滑无痕跟手
-    float view_scale        = 1.80f;
-    float desktop_scale     = 2.25f;
+    float view_scale        = 1.65f;
+    float desktop_scale     = 1.95f;
     float name_size         = 1.00f;  // 大视野同步放大球体名字 (1.0~2.5x)
     bool  name_rank         = false;  // 实时排名显示（球名 #1 前缀 + 局内战况排名小卡）
 
-    // 2. 吐球
+    // 2. 吐球（对齐原生 60ms 节流与随机微抖动，兼顾流畅连吐与服务端频控安全）
     bool  spit_enabled      = false;
-    int   spit_rate         = 20;
-    int   spit_ms           = 40;
-    int   spit_jitter_ms    = 3;      // 随机微抖动防服务端周期风控（超越天枢）
+    int   spit_rate         = 18;
+    int   spit_ms           = 55;
+    int   spit_jitter_ms    = 5;      // 随机微抖动避免等周期发包
     bool  spit_tap_burst    = true;   // 吐球球短按点吐 3 发 / 长按连吐
     bool  after_spit        = false;
 
-    // 3. 分身与 7 大花式连招宏
-    int   split4_ms         = 40;
-    int   split16_ms        = 30;
+    // 3. 分身与花式连招宏
+    int   split4_ms         = 45;
+    int   split16_ms        = 40;
     int   active_combo      = 3;      // 快捷宏按钮绑定连招: 3=原地 4=拖尾 5=旋转 6=后仰 7=蛇手 8=三角
     bool  joy_break         = true;
 

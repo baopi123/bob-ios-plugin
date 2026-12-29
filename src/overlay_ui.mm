@@ -6,6 +6,7 @@
 #include "scene_controller.h"
 #include "skin_module.h"
 #include "split_macro.h"
+#include "plugin_log.h"
 #include <cmath>
 #include <mach/mach_time.h>
 
@@ -401,7 +402,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self.panelView addSubview:header];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 280, 22)];
-    title.text = @"Bob iOS Ultra v3.7 Pro (19.6.4+)";
+    title.text = @"Bob iOS Ultra v3.8 Pro (19.6.4+)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:14];
     [header addSubview:title];
@@ -463,7 +464,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
             [self updateFabVisibility:st.in_match];
         }
         if (!self.panelView.hidden) {
-            self.statusBar.text = [NSString stringWithFormat:@"IL:%d Cam:%d(%.2f->%.2f) Spit:%u(%s/%dcd) %@",
+            self.statusBar.text = [NSString stringWithFormat:@"IL:%d Cam:%d(%.2f->%.2f) Spit:%u(%s/Mgr:%d) %@",
                                    st.il2cpp_ready ? 1 : 0,
                                    st.camera_ready ? 1 : 0,
                                    st.orig_view_div,
@@ -474,7 +475,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
                                    st.in_match ? @"[对局]" : @"[大厅]"];
             if (self.diagLabel) {
                 self.diagLabel.text = [NSString stringWithFormat:
-                    @"云端:%s | 伪装版本:%s\nPID:%u | 原Div:%.3f 现Div:%.3f | CD:%d\nIL:%d Cam:%d Core:%d Spit:%d Skin:%d",
+                    @"云端:%s | 伪装版本:%s\nPID:%u | 原Div:%.3f 现Div:%.3f | Mgr:%d\nIL:%d Cam:%d Core:%d Spit:%d Skin:%d",
                     cloud_upd::symbols().version.c_str(),
                     cloud_upd::symbols().spoof_version.c_str(),
                     st.self_pid, st.orig_view_div, st.cur_view_div, st.spit_cd_cnt,
@@ -576,11 +577,11 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     NSInteger tab = self.tabControl.selectedSegmentIndex;
     CGFloat y = 6;
 
-    if (tab == 0) { // 无痕视野（实测校准：3.2=原生1.0x，5.8=标杆1.8x，7.2=全图上限）
+    if (tab == 0) { // 无痕视野（像素实测对齐服务端 AOI 满屏上限 4.15，绝不拉出空灰区/黑边）
         [self addSwitchRow:@"无痕视野开关 (关闭恢复原生)" y:y on:cfg.view_enabled tag:101]; y += 36;
-        [self addSliderRow:[NSString stringWithFormat:@"视野倍率: %.2fx (标杆1.80x · 最大2.25x全图)", cfg.view_scale] y:y min:1.00f max:2.25f val:cfg.view_scale tag:201]; y += 48;
+        [self addSliderRow:[NSString stringWithFormat:@"视野倍率: %.2fx (推荐1.65~1.80x · 最大2.05x)", cfg.view_scale] y:y min:1.00f max:2.05f val:cfg.view_scale tag:201]; y += 48;
 
-        NSArray<NSString *> *presetTitles = @[@"1.30x 轻微", @"1.60x 舒适", @"1.80x 标杆", @"2.25x 全图"];
+        NSArray<NSString *> *presetTitles = @[@"1.25x 轻微", @"1.50x 舒适", @"1.80x 标杆", @"2.05x 满屏"];
         CGFloat bw = 82.0, gap = 8.0;
         for (int i = 0; i < 4; i++) {
             UIButton *pb = [self addActionButton:presetTitles[i]
@@ -591,14 +592,14 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         }
         y += 36;
 
-        [self addSwitchRow:@"一键全图宽视野" y:y on:cfg.desktop_view tag:102]; y += 36;
-        [self addSliderRow:[NSString stringWithFormat:@"全图视野倍率: %.2fx (不超地图)", cfg.desktop_scale] y:y min:1.40f max:2.25f val:cfg.desktop_scale tag:202]; y += 48;
+        [self addSwitchRow:@"一键满屏宽视野 (长按菜单球秒切)" y:y on:cfg.desktop_view tag:102]; y += 36;
+        [self addSliderRow:[NSString stringWithFormat:@"满屏视野倍率: %.2fx (不超AOI无黑边)", cfg.desktop_scale] y:y min:1.30f max:2.05f val:cfg.desktop_scale tag:202]; y += 48;
         [self addSwitchRow:@"视野平滑阻尼 (Smooth Lerp)" y:y on:cfg.view_smooth tag:120]; y += 36;
         [self addSwitchRow:@"球名实时排名显示 (#1 前缀)" y:y on:cfg.name_rank tag:118]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"大视野名字同步放大: %.2fx", cfg.name_size] y:y min:0.80f max:2.50f val:cfg.name_size tag:208]; y += 48;
     } else if (tab == 1) { // 吐球
         [self addSwitchRow:@"持续自动吐球 (实战原生链路)" y:y on:cfg.spit_enabled tag:103]; y += 36;
-        [self addSliderRow:[NSString stringWithFormat:@"吐球间隔: %d ms", cfg.spit_ms] y:y min:12 max:150 val:(float)cfg.spit_ms tag:203]; y += 48;
+        [self addSliderRow:[NSString stringWithFormat:@"吐球间隔: %d ms (推荐 50~65ms)", cfg.spit_ms] y:y min:35 max:150 val:(float)cfg.spit_ms tag:203]; y += 48;
         [self addSliderRow:[NSString stringWithFormat:@"防风控微抖动: ±%d ms (防周期检测)", cfg.spit_jitter_ms] y:y min:0 max:10 val:(float)cfg.spit_jitter_ms tag:209]; y += 48;
         [self addSwitchRow:@"吐球键短按点吐 3 发 (长按连吐)" y:y on:cfg.spit_tap_burst tag:126]; y += 36;
         [self addSwitchRow:@"分身宏后自动接吐球" y:y on:cfg.after_spit tag:104]; y += 36;
@@ -621,7 +622,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         [self addSliderRow:[NSString stringWithFormat:@"急转弯强发包阈值: %.0f°", cfg.joy_force_angle] y:y min:5.0f max:30.0f val:cfg.joy_force_angle tag:210]; y += 48;
         [self addSwitchRow:@"屏幕实时摇杆向量 HUD" y:y on:cfg.joy_hud tag:113]; y += 36;
         [self addSwitchRow:@"推摇杆瞬间打断宏" y:y on:cfg.joy_break tag:106]; y += 36;
-        [self addSliderRow:[NSString stringWithFormat:@"16分/合球间隔: %d ms", cfg.split16_ms] y:y min:15 max:100 val:(float)cfg.split16_ms tag:205]; y += 48;
+        [self addSliderRow:[NSString stringWithFormat:@"16分/合球间隔: %d ms", cfg.split16_ms] y:y min:25 max:100 val:(float)cfg.split16_ms tag:205]; y += 48;
 
         UILabel *cLbl = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 352, 18)];
         cLbl.text = @"连招快捷球绑定 (8大花式 · 运行中再点即停):";
@@ -711,6 +712,9 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         [self addActionButton:@"恢复全部默认" frame:CGRectMake(196, y, 170, 30) bg:[UIColor darkGrayColor] action:@selector(onResetConfig)];
         y += 38;
 
+        [self addActionButton:@"一键导出运行/崩溃日志 (Documents)" frame:CGRectMake(14, y, 352, 30) bg:[UIColor systemIndigoColor] action:@selector(onExportLog)];
+        y += 38;
+
         self.diagLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, y, 352, 62)];
         self.diagLabel.numberOfLines = 0;
         self.diagLabel.textColor = [UIColor lightGrayColor];
@@ -733,7 +737,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     cfg.view_enabled = true; cfg.desktop_view = false; cfg.view_scale = 1.80f; cfg.view_smooth = true;
     cfg.skinless = true; cfg.skinless_in_match = false;
     cfg.joy_boost = false; cfg.joy_curve_mode = 1; cfg.joy_sensitivity = 1.35f; cfg.joy_force_angle = 12.0f;
-    cfg.spit_ms = 35; cfg.spit_jitter_ms = 3; cfg.show_fab_spit = true; cfg.show_fab_split16 = true; cfg.show_fab_combo = true;
+    cfg.spit_ms = 55; cfg.spit_jitter_ms = 5; cfg.show_fab_spit = true; cfg.show_fab_split16 = true; cfg.show_fab_combo = true;
     bob_cfg::save();
     [self updateFabVisibility:scene_ctrl::get_status().in_match];
     [self triggerHaptic:UIImpactFeedbackStyleMedium];
@@ -792,7 +796,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 }
 
 - (void)onFovPreset:(UIButton *)btn {
-    static const float kPresets[4] = { 1.30f, 1.60f, 1.80f, 2.25f };
+    static const float kPresets[4] = { 1.25f, 1.50f, 1.80f, 2.05f };
     NSInteger idx = btn.tag - 400;
     if (idx < 0 || idx > 3) return;
     auto &cfg = bob_cfg::get();
@@ -1217,6 +1221,24 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 
 - (void)onBurstSpit5  { scene_ctrl::fire_spit_burst(5); }
 
+- (void)onExportLog {
+    NSString *path = bob_log_path_ns();
+    if (!path.length || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        bob_log::logf("manual log export snapshot");
+    }
+    NSURL *fileURL = [NSURL fileURLWithPath:path];
+    if (!fileURL || !self.overlayWindow.rootViewController) {
+        [self showToast:@"日志路径未就绪"];
+        return;
+    }
+    UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[fileURL] applicationActivities:nil];
+    if (avc.popoverPresentationController) {
+        avc.popoverPresentationController.sourceView = self.panelView;
+        avc.popoverPresentationController.sourceRect = CGRectMake(self.panelView.bounds.size.width * 0.5, self.panelView.bounds.size.height * 0.5, 1, 1);
+    }
+    [self.overlayWindow.rootViewController presentViewController:avc animated:YES completion:nil];
+}
+
 - (void)onResetFabLayout {
     auto &cfg = bob_cfg::get();
     cfg.fab_scale = 1.00f;
@@ -1354,6 +1376,8 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 
 __attribute__((constructor))
 static void bob_plugin_entry(void) {
+    bob_log::install_crash_handlers();
+    bob_log::logf("bob_plugin v3.8 Pro loaded | log=%s", bob_log::log_path());
     compat_guard::install_sdk_guards();
     bob_cfg::load();
     cloud_upd::load_cached();

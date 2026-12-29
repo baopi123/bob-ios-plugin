@@ -387,18 +387,32 @@ void* get_singleton(Class* klass) {
     return is_valid_ptr(inst) ? inst : nullptr;
 }
 
+static bool is_pointer_sized_field(FieldInfo* f) {
+    if (!f || !p_field_get_type || !p_type_get_type) return false;
+    const void* ft = p_field_get_type(f);
+    if (!is_valid_ptr(ft)) return false;
+    int t = p_type_get_type(ft);
+    // IL2CPP_TYPE_I(0x18)=IntPtr, U(0x19)=UIntPtr, PTR(0x0f), CLASS(0x12), OBJECT(0x1c), I8(0x0a), U8(0x0b)
+    return (t == 0x18 || t == 0x19 || t == 0x0f || t == 0x12 || t == 0x1c || t == 0x0a || t == 0x0b);
+}
+
 void* find_member_object_by_class(void* obj, Class* target_cls) {
-    if (!g_ready || !is_valid_ptr(obj) || !target_cls || !p_class_get_fields || !p_object_get_class) return nullptr;
+    if (!g_ready || !is_readable_mem(obj, 16) || !target_cls || !p_class_get_fields || !p_object_get_class) return nullptr;
     Class* cur = p_object_get_class(obj);
     for (int depth = 0; depth < 6 && cur; ++depth) {
         void* iter = nullptr;
         while (FieldInfo* f = p_class_get_fields(cur, &iter)) {
+            if (!is_pointer_sized_field(f)) continue;
             void* val = nullptr;
             if (field_is_static(f)) {
-                get_static_field_value(f, &val);
+                uint8_t sbuf[256] = {0};
+                get_static_field_value(f, sbuf);
+                memcpy(&val, sbuf, sizeof(val));
             } else {
                 size_t off = get_field_offset(f);
-                if (off > 0 && off < 0x2000) read_field(obj, off, val);
+                if (off > 0 && off < 0x2000 && is_readable_mem(reinterpret_cast<const uint8_t*>(obj) + off, 8)) {
+                    read_field(obj, off, val);
+                }
             }
             if (is_readable_mem(val, 16)) {
                 void* klass_ptr = *reinterpret_cast<void**>(val);
@@ -413,15 +427,6 @@ void* find_member_object_by_class(void* obj, Class* target_cls) {
         cur = class_get_parent(cur);
     }
     return nullptr;
-}
-
-static bool is_pointer_sized_field(FieldInfo* f) {
-    if (!f || !p_field_get_type || !p_type_get_type) return false;
-    const void* ft = p_field_get_type(f);
-    if (!is_valid_ptr(ft)) return false;
-    int t = p_type_get_type(ft);
-    // IL2CPP_TYPE_I(0x18)=IntPtr, U(0x19)=UIntPtr, PTR(0x0f), CLASS(0x12), OBJECT(0x1c), I8(0x0a), U8(0x0b)
-    return (t == 0x18 || t == 0x19 || t == 0x0f || t == 0x12 || t == 0x1c || t == 0x0a || t == 0x0b);
 }
 
 void* find_native_ptr_field(void* obj, bool (*predicate)(void*)) {
@@ -463,6 +468,28 @@ void* find_static_native_ptr_field(Class* klass, bool (*predicate)(void*)) {
             void* p0 = nullptr;
             memcpy(&p0, sbuf, sizeof(p0));
             if (is_valid_ptr(p0) && predicate(p0)) return p0;
+        }
+        cur = class_get_parent(cur);
+    }
+    return nullptr;
+}
+
+void* find_native_ptr_via_static_objects(Class* klass, bool (*predicate)(void*)) {
+    if (!g_ready || !klass || !predicate || !p_class_get_fields || !p_object_get_class) return nullptr;
+    Class* cur = klass;
+    for (int depth = 0; depth < 4 && cur; ++depth) {
+        void* iter = nullptr;
+        while (FieldInfo* f = p_class_get_fields(cur, &iter)) {
+            if (!field_is_static(f) || !is_pointer_sized_field(f)) continue;
+            uint8_t sbuf[256] = {0};
+            get_static_field_value(f, sbuf);
+            void* obj = nullptr;
+            memcpy(&obj, sbuf, sizeof(obj));
+            if (!is_readable_mem(obj, 16)) continue;
+            if (predicate(obj)) return obj;
+            void* kptr = *reinterpret_cast<void**>(obj);
+            if (!is_readable_mem(kptr, 16)) continue;
+            if (void* hit = find_native_ptr_field(obj, predicate)) return hit;
         }
         cur = class_get_parent(cur);
     }
