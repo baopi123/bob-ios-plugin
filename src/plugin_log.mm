@@ -30,6 +30,8 @@ NSString* bob_log_path_ns(void) {
     return s_path;
 }
 
+static void bob_log_schedule_upload(void);
+
 static void write_log_line(const char* utf8) {
     if (!utf8 || !utf8[0]) return;
 
@@ -69,6 +71,7 @@ static void write_log_line(const char* utf8) {
             (void)fflush(fp);
             (void)fsync(fileno(fp));
             (void)fclose(fp);
+            bob_log_schedule_upload();   // 每写一行 → 异步触发上传（2s 节流）
         }
     };
 
@@ -130,6 +133,15 @@ static void bob_log_upload_once(void) {
             (void)data; (void)resp; (void)err;
         }];
     [t resume];
+}
+
+// 写日志后立即触发一次上传（节流 2s；后台队列，绝不阻塞写日志的线程）
+static void bob_log_schedule_upload(void) {
+    static time_t s_last_fire = 0;
+    time_t now = time(NULL);
+    if (now - s_last_fire < 2) return;
+    s_last_fire = now;
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ bob_log_upload_once(); });
 }
 
 static void bob_log_start_uploader(void) {
