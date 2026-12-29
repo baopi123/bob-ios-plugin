@@ -37,6 +37,11 @@ static NSString* g_orig_bundle_id = @"com.juzi.balls";
 static NSString* g_spoof_version  = @"19.7.6";
 static BOOL      g_block_update   = YES;
 
+// 安全版开关：下面三项风险最高（写代码页 / 全局重绑 runtime 函数 / 改 getifaddrs 内存），先关掉定位闪退
+#define ENABLE_EXPORT_PATCH   0   // _IsJailBroken/_IsPirated inline patch (vm_protect+写 __TEXT)
+#define ENABLE_IMP_HOOK       0   // class_getMethodImplementation 全局 rebind
+#define ENABLE_IFADDRS_HOOK   0   // getifaddrs utun -> lo0 原地改名
+
 static IMP g_orig_bundleIdentifier = nullptr;
 static IMP g_orig_infoDictionary   = nullptr;
 static IMP g_orig_objectForInfoKey = nullptr;
@@ -549,7 +554,9 @@ void install_l1_env_guards() {
         orig_dlopen = (void* (*)(const char*, int))dlsym(RTLD_DEFAULT, "dlopen");
         orig_getifaddrs = (int (*)(struct ifaddrs**))dlsym(RTLD_DEFAULT, "getifaddrs");
         orig_copyProxySettings = (CFDictionaryRef (*)(void))dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
+#if ENABLE_IMP_HOOK
         orig_class_getMethodImplementation = (IMP (*)(Class, SEL))dlsym(RTLD_DEFAULT, "class_getMethodImplementation");
+#endif
 
         struct rebinding rebinds[] = {
             {"dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count},
@@ -575,9 +582,13 @@ void install_l1_env_guards() {
             {"statfs", (void*)hooked_statfs, (void**)&orig_statfs},
             {"readdir", (void*)hooked_readdir, (void**)&orig_readdir},
             {"dlopen", (void*)hooked_dlopen, (void**)&orig_dlopen},
+#if ENABLE_IFADDRS_HOOK
             {"getifaddrs", (void*)hooked_getifaddrs, (void**)&orig_getifaddrs},
+#endif
             {"CFNetworkCopySystemProxySettings", (void*)hooked_copyProxySettings, (void**)&orig_copyProxySettings},
+#if ENABLE_IMP_HOOK
             {"class_getMethodImplementation", (void*)hooked_class_getMethodImplementation, (void**)&orig_class_getMethodImplementation},
+#endif
         };
         rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
         _dyld_register_func_for_add_image(on_dyld_image_added);
@@ -719,8 +730,10 @@ void install_sdk_guards() {
         swizzle_inst_method("AntiCheatResult", "code", (IMP)hooked_ac_code);
         swizzle_inst_method("AntiCheatResult", "codeStr", (IMP)hooked_ac_codeStr);
         swizzle_inst_method("SmAppCollector", "getExecuteFilePath", (IMP)hooked_sm_exec_path, &g_orig_sm_exec_path);
+#if ENABLE_EXPORT_PATCH
         patch_ret_zero_export("_IsJailBroken");
         patch_ret_zero_export("_IsPirated");
+#endif
 
         // 2. 腾讯图灵盾 turing_3D6MXIYgOZGQcADBC
         swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "isBeingDebugged", (IMP)hooked_ret_NO);
