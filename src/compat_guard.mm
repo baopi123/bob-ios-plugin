@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <CommonCrypto/CommonCrypto.h>
@@ -824,6 +825,8 @@ static void swizzle_both(const char* clsName, const char* selName, IMP newImp) {
     }
 }
 
+static volatile bool g_sdk_guards_done = false;
+
 void install_sdk_guards() {
     install_l1_env_guards();
 
@@ -883,6 +886,7 @@ void install_sdk_guards() {
 #endif
 
         bob_log::logf("[AC-BYPASS] SDK guards installed (ntes/turing/umeng/extra)");
+        g_sdk_guards_done = true;
     });
 }
 
@@ -926,6 +930,22 @@ void install_guards(const char* orig_bundle_id) {
 #endif
 
         install_sdk_guards();
+
+        // 2026-12-30 晚：安全 SDK 启动早期就完成环境采集（图灵盾 +0.7~1.8s 出 ticket，易盾 +11~14s init 回调），
+        // 而 SDK guards 原来要等 scene_controller 第一 tick（+12s，和易盾 init 同秒）才装上 → 太晚。
+        // 2ms 轮询：UnityFramework 的 ObjC 类一可查（objc_getClass 非 nil）就立刻 install_sdk_guards。
+        static dispatch_source_t s_poll = nullptr;
+        if (!s_poll) {
+            dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
+            s_poll = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+            dispatch_source_set_timer(s_poll, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC),
+                                      2 * NSEC_PER_MSEC, 1 * NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(s_poll, ^{
+                if (g_sdk_guards_done) { dispatch_source_cancel(s_poll); return; }
+                install_sdk_guards();
+            });
+            dispatch_resume(s_poll);
+        }
     });
 }
 
