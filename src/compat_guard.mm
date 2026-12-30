@@ -34,7 +34,7 @@
 #include "plugin_log.h"
 
 static NSString* g_orig_bundle_id = @"com.juzi.balls";
-static NSString* g_spoof_version  = @"19.7.6";
+static NSString* g_spoof_version  = @"19.7.7";
 static BOOL      g_block_update   = YES;
 
 // 诊断 probe（限 400 条）：定位入局卡死前最后调到的 hook
@@ -646,28 +646,34 @@ void install_l1_env_guards() {
 // ============================================================================
 // L2: SDK 字段钳制 + MD5 基线对齐（不依赖 UnityFramework 才能挂 L1，分步就绪）
 // ============================================================================
-static void hooked_ntes_setupTimer(id self, SEL _cmd, id timer, id block) { ac_probe_log("NTES setupTimer"); }
-static void hooked_ntes_registerTouch(id self, SEL _cmd, id event, id sceneId) {}
+// ---- NTES（易盾）SDK 内部钩子：只观测，原实现必须调用 ----
+// 依据 2026-12-30 ac_bypass 日志：12:56:35 token code:0 → 20s 后 12:56:55
+// OnErrorMsg: 892_25_0___892（服务端对 ydtk=易盾 token 的异步风控）。
+// 旧实现把 setupTimer / registerTouch 吞掉、ioctl 返回按 root/jail/cheat 关键字改写、
+// AntiCheatResult.codeStr 硬返回 nil —— 改动了易盾 SDK 自身状态与 token 字段，
+// 与“模拟器自产 token 过不了 892”同一类问题。修复：透传原实现，只留 probe 日志。
+static IMP g_orig_ntes_setupTimer = nullptr;
+static void hooked_ntes_setupTimer(id self, SEL _cmd, id timer, id block) {
+    ac_probe_log("NTES setupTimer");
+    if (g_orig_ntes_setupTimer)
+        ((void (*)(id, SEL, id, id))g_orig_ntes_setupTimer)(self, _cmd, timer, block);
+}
+static IMP g_orig_ntes_registerTouch = nullptr;
+static void hooked_ntes_registerTouch(id self, SEL _cmd, id event, id sceneId) {
+    if (g_orig_ntes_registerTouch)
+        ((void (*)(id, SEL, id, id))g_orig_ntes_registerTouch)(self, _cmd, event, sceneId);
+}
 static void hooked_ntes_showCaptcha(id self, SEL _cmd, id view, id config, void (^onSuccess)(id), id onError, id onClose) {
     ac_probe_log("NTES showCaptcha");
     if (onSuccess) onSuccess(nil);
 }
 static IMP g_orig_ntes_ioctl = nullptr;
 static id hooked_ntes_ioctl(id self, SEL _cmd, int cmd, id data) {
-    bob_log::logf("[AC-BYPASS] NTES ioctl cmd=%d", cmd);
-    // 拦截易盾 Cmd_IsRootDevice (1) 或越狱/篡改查询，其余正常查询透传
-    if (cmd == 1) return @"0";
-    if (g_orig_ntes_ioctl) {
-        id res = ((id (*)(id, SEL, int, id))g_orig_ntes_ioctl)(self, _cmd, cmd, data);
-        if ([res isKindOfClass:[NSString class]]) {
-            NSString* s = (NSString*)res;
-            if ([s containsString:@"root"] || [s containsString:@"jail"] || [s containsString:@"cheat"]) {
-                return @"0";
-            }
-        }
-        return res;
-    }
-    return @"0";
+    if (!g_orig_ntes_ioctl) return @"0";
+    id res = ((id (*)(id, SEL, int, id))g_orig_ntes_ioctl)(self, _cmd, cmd, data);
+    bob_log::logf("[AC-BYPASS] NTES ioctl cmd=%d -> %s", cmd,
+                  res ? [[res description] UTF8String] : "(nil)");
+    return res;   // 原样透传，不再按 root/jail/cheat 关键字改写（cmd==1 特判已撤）
 }
 
 // C 导出检测函数（UnityFramework 给 C# 的 DllImport）：__IsJailBroken / __IsPirated
@@ -713,8 +719,27 @@ static NSArray* hooked_ret_empty_arr(id self, SEL _cmd) {
     ac_probe_log("empty_arr %s", sel_getName(_cmd));
     return @[];
 }
-static short hooked_ac_code(id self, SEL _cmd) { return 0; }
-static NSString* hooked_ac_codeStr(id self, SEL _cmd) { return nil; }
+static IMP g_orig_ac_code = nullptr;
+static IMP g_orig_ac_codeStr = nullptr;
+static IMP g_orig_ac_token = nullptr;
+// 不再伪造 0 / nil：原样返回 SDK 的 code / codeStr（仍打日志），
+// 另把 token 的取值也接一层只读探针，验证 token 是否非空、长度多少。
+static short hooked_ac_code(id self, SEL _cmd) {
+    short v = g_orig_ac_code ? ((short (*)(id, SEL))g_orig_ac_code)(self, _cmd) : 0;
+    if (v != 0) bob_log::logf("[AC-BYPASS] AntiCheatResult.code=%d (orig)", (int)v);
+    return v;
+}
+static NSString* hooked_ac_codeStr(id self, SEL _cmd) {
+    NSString* s = g_orig_ac_codeStr ? ((NSString* (*)(id, SEL))g_orig_ac_codeStr)(self, _cmd) : nil;
+    bob_log::logf("[AC-BYPASS] AntiCheatResult.codeStr=%s", s ? [s UTF8String] : "(nil)");
+    return s;
+}
+static NSString* hooked_ac_token(id self, SEL _cmd) {
+    NSString* t = g_orig_ac_token ? ((NSString* (*)(id, SEL))g_orig_ac_token)(self, _cmd) : nil;
+    bob_log::logf("[AC-BYPASS] AntiCheatResult.token len=%lu %s",
+                  t ? (unsigned long)t.length : 0UL, t ? "non-nil" : "NIL");
+    return t;
+}
 
 static IMP g_orig_turing_loadedImages = nullptr;
 static NSArray* hooked_turing_loadedImages(id self, SEL _cmd) {
@@ -782,12 +807,13 @@ void install_sdk_guards() {
     }
     dispatch_once(&sdkOnce, ^{
         // 1. 网易易盾 NTESRiskUniPerception + AntiCheatResult
-        swizzle_inst_method("NTESRiskUniPerception", "setupTimer:andTimerBlock:", (IMP)hooked_ntes_setupTimer);
-        swizzle_inst_method("NTESRiskUniPerception", "registerTouchEvent:andSceneId:", (IMP)hooked_ntes_registerTouch);
+        swizzle_inst_method("NTESRiskUniPerception", "setupTimer:andTimerBlock:", (IMP)hooked_ntes_setupTimer, &g_orig_ntes_setupTimer);
+        swizzle_inst_method("NTESRiskUniPerception", "registerTouchEvent:andSceneId:", (IMP)hooked_ntes_registerTouch, &g_orig_ntes_registerTouch);
         swizzle_inst_method("NTESRiskUniPerception", "ioctl:withData:", (IMP)hooked_ntes_ioctl, &g_orig_ntes_ioctl);
         swizzle_inst_method("NTESRiskUniPerception", "showCaptcha:config:onSuccessBlock:onErrorBlock:onCloseBlock:", (IMP)hooked_ntes_showCaptcha);
-        swizzle_inst_method("AntiCheatResult", "code", (IMP)hooked_ac_code);
-        swizzle_inst_method("AntiCheatResult", "codeStr", (IMP)hooked_ac_codeStr);
+        swizzle_inst_method("AntiCheatResult", "code", (IMP)hooked_ac_code, &g_orig_ac_code);
+        swizzle_inst_method("AntiCheatResult", "codeStr", (IMP)hooked_ac_codeStr, &g_orig_ac_codeStr);
+        swizzle_inst_method("AntiCheatResult", "token", (IMP)hooked_ac_token, &g_orig_ac_token);
 #if ADD_ON_SHUMEI
         swizzle_inst_method("SmAppCollector", "getExecuteFilePath", (IMP)hooked_sm_exec_path, &g_orig_sm_exec_path);
 #endif
