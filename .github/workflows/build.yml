@@ -41,13 +41,6 @@ jobs:
             -o build/libbob_plugin.dylib
           file build/libbob_plugin.dylib
 
-      - name: Upload dylib artifact
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: libbob_plugin-arm64
-          path: build/libbob_plugin.dylib
-
       - name: Download base decrypted IPA from Release base-ipa
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
