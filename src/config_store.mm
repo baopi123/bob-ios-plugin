@@ -99,20 +99,20 @@ void load() {
     }
     fclose(fp);
 
-    // 自动迁移旧版配置（收紧视野到有效 AOI 区间 1.00~1.60x，放宽吐球下限到 20ms）
-    if (cfg_schema < 39) {
+    // 自动迁移旧版配置（放宽视野 1.00~2.50x 与吐球间隔 12~150ms，便于明显分辨）
+    if (cfg_schema < 40) {
         g_settings.desktop_view = false;
-        if (g_settings.view_scale > 1.60f || g_settings.view_scale < 1.00f) g_settings.view_scale = 1.40f;
-        if (g_settings.desktop_scale > 1.60f || g_settings.desktop_scale < 1.20f) g_settings.desktop_scale = 1.55f;
-        if (g_settings.spit_ms < 20) g_settings.spit_ms = 38;
-        if (g_settings.spit_jitter_ms < 0) g_settings.spit_jitter_ms = 4;
+        if (g_settings.view_scale > 2.50f || g_settings.view_scale < 1.00f) g_settings.view_scale = 1.65f;
+        if (g_settings.desktop_scale > 2.50f || g_settings.desktop_scale < 1.20f) g_settings.desktop_scale = 2.00f;
+        if (g_settings.spit_ms < 12 || g_settings.spit_ms > 150) g_settings.spit_ms = 25;
+        if (g_settings.spit_jitter_ms < 0) g_settings.spit_jitter_ms = 3;
         if (g_settings.split16_ms < 25) g_settings.split16_ms = 40;
         if (g_settings.joy_force_angle < 5.0f) g_settings.joy_force_angle = 12.0f;
         save();
     } else {
-        if (g_settings.view_scale > 1.60f) g_settings.view_scale = 1.60f;
-        if (g_settings.desktop_scale > 1.60f) g_settings.desktop_scale = 1.60f;
-        if (g_settings.spit_ms < 20) g_settings.spit_ms = 20;
+        if (g_settings.view_scale > 2.50f) g_settings.view_scale = 2.50f;
+        if (g_settings.desktop_scale > 2.50f) g_settings.desktop_scale = 2.50f;
+        if (g_settings.spit_ms < 12) g_settings.spit_ms = 12;
         if (g_settings.split16_ms < 25) g_settings.split16_ms = 25;
     }
 }
@@ -120,7 +120,7 @@ void load() {
 void save() {
     FILE* fp = fopen(config_path().UTF8String, "w");
     if (!fp) return;
-    fprintf(fp, "cfg_schema=39\n");
+    fprintf(fp, "cfg_schema=40\n");
     fprintf(fp, "view_enabled=%d\n",      g_settings.view_enabled ? 1 : 0);
     fprintf(fp, "desktop_view=%d\n",      g_settings.desktop_view ? 1 : 0);
     fprintf(fp, "view_smooth=%d\n",       g_settings.view_smooth ? 1 : 0);

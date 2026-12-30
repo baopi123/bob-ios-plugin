@@ -590,11 +590,11 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     NSInteger tab = self.tabControl.selectedSegmentIndex;
     CGFloat y = 6;
 
-    if (tab == 0) { // 无痕视野（限制在服务端 AOI 有效同步区 divisor<=3.15，避免外圈看不到球）
+    if (tab == 0) { // 无痕视野（1.00x~2.50x 可调，divisor 上限 4.80）
         [self addSwitchRow:@"无痕视野开关 (关闭恢复原生)" y:y on:cfg.view_enabled tag:101]; y += 36;
-        [self addSliderRow:[NSString stringWithFormat:@"视野倍率: %.2fx (推荐1.30~1.45x · 最大1.60x)", cfg.view_scale] y:y min:1.00f max:1.60f val:cfg.view_scale tag:201]; y += 48;
+        [self addSliderRow:[NSString stringWithFormat:@"视野倍率: %.2fx (1.00~2.50x)", cfg.view_scale] y:y min:1.00f max:2.50f val:cfg.view_scale tag:201]; y += 48;
 
-        NSArray<NSString *> *presetTitles = @[@"1.15x 轻微", @"1.30x 舒适", @"1.45x 标杆", @"1.60x 极限"];
+        NSArray<NSString *> *presetTitles = @[@"1.35x 舒适", @"1.65x 宽阔", @"2.00x 广角", @"2.40x 极限"];
         CGFloat bw = 82.0, gap = 8.0;
         for (int i = 0; i < 4; i++) {
             UIButton *pb = [self addActionButton:presetTitles[i]
@@ -606,13 +606,13 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
         y += 36;
 
         [self addSwitchRow:@"一键满屏宽视野 (长按菜单球秒切)" y:y on:cfg.desktop_view tag:102]; y += 36;
-        [self addSliderRow:[NSString stringWithFormat:@"满屏视野倍率: %.2fx (不超AOI)", cfg.desktop_scale] y:y min:1.20f max:1.60f val:cfg.desktop_scale tag:202]; y += 48;
+        [self addSliderRow:[NSString stringWithFormat:@"满屏视野倍率: %.2fx (1.20~2.50x)", cfg.desktop_scale] y:y min:1.20f max:2.50f val:cfg.desktop_scale tag:202]; y += 48;
         [self addSwitchRow:@"视野平滑阻尼 (Smooth Lerp)" y:y on:cfg.view_smooth tag:120]; y += 36;
         [self addSwitchRow:@"球名实时排名显示 (#1 前缀)" y:y on:cfg.name_rank tag:118]; y += 36;
         [self addSliderRow:[NSString stringWithFormat:@"大视野名字同步放大: %.2fx", cfg.name_size] y:y min:0.80f max:2.50f val:cfg.name_size tag:208]; y += 48;
     } else if (tab == 1) { // 吐球
         [self addSwitchRow:@"持续自动吐球 (按间隔脉冲触发)" y:y on:cfg.spit_enabled tag:103]; y += 36;
-        [self addSliderRow:[NSString stringWithFormat:@"吐球间隔: %d ms (越小越快 · 20~150ms)", cfg.spit_ms] y:y min:20 max:150 val:(float)cfg.spit_ms tag:203]; y += 48;
+        [self addSliderRow:[NSString stringWithFormat:@"吐球间隔: %d ms (越小越快 · 12~150ms)", cfg.spit_ms] y:y min:12 max:150 val:(float)cfg.spit_ms tag:203]; y += 48;
         [self addSliderRow:[NSString stringWithFormat:@"防风控微抖动: ±%d ms (防周期检测)", cfg.spit_jitter_ms] y:y min:0 max:10 val:(float)cfg.spit_jitter_ms tag:209]; y += 48;
         [self addSwitchRow:@"吐球键短按点吐 3 发 (长按连吐)" y:y on:cfg.spit_tap_burst tag:126]; y += 36;
         [self addSwitchRow:@"分身宏后自动接吐球" y:y on:cfg.after_spit tag:104]; y += 36;
@@ -809,7 +809,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 }
 
 - (void)onFovPreset:(UIButton *)btn {
-    static const float kPresets[4] = { 1.15f, 1.30f, 1.45f, 1.60f };
+    static const float kPresets[4] = { 1.35f, 1.65f, 2.00f, 2.40f };
     NSInteger idx = btn.tag - 400;
     if (idx < 0 || idx > 3) return;
     auto &cfg = bob_cfg::get();
@@ -1172,7 +1172,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
                 UISwitch *sw = (UISwitch *)[self.contentScroll viewWithTag:101];
                 if ([sw isKindOfClass:[UISwitch class]]) sw.on = YES;
             }
-            lbl.text = [NSString stringWithFormat:@"视野倍率: %.2fx (推荐1.30~1.45x · 最大1.60x)", sl.value];
+            lbl.text = [NSString stringWithFormat:@"视野倍率: %.2fx (1.00~2.50x)", sl.value];
             break;
         case 202:
             cfg.desktop_scale = sl.value;
@@ -1181,9 +1181,9 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
                 UISwitch *sw = (UISwitch *)[self.contentScroll viewWithTag:102];
                 if ([sw isKindOfClass:[UISwitch class]]) sw.on = YES;
             }
-            lbl.text = [NSString stringWithFormat:@"满屏视野倍率: %.2fx (不超AOI)", sl.value];
+            lbl.text = [NSString stringWithFormat:@"满屏视野倍率: %.2fx (1.20~2.50x)", sl.value];
             break;
-        case 203: cfg.spit_ms = (int)sl.value; lbl.text = [NSString stringWithFormat:@"吐球间隔: %d ms (越小越快 · 20~150ms)", cfg.spit_ms]; break;
+        case 203: cfg.spit_ms = (int)sl.value; lbl.text = [NSString stringWithFormat:@"吐球间隔: %d ms (越小越快 · 12~150ms)", cfg.spit_ms]; break;
         case 204: cfg.joy_sensitivity = sl.value; lbl.text = [NSString stringWithFormat:@"摇杆灵敏度: %.2fx", sl.value]; break;
         case 205: cfg.split16_ms = (int)sl.value; lbl.text = [NSString stringWithFormat:@"16分/合球间隔: %d ms", cfg.split16_ms]; break;
         case 206: cfg.time_scale = sl.value; lbl.text = [NSString stringWithFormat:@"时间流速: %.2fx", sl.value]; break;
