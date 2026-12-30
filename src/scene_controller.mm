@@ -264,7 +264,11 @@ void tick_main_thread(uint64_t now_ms) {
                     g_status.orig_view_div = cur;
                 }
 
-                if (!active) {
+                // 仅在正常对局相机区间 (0.8..6.0) 内接管视野，避开开局/大厅 8.00 过渡镜头
+                if (cur <= 0.8f || cur >= 6.0f) {
+                    g_smooth_div = cur;
+                    g_status.cur_view_div = cur;
+                } else if (!active) {
                     if (g_was_view_active) {
                         // 即便开局前就已开视野（未采到 baseline），关闭时也平滑还原到原生推算基准
                         float restore_div = (g_has_baseline_cam && g_baseline_div > 0.5f)
@@ -292,10 +296,10 @@ void tick_main_thread(uint64_t now_ms) {
                         g_status.cur_view_div = cur;
                     }
                 } else {
-                    // 严格对齐服务端 AOI 有效同步区（像素实测 10.4 时豆子区占 33.7% 屏高 -> 3.50~4.10 为满屏不丢球黄金区间）
+                    // 严格限制在服务端 AOI 有效同步区内（上限 3.15），防止拉过头导致外圈看不到球
                     float scale = cfg.desktop_view ? cfg.desktop_scale : cfg.view_scale;
                     if (scale < 1.00f) scale = 1.00f;
-                    if (scale > 2.05f) scale = 2.05f;
+                    if (scale > 1.60f) scale = 1.60f;
                     bool user_adjusting = (fabsf(scale - g_last_req_scale) > 0.005f);
                     g_last_req_scale = scale;
 
@@ -303,7 +307,7 @@ void tick_main_thread(uint64_t now_ms) {
 
                     float raw_base = g_has_smooth_base ? g_smooth_base : 1.90f;
                     if (tact.balls > 0) {
-                        // 精准对齐 iOS 19.6.4 原生缩放曲线（小球 ~1.65，5.3万吨 ~2.00，巨球/16分 ~2.25）
+                        // 对齐原生缩放曲线（小球 ~1.65，中球 ~2.00，巨球 ~2.25）
                         float mass_term   = 0.095f * log10f(1.0f + fmaxf(tact.score, 0.0f));
                         float split_term  = 0.012f * fminf((float)(tact.balls - 1), 15.0f);
                         float spread_term = 0.007f * fminf(fmaxf(tact.spread, 0.0f), 25.0f);
@@ -322,8 +326,7 @@ void tick_main_thread(uint64_t now_ms) {
                         g_smooth_base += (raw_base - g_smooth_base) * alpha_base;
                     }
 
-                    // 严格贴合服务端 AOI 同步上限（4.15），彻底杜绝视野拉出同步区导致周边空灰/黑边/看不到球
-                    constexpr float kFullMapMaxDiv = 4.15f;
+                    constexpr float kFullMapMaxDiv = 3.15f;
                     float target = g_smooth_base * scale;
                     if (target < 1.65f) target = 1.65f;
                     if (target > kFullMapMaxDiv) target = kFullMapMaxDiv;
@@ -333,11 +336,10 @@ void tick_main_thread(uint64_t now_ms) {
                             il2cpp::write_field<float>(cam, g_off_view_max_div, target * 1.08f);
                         }
                     }
-                    if (!g_was_view_active && cur > 0.8f && cur < 8.0f) {
+                    if (!g_was_view_active && cur > 0.8f && cur < 6.0f) {
                         g_smooth_div = cur;
                     }
-                    if (cfg.view_smooth && g_smooth_div > 0.8f && g_smooth_div < 8.0f) {
-                        // 手动拖滑块/秒切全图时加快响应(k=14)，对局内随体积呼吸保持柔和跟手(k=7)
+                    if (cfg.view_smooth && g_smooth_div > 0.8f && g_smooth_div < 6.0f) {
                         float k_speed = user_adjusting ? 14.0f : 7.0f;
                         float alpha_div = 1.0f - expf(-k_speed * dt);
                         g_smooth_div += (target - g_smooth_div) * alpha_div;

@@ -10,6 +10,11 @@ namespace bob_log {
 
 const char* log_path();
 void install_crash_handlers();
+void install_full_capture();
+void flush_sync();
+void dump_ui_snapshot();
+void dump_image_table();
+void dump_open_fds();
 void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 } // namespace bob_log

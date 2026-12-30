@@ -1,12 +1,22 @@
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #include "plugin_log.h"
+#include <arpa/inet.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <string>
 #include <string.h>
+#include <sys/param.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -32,19 +42,32 @@ NSString* bob_log_path_ns(void) {
 
 static void bob_log_schedule_upload(void);
 
-static void write_log_line(const char* utf8) {
-    if (!utf8 || !utf8[0]) return;
+static const char kLogQKey = 0;
 
-    NSLog(@"[BOB-LOG] %s", utf8);
-
+static dispatch_queue_t bob_log_queue(void) {
     static dispatch_queue_t s_log_q = nil;
-    static const char kLogQKey = 0;
     static dispatch_once_t q_once;
     dispatch_once(&q_once, ^{
         s_log_q = dispatch_queue_create("com.bob.plugin.log", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(s_log_q, &kLogQKey, (void*)&kLogQKey, NULL);
     });
+    return s_log_q;
+}
 
+static void write_log_line(const char* utf8, bool mirror_nslog = true) {
+    if (!utf8 || !utf8[0]) return;
+
+    std::string copy(utf8);
+    while (!copy.empty() && (copy.back() == '\n' || copy.back() == '\r')) {
+        copy.pop_back();
+    }
+    if (copy.empty()) return;
+
+    if (mirror_nslog) {
+        NSLog(@"[BOB-LOG] %s", copy.c_str());
+    }
+
+    dispatch_queue_t q = bob_log_queue();
     void (^writeBlock)(void) = ^{
         @autoreleasepool {
             NSString* path = bob_log_path_ns();
@@ -52,7 +75,7 @@ static void write_log_line(const char* utf8) {
             if (!cpath) return;
 
             struct stat st;
-            if (stat(cpath, &st) == 0 && st.st_size > (2 * 1024 * 1024)) {
+            if (stat(cpath, &st) == 0 && st.st_size > (10 * 1024 * 1024)) {
                 NSString* rot = [path stringByAppendingString:@".1"];
                 const char* crot = rot.fileSystemRepresentation;
                 if (crot) (void)rename(cpath, crot);
@@ -67,18 +90,17 @@ static void write_log_line(const char* utf8) {
             if (localtime_r(&now, &lt) != NULL) {
                 strftime(ts, sizeof(ts), "%H:%M:%S", &lt);
             }
-            (void)fprintf(fp, "%s [BOB-LOG] %s\n", ts, utf8);
+            (void)fprintf(fp, "%s [BOB-LOG] %s\n", ts, copy.c_str());
             (void)fflush(fp);
-            (void)fsync(fileno(fp));
             (void)fclose(fp);
-            bob_log_schedule_upload();   // 每写一行 → 异步触发上传（2s 节流）
+            bob_log_schedule_upload();
         }
     };
 
     if (dispatch_get_specific(&kLogQKey) != NULL) {
         writeBlock();
     } else {
-        dispatch_sync(s_log_q, writeBlock);
+        dispatch_async(q, writeBlock);
     }
 }
 
@@ -233,11 +255,326 @@ void bob_log_ns(NSString* fmt, ...) {
     if (s) write_log_line(s.UTF8String);
 }
 
+// ======================= 全量诊断采集（模块偏移栈 / 弹窗 / FD / 镜像基址 / stderr） =======================
+
+static std::string format_offset_backtrace(int max_frames, int skip_frames) {
+    void* frames[32];
+    int n = backtrace(frames, 32);
+    if (n <= skip_frames) return "";
+    std::string out;
+    out.reserve(512);
+    int emitted = 0;
+    for (int i = skip_frames; i < n && emitted < max_frames; ++i) {
+        Dl_info info;
+        memset(&info, 0, sizeof(info));
+        char item[160];
+        if (dladdr(frames[i], &info) && info.dli_fname && info.dli_fbase) {
+            const char* slash = strrchr(info.dli_fname, '/');
+            const char* img = slash ? (slash + 1) : info.dli_fname;
+            uintptr_t off = reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(info.dli_fbase);
+            if (info.dli_sname && info.dli_sname[0]) {
+                snprintf(item, sizeof(item), "%s+0x%llx(%s)", img, (unsigned long long)off, info.dli_sname);
+            } else {
+                snprintf(item, sizeof(item), "%s+0x%llx", img, (unsigned long long)off);
+            }
+        } else {
+            snprintf(item, sizeof(item), "0x%llx", (unsigned long long)reinterpret_cast<uintptr_t>(frames[i]));
+        }
+        if (emitted > 0) out += " <- ";
+        out += item;
+        emitted++;
+    }
+    return out;
+}
+
+static void collect_visible_texts(UIView* root, NSMutableArray<NSString*>* out, int depth) {
+    if (!root || depth > 8 || out.count >= 24) return;
+    if (root.hidden || root.alpha < 0.05) return;
+    if ([root isKindOfClass:[UILabel class]]) {
+        NSString* t = ((UILabel*)root).text;
+        if (t.length > 0) {
+            NSString* clean = [[t stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
+                               stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if (clean.length > 0) [out addObject:(clean.length > 120 ? [clean substringToIndex:120] : clean)];
+        }
+    } else if ([root isKindOfClass:[UITextView class]]) {
+        NSString* t = ((UITextView*)root).text;
+        if (t.length > 0) {
+            NSString* clean = [[t stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
+                               stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if (clean.length > 0) [out addObject:(clean.length > 120 ? [clean substringToIndex:120] : clean)];
+        }
+    } else if ([root isKindOfClass:[UIButton class]]) {
+        NSString* t = [((UIButton*)root) titleForState:UIControlStateNormal];
+        if (t.length > 0) {
+            [out addObject:[NSString stringWithFormat:@"[Btn:%@]", t.length > 40 ? [t substringToIndex:40] : t]];
+        }
+    }
+    for (UIView* sub in root.subviews) {
+        if (out.count >= 24) break;
+        collect_visible_texts(sub, out, depth + 1);
+    }
+}
+
+static void (*g_orig_present_vc)(id, SEL, UIViewController*, BOOL, void (^)(void)) = nullptr;
+
+static void bob_swizzled_present_vc(id self, SEL _cmd, UIViewController* vc, BOOL animated, void (^completion)(void)) {
+    @try {
+        NSString* presenterCls = NSStringFromClass([self class]) ?: @"?";
+        NSString* vcCls = vc ? (NSStringFromClass([vc class]) ?: @"?") : @"nil";
+        if ([vc isKindOfClass:[UIAlertController class]]) {
+            UIAlertController* ac = (UIAlertController*)vc;
+            NSMutableArray<NSString*>* acts = [NSMutableArray array];
+            for (UIAlertAction* a in ac.actions) {
+                if (a.title.length > 0) [acts addObject:a.title];
+            }
+            std::string bt = format_offset_backtrace(14, 1);
+            bob_log_ns(@"[POPUP-ALERT] presenter=%@ style=%ld title=%@ msg=%@ actions=[%@] off_bt=%s",
+                       presenterCls, (long)ac.preferredStyle, ac.title ?: @"", ac.message ?: @"",
+                       [acts componentsJoinedByString:@","], bt.c_str());
+        } else if (vc && ![vcCls isEqualToString:@"UIActivityViewController"]) {
+            NSMutableArray<NSString*>* texts = [NSMutableArray array];
+            if (vc.isViewLoaded) collect_visible_texts(vc.view, texts, 0);
+            std::string bt = format_offset_backtrace(12, 1);
+            bob_log_ns(@"[POPUP-VC] presenter=%@ presented=%@ title=%@ texts=[%@] off_bt=%s",
+                       presenterCls, vcCls, vc.title ?: @"",
+                       [texts componentsJoinedByString:@" / "], bt.c_str());
+        }
+    } @catch (NSException* __unused ex) {
+    }
+    if (g_orig_present_vc) {
+        g_orig_present_vc(self, _cmd, vc, animated, completion);
+    }
+}
+
+struct StderrTeeCtx {
+    int read_fd;
+    int orig_fd;
+};
+
+static void* stderr_tee_thread(void* arg) {
+    StderrTeeCtx* ctx = static_cast<StderrTeeCtx*>(arg);
+    int rfd = ctx->read_fd;
+    int ofd = ctx->orig_fd;
+    delete ctx;
+
+    char buf[1024];
+    std::string pending;
+    pending.reserve(1024);
+    for (;;) {
+        ssize_t n = read(rfd, buf, sizeof(buf));
+        if (n <= 0) break;
+        if (ofd >= 0) {
+            (void)write(ofd, buf, (size_t)n);
+        }
+        for (ssize_t i = 0; i < n; ++i) {
+            char c = buf[i];
+            if (c == '\n') {
+                if (!pending.empty() && pending.find("[BOB-LOG]") == std::string::npos) {
+                    if (pending.size() > 512) pending.resize(512);
+                    std::string tagged = "[STDERR] " + pending;
+                    write_log_line(tagged.c_str(), false);
+                }
+                pending.clear();
+            } else if (c != '\r') {
+                if (pending.size() < 600) pending.push_back(c);
+            }
+        }
+    }
+    close(rfd);
+    return nullptr;
+}
+
+static void start_stderr_tee(void) {
+    int fds[2] = {-1, -1};
+    if (pipe(fds) != 0) return;
+    int orig_err = dup(STDERR_FILENO);
+    if (orig_err < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return;
+    }
+    if (dup2(fds[1], STDERR_FILENO) < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        close(orig_err);
+        return;
+    }
+    close(fds[1]);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+
+    StderrTeeCtx* ctx = new StderrTeeCtx{fds[0], orig_err};
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, stderr_tee_thread, ctx) != 0) {
+        close(fds[0]);
+        delete ctx;
+    }
+    pthread_attr_destroy(&attr);
+}
+
 namespace bob_log {
 
 const char* log_path() {
     (void)bob_log_path_ns();
     return g_log_cpath[0] ? g_log_cpath : "/tmp/ac_bypass.log";
+}
+
+void flush_sync() {
+    dispatch_queue_t q = bob_log_queue();
+    if (dispatch_get_specific(&kLogQKey) != NULL) return;
+    dispatch_sync(q, ^{
+        NSString* path = bob_log_path_ns();
+        const char* cpath = path.fileSystemRepresentation;
+        if (!cpath) return;
+        int fd = open(cpath, O_RDONLY);
+        if (fd >= 0) {
+            (void)fsync(fd);
+            close(fd);
+        }
+    });
+}
+
+void dump_image_table() {
+    uint32_t cnt = _dyld_image_count();
+    logf("[IMG-TABLE] total=%u (app bundle & custom images):", cnt);
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const char* name = _dyld_get_image_name(i);
+        if (!name) continue;
+        // Log all app-bundle binaries/frameworks/dylibs (skip Apple /System/Library shared cache noise)
+        if (strstr(name, ".app/") != nullptr || strstr(name, "/var/") != nullptr) {
+            const void* hdr = _dyld_get_image_header(i);
+            intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+            const char* slash = strrchr(name, '/');
+            const char* base_name = slash ? (slash + 1) : name;
+            logf("[IMG] idx=%u name=%s base=0x%llx slide=0x%llx",
+                 i, base_name,
+                 (unsigned long long)reinterpret_cast<uintptr_t>(hdr),
+                 (unsigned long long)static_cast<uintptr_t>(slide));
+        }
+    }
+}
+
+void dump_open_fds() {
+    int count = 0;
+    for (int fd = 0; fd < 256; ++fd) {
+        struct stat st;
+        if (fstat(fd, &st) != 0) continue;
+        count++;
+        if (S_ISSOCK(st.st_mode)) {
+            struct sockaddr_storage lss, pss;
+            socklen_t llen = sizeof(lss), plen = sizeof(pss);
+            char lbuf[64] = "-", pbuf[64] = "-";
+            uint16_t lport = 0, pport = 0;
+            if (getsockname(fd, reinterpret_cast<struct sockaddr*>(&lss), &llen) == 0) {
+                if (lss.ss_family == AF_INET) {
+                    auto* a = reinterpret_cast<struct sockaddr_in*>(&lss);
+                    inet_ntop(AF_INET, &a->sin_addr, lbuf, sizeof(lbuf));
+                    lport = ntohs(a->sin_port);
+                } else if (lss.ss_family == AF_INET6) {
+                    auto* a = reinterpret_cast<struct sockaddr_in6*>(&lss);
+                    inet_ntop(AF_INET6, &a->sin6_addr, lbuf, sizeof(lbuf));
+                    lport = ntohs(a->sin6_port);
+                }
+            }
+            if (getpeername(fd, reinterpret_cast<struct sockaddr*>(&pss), &plen) == 0) {
+                if (pss.ss_family == AF_INET) {
+                    auto* a = reinterpret_cast<struct sockaddr_in*>(&pss);
+                    inet_ntop(AF_INET, &a->sin_addr, pbuf, sizeof(pbuf));
+                    pport = ntohs(a->sin_port);
+                } else if (pss.ss_family == AF_INET6) {
+                    auto* a = reinterpret_cast<struct sockaddr_in6*>(&pss);
+                    inet_ntop(AF_INET6, &a->sin6_addr, pbuf, sizeof(pbuf));
+                    pport = ntohs(a->sin6_port);
+                }
+            }
+            logf("[FD] fd=%d type=SOCK local=%s:%u peer=%s:%u", fd, lbuf, (unsigned)lport, pbuf, (unsigned)pport);
+        } else {
+            char fpath[MAXPATHLEN];
+            fpath[0] = '\0';
+            if (fcntl(fd, F_GETPATH, fpath) == 0 && fpath[0] != '\0') {
+                const char* kind = S_ISREG(st.st_mode) ? "FILE" : (S_ISDIR(st.st_mode) ? "DIR" : (S_ISFIFO(st.st_mode) ? "PIPE" : "OTHER"));
+                logf("[FD] fd=%d type=%s size=%lld path=%s", fd, kind, (long long)st.st_size, fpath);
+            } else {
+                const char* kind = S_ISFIFO(st.st_mode) ? "PIPE" : (S_ISCHR(st.st_mode) ? "CHR" : "OTHER");
+                logf("[FD] fd=%d type=%s mode=0%o", fd, kind, (unsigned)(st.st_mode & 07777));
+            }
+        }
+    }
+    logf("[FD] total_open_0_255=%d", count);
+}
+
+void dump_ui_snapshot() {
+    if (![NSThread isMainThread]) return;
+    @try {
+        NSMutableArray<UIWindow*>* wins = [NSMutableArray array];
+        for (UIScene* sc in UIApplication.sharedApplication.connectedScenes) {
+            if ([sc isKindOfClass:[UIWindowScene class]]) {
+                [wins addObjectsFromArray:((UIWindowScene*)sc).windows];
+            }
+        }
+        bob_log_ns(@"[UI-SNAP] windows=%lu", (unsigned long)wins.count);
+        for (UIWindow* w in wins) {
+            NSString* wcls = NSStringFromClass([w class]) ?: @"?";
+            if ([wcls isEqualToString:@"BobPassThroughWindow"]) continue;
+            if (w.hidden || w.alpha < 0.05) continue;
+            UIViewController* rvc = w.rootViewController;
+            UIViewController* pvc = rvc.presentedViewController;
+            NSMutableArray<NSString*>* texts = [NSMutableArray array];
+            collect_visible_texts(w, texts, 0);
+            bob_log_ns(@"[UI-SNAP] win=%@ lvl=%.1f key=%d rootVC=%@ presentedVC=%@ texts=[%@]",
+                       wcls, (double)w.windowLevel, (int)w.isKeyWindow,
+                       rvc ? NSStringFromClass([rvc class]) : @"nil",
+                       pvc ? NSStringFromClass([pvc class]) : @"nil",
+                       [texts componentsJoinedByString:@" / "]);
+        }
+    } @catch (NSException* __unused ex) {
+    }
+}
+
+void install_full_capture() {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method m = class_getInstanceMethod([UIViewController class], @selector(presentViewController:animated:completion:));
+        if (m) {
+            g_orig_present_vc = reinterpret_cast<void (*)(id, SEL, UIViewController*, BOOL, void (^)(void))>(
+                method_setImplementation(m, reinterpret_cast<IMP>(bob_swizzled_present_vc)));
+        }
+
+        void (^logWinNote)(NSNotification*) = ^(NSNotification* note) {
+            UIWindow* w = [note.object isKindOfClass:[UIWindow class]] ? (UIWindow*)note.object : nil;
+            if (!w) return;
+            NSString* wcls = NSStringFromClass([w class]) ?: @"?";
+            if ([wcls isEqualToString:@"BobPassThroughWindow"]) return;
+            std::string bt = format_offset_backtrace(12, 1);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                @try {
+                    NSMutableArray<NSString*>* texts = [NSMutableArray array];
+                    collect_visible_texts(w, texts, 0);
+                    UIViewController* rvc = w.rootViewController;
+                    bob_log_ns(@"[POPUP-WIN] note=%@ win=%@ lvl=%.1f rootVC=%@ texts=[%@] off_bt=%s",
+                               note.name, wcls, (double)w.windowLevel,
+                               rvc ? NSStringFromClass([rvc class]) : @"nil",
+                               [texts componentsJoinedByString:@" / "], bt.c_str());
+                } @catch (NSException* __unused ex) {
+                }
+            });
+        };
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeVisibleNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:logWinNote];
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:logWinNote];
+
+        start_stderr_tee();
+        dump_image_table();
+        logf("[full-log] capture installed (presentVC+UIWindow off_bt + IMG + FD + stderr tee, rot=10MB)");
+    });
 }
 
 void install_crash_handlers() {

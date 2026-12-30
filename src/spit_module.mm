@@ -291,16 +291,26 @@ bool fire_once(void* core_inst, uint32_t self_pid) {
                 g_spit0_disabled = true;
             }
         }
-        if (!fired && g_m_free_press && !g_was_pressed) {
+        if (!fired && g_m_free_press) {
+            if (g_was_pressed) {
+                call_free_type_press(core_inst, false);
+            }
             fired = call_free_type_press(core_inst, true);
             if (fired) {
                 g_was_pressed = true;
-                g_mode_name = "FreePress";
+                g_mode_name = "FreePulse";
             }
         }
     }
 
-    if (fired) g_sent_count.fetch_add(1);
+    if (fired) {
+        uint32_t cnt = g_sent_count.fetch_add(1) + 1;
+        if (cnt == 1 || (cnt % 50) == 0) {
+            bob_log::logf("[spit] cnt=%u mode=%s mgr=%p off_cd=0x%llx auto=%p free=%p",
+                          cnt, g_mode_name, g_cached_mgr, (unsigned long long)g_off_last_spit,
+                          (const void*)g_m_auto_spiting, (const void*)g_m_free_press);
+        }
+    }
     return fired;
 }
 
@@ -311,7 +321,6 @@ void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
     bool want = (g_holding.load() || cfg.spit_enabled || burst);
 
     if (self_pid != 0 && il2cpp::is_valid_ptr(core_inst)) {
-        // Release FreeTypePress if user stopped spitting
         if (!want) {
             if (g_was_pressed && valid_core(core_inst)) {
                 call_free_type_press(core_inst, false);
@@ -320,14 +329,8 @@ void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
             return;
         }
         init_symbols();
-        // Only probe SceneMgr* on active spit demand (never blindly scan on match entry!)
         if (!g_cached_mgr) resolve_scene_mgr(now_ms, core_inst);
-        if (!g_cached_mgr && valid_core(core_inst)) {
-            if (!g_was_pressed) {
-                call_free_type_press(core_inst, true);
-                g_was_pressed = true;
-            }
-        } else if (g_was_pressed && valid_core(core_inst)) {
+        if (g_cached_mgr && g_was_pressed && valid_core(core_inst)) {
             call_free_type_press(core_inst, false);
             g_was_pressed = false;
         }
@@ -342,7 +345,7 @@ void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
 
     int base_ms = (cfg.spit_ms > 0) ? cfg.spit_ms : (1000 / (cfg.spit_rate > 0 ? cfg.spit_rate : 16));
     int delay_ms = base_ms + next_jitter(cfg.spit_jitter_ms);
-    if (delay_ms < 35) delay_ms = 35;
+    if (delay_ms < 20) delay_ms = 20;
 
     if (now_ms - g_last_fire_ms >= (uint64_t)delay_ms) {
         g_last_fire_ms = now_ms;

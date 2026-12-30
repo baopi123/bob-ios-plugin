@@ -5,19 +5,19 @@
 namespace bob_cfg {
 
 struct Settings {
-    // 1. 视野（对齐服务端 AOI 有效同步区，标杆 1.65x~1.80x，最大 2.05x 满屏零空边不丢球）
+    // 1. 视野（限制在服务端 AOI 有效同步区内，最大 1.60x / divisor<=3.15 防外圈看不到球）
     bool  view_enabled      = false;
     bool  desktop_view      = false;
     bool  view_smooth       = true;   // 镜头平滑无痕跟手
-    float view_scale        = 1.65f;
-    float desktop_scale     = 1.95f;
+    float view_scale        = 1.40f;
+    float desktop_scale     = 1.55f;
     float name_size         = 1.00f;  // 大视野同步放大球体名字 (1.0~2.5x)
     bool  name_rank         = false;  // 实时排名显示（球名 #1 前缀 + 局内战况排名小卡）
 
-    // 2. 吐球（对齐原生 60ms 节流与随机微抖动，兼顾流畅连吐与服务端频控安全）
+    // 2. 吐球（支持 20~150ms 速率调节与微抖动）
     bool  spit_enabled      = false;
-    int   spit_rate         = 18;
-    int   spit_ms           = 55;
+    int   spit_rate         = 25;
+    int   spit_ms           = 38;
     int   spit_jitter_ms    = 5;      // 随机微抖动避免等周期发包
     bool  spit_tap_burst    = true;   // 吐球球短按点吐 3 发 / 长按连吐
     bool  after_spit        = false;
