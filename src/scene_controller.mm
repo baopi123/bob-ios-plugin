@@ -18,6 +18,7 @@
 #include <vector>
 #include <ctime>
 #include <cmath>
+#include <cstring>
 
 namespace scene_ctrl {
 
@@ -50,6 +51,7 @@ size_t                    g_off_view_scale = 0;
 size_t                    g_off_view_div = 0;
 size_t                    g_off_view_max_div = 0;
 bool                      g_cam_logged_init = false;
+bool                      g_cam_logged_fields = false;
 bool                      g_cam_logged_active = false;
 float                     g_last_logged_scale = -1.0f;
 
@@ -65,6 +67,7 @@ float                     g_init_ortho = 0.0f;
 float                     g_orig_ortho = 0.0f;
 float                     g_smooth_ortho = 0.0f;
 bool                      g_was_ortho_active = false;
+float                     g_smooth_vs = 1.0f;
 bool                      g_was_vs_active = false;
 uint64_t                  g_cam_active_start_ms = 0;
 bool                      g_cam_verify_logged = false;
@@ -282,10 +285,12 @@ void tick_main_thread(uint64_t now_ms) {
         if (!in_match) {
             g_has_smooth_base = false;
             g_cam_logged_active = false;
+            g_cam_logged_fields = false;
             g_last_logged_scale = -1.0f;
             g_has_orig_ortho = false;
             g_init_ortho = 0.0f;
             g_was_ortho_active = false;
+            g_smooth_vs = 1.0f;
             g_was_vs_active = false;
             g_cam_active_start_ms = 0;
             g_cam_verify_logged = false;
@@ -422,100 +427,146 @@ void tick_main_thread(uint64_t now_ms) {
             }
         }
 
-        // 通用正交相机通道：直接通过 UnityEngine.Camera::set_orthographicSize 放大视野
-        // 同时配合写入 CameraFollow.ViewScale (st=1 off=0x5c) 以防 CameraFollow.LateUpdate 重写正交尺寸
-        float cur_vs_in = -1.0f;
-        if (g_f_view_scale && g_view_scale_is_static) {
-            il2cpp::get_static_field_value(g_f_view_scale, &cur_vs_in);
-            if (!active) {
-                if (g_was_vs_active) {
-                    float one = 1.0f;
-                    il2cpp::set_static_field_value(g_f_view_scale, &one);
-                    g_was_vs_active = false;
+        // 一次性导出 CameraFollow 在对局中的 float / Vector4 字段值，定位驱动正交尺寸与 Rect 裁剪的真实字段
+        if (in_match && !g_cam_logged_fields && g_cls_cam && il2cpp::is_valid_ptr(g_last_cam_ptr)) {
+            g_cam_logged_fields = true;
+            void* iter = nullptr;
+            int logged = 0;
+            while (il2cpp::FieldInfo* fi = il2cpp::next_field(g_cls_cam, &iter)) {
+                const char* fname = il2cpp::field_get_name(fi);
+                if (!fname) continue;
+                int ft = il2cpp::field_type_enum(fi);
+                bool st = il2cpp::field_is_static(fi);
+                size_t off = il2cpp::get_field_offset(fi);
+                if (ft == 0x0c) { // float
+                    float v = 0.0f;
+                    bool ok = st ? il2cpp::get_static_field_value(fi, &v)
+                                 : il2cpp::read_field<float>(g_last_cam_ptr, off, v);
+                    if (ok && logged < 48) {
+                        bob_log::logf("[cam-field] %s st=%d off=0x%llx f=%.3f",
+                                      fname, st ? 1 : 0, (unsigned long long)off, v);
+                        logged++;
+                    }
+                } else if (ft == 0x0d && logged < 48) { // double
+                    double dv = 0.0;
+                    bool ok = st ? il2cpp::get_static_field_value(fi, &dv)
+                                 : il2cpp::read_field<double>(g_last_cam_ptr, off, dv);
+                    if (ok) {
+                        bob_log::logf("[cam-field] %s st=%d off=0x%llx d=%.3f",
+                                      fname, st ? 1 : 0, (unsigned long long)off, dv);
+                        logged++;
+                    }
+                } else if (ft == 0x02 && logged < 48) { // bool
+                    uint8_t bv = 0;
+                    bool ok = st ? il2cpp::get_static_field_value(fi, &bv)
+                                 : il2cpp::read_field<uint8_t>(g_last_cam_ptr, off, bv);
+                    if (ok) {
+                        bob_log::logf("[cam-field] %s st=%d off=0x%llx b=%u",
+                                      fname, st ? 1 : 0, (unsigned long long)off, (unsigned)bv);
+                        logged++;
+                    }
+                } else if (ft == 0x08 && logged < 48) { // int32
+                    int32_t iv = 0;
+                    bool ok = st ? il2cpp::get_static_field_value(fi, &iv)
+                                 : il2cpp::read_field<int32_t>(g_last_cam_ptr, off, iv);
+                    if (ok) {
+                        bob_log::logf("[cam-field] %s st=%d off=0x%llx i=%d",
+                                      fname, st ? 1 : 0, (unsigned long long)off, iv);
+                        logged++;
+                    }
+                } else if (!st && off >= 0x10 && strstr(fname, "Rect") != nullptr) {
+                    il2cpp::Vector4 rc = {0, 0, 0, 0};
+                    if (il2cpp::read_field<il2cpp::Vector4>(g_last_cam_ptr, off, rc)) {
+                        bob_log::logf("[cam-field] %s st=0 off=0x%llx v4=(%.2f,%.2f,%.2f,%.2f)",
+                                      fname, (unsigned long long)off, rc.x, rc.y, rc.z, rc.w);
+                        logged++;
+                    }
                 }
-            } else {
-                il2cpp::set_static_field_value(g_f_view_scale, &scale);
-                g_was_vs_active = true;
             }
         }
 
-        if (g_icall_cam_main && g_icall_get_ortho && g_icall_set_ortho) {
+        // 通用正交相机通道：修复大厅 7.00 误采与 31.17->36.18 反馈漂移；不写无效的 ViewScale(>1.0)
+        float cur_o_snap = -1.0f;
+        void* main_cam_alive = nullptr;
+        if (g_icall_cam_main && g_icall_get_ortho) {
             void* main_cam = g_icall_cam_main();
-            bool cam_alive = false;
             if (il2cpp::is_valid_ptr(main_cam) && il2cpp::is_readable_mem(main_cam, 0x18)) {
                 void* cached_ptr = nullptr;
                 memcpy(&cached_ptr, reinterpret_cast<const uint8_t*>(main_cam) + 0x10, sizeof(void*));
-                cam_alive = il2cpp::is_valid_ptr(cached_ptr);
-            }
-            if (cam_alive) {
-                if (main_cam != g_last_main_cam) {
-                    g_last_main_cam = main_cam;
-                    g_has_orig_ortho = false;
-                    g_init_ortho = 0.0f;
-                    g_was_ortho_active = false;
+                if (il2cpp::is_valid_ptr(cached_ptr)) {
+                    main_cam_alive = main_cam;
+                    float co = g_icall_get_ortho(main_cam);
+                    if (std::isfinite(co) && co > 0.5f && co < 500.0f) {
+                        cur_o_snap = co;
+                    }
                 }
-                float cur_o = g_icall_get_ortho(main_cam);
-                if (std::isfinite(cur_o) && cur_o > 0.5f && cur_o < 500.0f) {
-                    if (!active) {
-                        if (g_was_ortho_active && g_has_orig_ortho && g_orig_ortho > 0.5f) {
-                            g_icall_set_ortho(main_cam, g_orig_ortho);
-                            g_was_ortho_active = false;
-                        } else {
-                            g_init_ortho = cur_o;
-                            g_orig_ortho = cur_o;
-                            g_has_orig_ortho = true;
-                            g_smooth_ortho = cur_o;
-                        }
-                        if (!div_written) {
-                            g_status.orig_view_div = g_orig_ortho;
-                            g_status.cur_view_div = cur_o;
-                        }
+            }
+        }
+
+        if (main_cam_alive && g_icall_set_ortho && cur_o_snap > 0.5f) {
+            if (main_cam_alive != g_last_main_cam) {
+                g_last_main_cam = main_cam_alive;
+                g_has_orig_ortho = false;
+                g_init_ortho = 0.0f;
+                g_was_ortho_active = false;
+            }
+            if (!active) {
+                if (g_was_ortho_active && g_has_orig_ortho && g_orig_ortho >= 12.0f) {
+                    g_icall_set_ortho(main_cam_alive, g_orig_ortho);
+                    g_was_ortho_active = false;
+                } else if (in_match && cur_o_snap >= 12.0f && cur_o_snap <= 90.0f) {
+                    // 仅在对局内且处于正常正交区间 [12, 90] 时更新原生基准，过滤大厅 7.00
+                    g_init_ortho = cur_o_snap;
+                    g_orig_ortho = cur_o_snap;
+                    g_has_orig_ortho = true;
+                    g_smooth_ortho = cur_o_snap;
+                }
+                if (!div_written && g_has_orig_ortho) {
+                    g_status.orig_view_div = g_orig_ortho;
+                    g_status.cur_view_div = cur_o_snap;
+                }
+            } else if (in_match) {
+                if (!g_has_orig_ortho) {
+                    if (cur_o_snap >= 12.0f && cur_o_snap <= 90.0f) {
+                        g_init_ortho = cur_o_snap;
+                        g_orig_ortho = cur_o_snap;
+                        g_has_orig_ortho = true;
+                        g_smooth_ortho = cur_o_snap;
+                    }
+                }
+                if (g_has_orig_ortho) {
+                    // 保持原生基准锁定在首帧对局值（不再把回读到的放大值喂回基准，彻底杜绝 31.17->36.18 漂移）
+                    float target_o = g_orig_ortho * scale;
+                    if (target_o < 12.0f) target_o = 12.0f;
+                    if (target_o > 180.0f) target_o = 180.0f;
+                    if (!g_was_ortho_active) {
+                        g_smooth_ortho = cur_o_snap;
+                        g_cam_active_start_ms = now_ms;
+                        g_cam_verify_logged = false;
+                    }
+                    if (cfg.view_smooth) {
+                        float k_speed = user_adjusting ? 16.0f : 10.0f;
+                        float alpha_o = 1.0f - expf(-k_speed * dt);
+                        g_smooth_ortho += (target_o - g_smooth_ortho) * alpha_o;
                     } else {
-                        if (!g_has_orig_ortho) {
-                            g_init_ortho = cur_o;
-                            g_orig_ortho = cur_o;
-                            g_has_orig_ortho = true;
-                            g_smooth_ortho = cur_o;
-                        } else if (g_was_ortho_active && cur_o >= 1.0f &&
-                                   cur_o <= g_init_ortho * 1.45f &&
-                                   cur_o >= g_init_ortho * 0.60f &&
-                                   fabsf(cur_o - g_smooth_ortho) > 0.40f) {
-                            // 若引擎每帧重写回原生正交尺寸，平滑同步最新原生基准并钳制在初始基准 [0.60x, 1.45x]
-                            g_orig_ortho += (cur_o - g_orig_ortho) * 0.35f;
-                        }
-                        float target_o = g_orig_ortho * scale;
-                        if (target_o < 1.0f) target_o = 1.0f;
-                        if (target_o > 300.0f) target_o = 300.0f;
-                        if (!g_was_ortho_active) {
-                            g_smooth_ortho = cur_o;
-                            g_cam_active_start_ms = now_ms;
-                            g_cam_verify_logged = false;
-                        }
-                        if (cfg.view_smooth) {
-                            float k_speed = user_adjusting ? 16.0f : 9.0f;
-                            float alpha_o = 1.0f - expf(-k_speed * dt);
-                            g_smooth_ortho += (target_o - g_smooth_ortho) * alpha_o;
-                        } else {
-                            g_smooth_ortho = target_o;
-                        }
-                        g_icall_set_ortho(main_cam, g_smooth_ortho);
-                        float rb_o = g_icall_get_ortho(main_cam);
-                        g_was_ortho_active = true;
-                        if (!div_written) {
-                            g_status.orig_view_div = g_orig_ortho;
-                            g_status.cur_view_div = rb_o;
-                        }
-                        if (!g_cam_logged_active || fabsf(scale - g_last_logged_scale) >= 0.15f) {
-                            g_cam_logged_active = true;
-                            g_last_logged_scale = scale;
-                            bob_log::logf("[cam-active] mode=%s cam=%p orig_o=%.2f in_o=%.2f out_o=%.2f rb_o=%.2f vs_in=%.2f scale=%.2f div=%.2f",
-                                          div_written ? "ortho+vs+div" : "ortho+vs",
-                                          main_cam, g_orig_ortho, cur_o, g_smooth_ortho, rb_o, cur_vs_in, scale, cur_div_snap);
-                        } else if (!g_cam_verify_logged && g_cam_active_start_ms > 0 && now_ms - g_cam_active_start_ms >= 1500) {
-                            g_cam_verify_logged = true;
-                            bob_log::logf("[cam-verify] orig_o=%.2f in_o=%.2f out_o=%.2f rb_o=%.2f vs_in=%.2f scale=%.2f div=%.2f",
-                                          g_orig_ortho, cur_o, g_smooth_ortho, rb_o, cur_vs_in, scale, cur_div_snap);
-                        }
+                        g_smooth_ortho = target_o;
+                    }
+                    g_icall_set_ortho(main_cam_alive, g_smooth_ortho);
+                    float rb_o = g_icall_get_ortho(main_cam_alive);
+                    g_was_ortho_active = true;
+                    if (!div_written) {
+                        g_status.orig_view_div = g_orig_ortho;
+                        g_status.cur_view_div = rb_o;
+                    }
+                    if (!g_cam_logged_active || fabsf(scale - g_last_logged_scale) >= 0.15f) {
+                        g_cam_logged_active = true;
+                        g_last_logged_scale = scale;
+                        bob_log::logf("[cam-active] mode=orthoClean cam=%p orig_o=%.2f in_o=%.2f out_o=%.2f rb_o=%.2f scale=%.2f div=%.2f",
+                                      main_cam_alive, g_orig_ortho, cur_o_snap, g_smooth_ortho, rb_o, scale, cur_div_snap);
+                    } else if (!g_cam_verify_logged && g_cam_active_start_ms > 0 && now_ms - g_cam_active_start_ms >= 1500) {
+                        g_cam_verify_logged = true;
+                        bob_log::logf("[cam-verify] mode=orthoClean orig_o=%.2f in_o=%.2f out_o=%.2f rb_o=%.2f scale=%.2f div=%.2f",
+                                      g_orig_ortho, cur_o_snap, g_smooth_ortho, rb_o, scale, cur_div_snap);
                     }
                 }
             }
