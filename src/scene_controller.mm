@@ -460,19 +460,22 @@ void tick_main_thread(uint64_t now_ms) {
     // 7. 吐球（实战原生 C# 链路 + CD 清零 + 微抖动）
     spit_mod::tick_frame(now_ms, core, self_pid);
 
-    // 8. LUX 复刻模块：视野/时间/帧锁 guard + 双端联动调度
+    // 8. LUX 复刻模块：视野/时间/帧锁 guard（避免与 #1/#4 双重抢写，默认由原版 #1/#4 接管） + 双端联动调度
     {
         static int s_lux_boot = 0;
+        static bool s_lux_vg_enabled = false;
         if (s_lux_boot == 0 && il2cpp::is_ready()) {
-            lux_vg::init();
             lux_dual::init();
             s_lux_boot = 1;
         }
         if (s_lux_boot == 1) {
-            lux_vg::set_view_scale_mode(cfg.view_enabled ? 3 : 0, cfg.view_scale);
-            lux_vg::set_time_scale(cfg.time_scale, cfg.time_scale > 1.0f);
-            lux_vg::set_frame_lock(cfg.target_fps > 0, cfg.target_fps);
-            lux_vg::tick(now_ms);
+            if (s_lux_vg_enabled) {
+                lux_vg::init();
+                lux_vg::set_view_scale_mode(cfg.view_enabled ? 3 : 0, cfg.view_scale);
+                lux_vg::set_time_scale(cfg.time_scale, cfg.time_scale > 1.0f);
+                lux_vg::set_frame_lock(cfg.target_fps > 0, cfg.target_fps);
+                lux_vg::tick(now_ms);
+            }
             lux_dual::tick(now_ms);
             lux_touch::pump(g_lux_burst, (double)now_ms);
         }

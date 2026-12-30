@@ -1027,8 +1027,10 @@ void tick_apply(bool in_match, void* core_inst, uint64_t self_pid64) {
             g_last_applied_audio = want_audio;
         }
     }
-    // 进入游戏就绪后静默预载全量皮肤库（独立降频每 120 帧检查一次，绝不在大厅阻塞主线程触摸）
-    if (!g_auto_preload_tried && g_f_equip_dict && ((++g_preload_div % 120) == 1)) {
+    // 进入大厅就绪后最多静默预载 3 次（仅在大厅且每 300 帧重试，绝不在对局中阻塞主线程）
+    static int s_preload_tries = 0;
+    if (!in_match && !g_auto_preload_tried && s_preload_tries < 3 && g_f_equip_dict && ((++g_preload_div % 300) == 1)) {
+        s_preload_tries++;
         if (refresh_catalog() && g_catalog.size() > 300) {
             g_auto_preload_tried = true;
         }

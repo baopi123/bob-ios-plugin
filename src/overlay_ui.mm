@@ -450,10 +450,10 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self rebuildTabContent];
     [self updateFabVisibility:NO];
 
-    // 4. Main-thread CADisplayLink (sync preferredFrameRateRange with target_fps)
+    // 4. Main-thread CADisplayLink (NSDefaultRunLoopMode prevents nested-runloop spin during crash handlers)
     self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrameTick:)];
     [self applyDisplayLinkFps];
-    [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
 
     // 5. Diagnostics & visibility refresh (对局中面板隐藏时零多余 UIKit 写入)
     [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
@@ -512,17 +512,30 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 }
 
 - (void)onFrameTick:(CADisplayLink *)link {
-    scene_ctrl::tick_main_thread(monotonic_ms());
-    if (!self.joyHudBg.hidden) {
-        auto st = scene_ctrl::get_status();
-        if (fabsf(st.joy_x - _lastHudJoyX) > 0.005f || fabsf(st.joy_y - _lastHudJoyY) > 0.005f) {
-            _lastHudJoyX = st.joy_x;
-            _lastHudJoyY = st.joy_y;
-            float cx = clampf_ui(st.joy_x, -1.0f, 1.0f);
-            float cy = clampf_ui(st.joy_y, -1.0f, 1.0f);
-            self.joyHudDot.center = CGPointMake(26.0 + cx * 18.0, 26.0 - cy * 18.0);
-        }
+    static bool s_in_frame_tick = false;
+    if (s_in_frame_tick) {
+        // Re-entered inside a nested CFRunLoop (e.g. signal/exception handler): stop link to avoid 80% CPU freeze
+        [link invalidate];
+        if (self.displayLink == link) self.displayLink = nil;
+        return;
     }
+    s_in_frame_tick = true;
+    @try {
+        scene_ctrl::tick_main_thread(monotonic_ms());
+        if (!self.joyHudBg.hidden) {
+            auto st = scene_ctrl::get_status();
+            if (fabsf(st.joy_x - _lastHudJoyX) > 0.005f || fabsf(st.joy_y - _lastHudJoyY) > 0.005f) {
+                _lastHudJoyX = st.joy_x;
+                _lastHudJoyY = st.joy_y;
+                float cx = clampf_ui(st.joy_x, -1.0f, 1.0f);
+                float cy = clampf_ui(st.joy_y, -1.0f, 1.0f);
+                self.joyHudDot.center = CGPointMake(26.0 + cx * 18.0, 26.0 - cy * 18.0);
+            }
+        }
+    } @catch (NSException *ex) {
+        bob_log_ns(@"[onFrameTick] caught NSException: %@ - %@", ex.name, ex.reason);
+    }
+    s_in_frame_tick = false;
 }
 
 - (void)addSwitchRow:(NSString *)label y:(CGFloat)y on:(BOOL)on tag:(NSInteger)tag {

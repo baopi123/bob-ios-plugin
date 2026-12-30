@@ -31,6 +31,7 @@ int                       g_type_last_spit = -1;
 
 void*    g_cached_mgr = nullptr;
 uint64_t g_last_mgr_probe_ms = 0;
+int      g_mgr_probe_fails = 0;
 
 std::atomic<bool>     g_holding{false};
 std::atomic<int>      g_burst_rem{0};
@@ -75,67 +76,86 @@ bool is_verified_scene_mgr(void* p) {
     return il2cpp::is_readable_mem(vtbl, 0x58);
 }
 
+// Read static singleton field only (never invoke get_Instance() from CADisplayLink to avoid lock/re-init freezes)
+void* get_existing_singleton_field_only(il2cpp::Class* klass) {
+    if (!klass) return nullptr;
+    il2cpp::FieldInfo* f = il2cpp::find_singleton_field(klass);
+    if (!f || !il2cpp::field_is_static(f)) return nullptr;
+    void* inst = nullptr;
+    if (!il2cpp::get_static_field_value(f, &inst)) return nullptr;
+    return il2cpp::is_readable_mem(inst, 16) ? inst : nullptr;
+}
+
 void* resolve_scene_mgr(uint64_t now_ms, void* core_inst) {
     if (g_cached_mgr && is_verified_scene_mgr(g_cached_mgr)) {
         return g_cached_mgr;
     }
     g_cached_mgr = nullptr;
-    if (now_ms > 0 && g_last_mgr_probe_ms > 0 && now_ms - g_last_mgr_probe_ms < 500) return nullptr;
+
+    // 0. Fast path: already captured SceneMgr*
+    if (void* cap = il2cpp::get_captured_scene_mgr()) {
+        if (is_verified_scene_mgr(cap)) {
+            g_cached_mgr = cap;
+            g_mgr_probe_fails = 0;
+            return cap;
+        }
+    }
+
+    // Cap failed scans per match & throttle to >= 2000ms to prevent main-thread stalls
+    if (g_mgr_probe_fails >= 3) return nullptr;
+    if (now_ms > 0 && g_last_mgr_probe_ms > 0 && now_ms - g_last_mgr_probe_ms < 2000) return nullptr;
     g_last_mgr_probe_ms = now_ms;
 
-    // 1. NetUdpClient singleton + static fields + 1-hop static managed objects
+    // 1. Existing NetUdpClient singleton (field-only, no get_Instance invoke, no blind static object tree walk)
     if (g_cls_net_udp) {
-        if (void* net_inst = il2cpp::get_singleton(g_cls_net_udp)) {
+        if (void* net_inst = get_existing_singleton_field_only(g_cls_net_udp)) {
             if (void* mgr = il2cpp::find_native_ptr_field(net_inst, is_verified_scene_mgr)) {
                 g_cached_mgr = mgr;
+                g_mgr_probe_fails = 0;
                 bob_log::logf("SceneMgr found via NetUdpClient singleton: %p", mgr);
                 return mgr;
             }
-        }
-        if (void* mgr = il2cpp::find_native_ptr_via_static_objects(g_cls_net_udp, is_verified_scene_mgr)) {
-            g_cached_mgr = mgr;
-            bob_log::logf("SceneMgr found via NetUdpClient static: %p", mgr);
-            return mgr;
         }
         if (valid_core(core_inst)) {
             if (void* cli = il2cpp::find_member_object_by_class(core_inst, g_cls_net_udp)) {
                 if (void* mgr = il2cpp::find_native_ptr_field(cli, is_verified_scene_mgr)) {
                     g_cached_mgr = mgr;
+                    g_mgr_probe_fails = 0;
                     return mgr;
                 }
             }
         }
     }
-    // 2. NetworkUpdater & UINetData static/singleton owners (from verified TSBM1 layout)
+    // 2. NetworkUpdater & UINetData existing singletons (field-only)
     il2cpp::Class* extra_owners[2] = { g_cls_net_upd, g_cls_ui_net };
     for (il2cpp::Class* oc : extra_owners) {
         if (!oc) continue;
-        if (void* inst = il2cpp::get_singleton(oc)) {
+        if (void* inst = get_existing_singleton_field_only(oc)) {
             if (void* mgr = il2cpp::find_native_ptr_field(inst, is_verified_scene_mgr)) {
                 g_cached_mgr = mgr;
+                g_mgr_probe_fails = 0;
                 return mgr;
             }
             if (g_cls_net_udp) {
                 if (void* cli = il2cpp::find_member_object_by_class(inst, g_cls_net_udp)) {
                     if (void* mgr = il2cpp::find_native_ptr_field(cli, is_verified_scene_mgr)) {
                         g_cached_mgr = mgr;
+                        g_mgr_probe_fails = 0;
                         return mgr;
                     }
                 }
             }
-        }
-        if (void* mgr = il2cpp::find_native_ptr_via_static_objects(oc, is_verified_scene_mgr)) {
-            g_cached_mgr = mgr;
-            return mgr;
         }
     }
     // 3. Direct pointer-sized field check on GameCoreCenter
     if (valid_core(core_inst)) {
         if (void* mgr = il2cpp::find_native_ptr_field(core_inst, is_verified_scene_mgr)) {
             g_cached_mgr = mgr;
+            g_mgr_probe_fails = 0;
             return mgr;
         }
     }
+    g_mgr_probe_fails++;
     return nullptr;
 }
 
@@ -252,14 +272,15 @@ bool fire_once(void* core_inst, uint32_t self_pid) {
         }
     }
 
-    // 2. Fallback: clean C# AutoSpiting / FreeTypePress (only clear verified lastSendSpiting, zero blind writes)
-    if (!fired && valid_core(core_inst)) {
+    // 2. Fallback: clean C# AutoSpiting / FreeTypePress (verify readable GameCoreCenter >= 0x200 before invoke)
+    if (!fired && valid_core(core_inst) && il2cpp::is_readable_mem(core_inst, 0x200)) {
         if (g_off_last_spit >= 0x20) {
             if (g_type_last_spit == 0x0d) il2cpp::write_field<double>(core_inst, g_off_last_spit, 0.0);
             else if (g_type_last_spit == 0x0c) il2cpp::write_field<float>(core_inst, g_off_last_spit, 0.0f);
         }
         if (!g_spit0_disabled && g_m_auto_spiting) {
-            void* target = il2cpp::method_is_static(g_m_auto_spiting) ? nullptr : core_inst;
+            bool is_st = il2cpp::method_is_static(g_m_auto_spiting);
+            void* target = is_st ? nullptr : core_inst;
             il2cpp::Object* exc = nullptr;
             il2cpp::runtime_invoke(g_m_auto_spiting, target, nullptr, &exc);
             if (exc == nullptr) {
@@ -270,9 +291,12 @@ bool fire_once(void* core_inst, uint32_t self_pid) {
                 g_spit0_disabled = true;
             }
         }
-        if (!fired && g_m_free_press) {
+        if (!fired && g_m_free_press && !g_was_pressed) {
             fired = call_free_type_press(core_inst, true);
-            if (fired) g_mode_name = "FreePress";
+            if (fired) {
+                g_was_pressed = true;
+                g_mode_name = "FreePress";
+            }
         }
     }
 
@@ -287,17 +311,21 @@ void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
     bool want = (g_holding.load() || cfg.spit_enabled || burst);
 
     if (self_pid != 0 && il2cpp::is_valid_ptr(core_inst)) {
-        init_symbols();
-        // Pre-warm SceneMgr* discovery smoothly while in match
-        if (!g_cached_mgr) resolve_scene_mgr(now_ms, core_inst);
-        // Only drive FreeTypePress fallback when native SceneMgr* is not active
-        if (!g_cached_mgr && valid_core(core_inst)) {
-            if (want && !g_was_pressed) {
-                call_free_type_press(core_inst, true);
-                g_was_pressed = true;
-            } else if (!want && g_was_pressed) {
+        // Release FreeTypePress if user stopped spitting
+        if (!want) {
+            if (g_was_pressed && valid_core(core_inst)) {
                 call_free_type_press(core_inst, false);
                 g_was_pressed = false;
+            }
+            return;
+        }
+        init_symbols();
+        // Only probe SceneMgr* on active spit demand (never blindly scan on match entry!)
+        if (!g_cached_mgr) resolve_scene_mgr(now_ms, core_inst);
+        if (!g_cached_mgr && valid_core(core_inst)) {
+            if (!g_was_pressed) {
+                call_free_type_press(core_inst, true);
+                g_was_pressed = true;
             }
         } else if (g_was_pressed && valid_core(core_inst)) {
             call_free_type_press(core_inst, false);
@@ -305,7 +333,9 @@ void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
         }
     } else {
         g_cached_mgr = nullptr;
+        g_mgr_probe_fails = 0;
         g_was_pressed = false;
+        return;
     }
 
     if (!want || self_pid == 0) return;
