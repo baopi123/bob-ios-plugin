@@ -1425,7 +1425,9 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 __attribute__((constructor))
 static void bob_plugin_entry(void) {
     bob_log::install_crash_handlers();
+#if ENABLE_FULL_LOG
     bob_log::install_full_capture();
+#endif
     bob_log::logf("bob_plugin v3.8 Pro loaded | log=%s", bob_log::log_path());
     compat_guard::install_sdk_guards();
     bob_cfg::load();

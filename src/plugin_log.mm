@@ -28,12 +28,10 @@ NSString* bob_log_path_ns(void) {
     static NSString* s_path = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        // 落在 Documents/ 而非 tmp/：闪退重启后日志 100% 持久保留，进游戏直接一键导出上一局崩溃日志
-        NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-        NSString* base = dirs.firstObject;
-        if (!base || base.length == 0) base = NSTemporaryDirectory();
+        // 2026-12-30 晚：不再落 Documents（沙盒残留、可被风控扫描当异常文件），改 tmp + 中性文件名
+        NSString* base = NSTemporaryDirectory();
         if (!base || base.length == 0) base = @"/tmp";
-        s_path = [base stringByAppendingPathComponent:@"ac_bypass.log"];
+        s_path = [base stringByAppendingPathComponent:@"bob_dbg.log"];
         const char* cp = s_path.fileSystemRepresentation;
         if (cp) strlcpy(g_log_cpath, cp, sizeof(g_log_cpath));
     });

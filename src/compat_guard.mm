@@ -58,10 +58,22 @@ static void ac_probe_log(const char* fmt, ...) {
 
 // ---- 二分定位用分组开关（bisect）----
 #define ADD_ON_REBINDS   0   // sysctlbyname/getenv/readlink/statfs/readdir/dlopen/CFNetwork 代理
+
+// ---- L1 环境 hook 细分组（2026-12-30 晚：易盾 swizzle 已撤，892 仍在时下一刀砍这里）----
+// ENABLE_L1_ENV_GUARDS=0 -> 一个 libc 符号都不重绑（MD5 基线与 balls_shadow 仍照做，不是 hook）
+#define ENABLE_L1_ENV_GUARDS 1
+#define L1_G_DYLD  1         // _dyld_image_count / get_image_name / get_image_header / get_image_vmaddr_slide
+#define L1_G_PROC  1         // sysctl / isatty / getppid / ioctl
+#define L1_G_FILE  1         // stat / lstat / access / fopen / opendir / open / fstat / mmap / close
 #define ADD_ON_NSBUNDLE  0   // NSBundle pathForResource -> 隐藏 mobileprovision
 #define ADD_ON_SWZ_BOTH  0   // 6 个调试/模拟器布尔位 swizzle
 #define ADD_ON_SHUMEI    0   // SmAppCollector getExecuteFilePath + fopen 主二进制 -> shadow
 #define ADD_ON_DYLD_FIX  0   // dyld_* rebind 名字去掉前导下划线（原来写成 _dyld_* 就匹配不上）
+#define ENABLE_NTES_SWIZZLE 0 // 是否 swizzle 易盾 NTESRiskUniPerception / AntiCheatResult 方法
+                              // 0 = 完全不碰易盾（IMP 不指向 libbob_plugin.dylib），只留 L1 环境 hook。
+                              // 依据 12-30 日志：token 链路已原生（code=200/codeStr=success/token 40 字），
+                              // 但仍进对局 ~3-45s 出 892；剩下唯一能碰易盾的就是这层 swizzle（易盾若自检
+                              // IMP 是否落在本镜像内/是否被 hook，就会把结果写进 token → 服务端 892）。
 
 static IMP g_orig_bundleIdentifier = nullptr;
 static IMP g_orig_infoDictionary   = nullptr;
@@ -557,14 +569,19 @@ void install_l1_env_guards() {
             strlcpy(g_main_exec_path, execPath.UTF8String, sizeof(g_main_exec_path));
         }
         // v3.8 Pro 补：数美 SmAppCollector 用 fopen/fread 读主二进制 → 原版(cryptid=1)影子文件
+        // 只有 ADD_ON_SHUMEI=1 才需要这个文件；=0 时不再写 tmp/balls_shadow.bin（沙盒残留指纹）
+#if ADD_ON_SHUMEI
         {
             NSString* sh = [NSTemporaryDirectory() stringByAppendingPathComponent:@"balls_shadow.bin"];
             NSData* shData = [NSData dataWithBytes:kOrigBallsBin length:kOrigBallsBin_len];
             if (shData && [shData writeToFile:sh atomically:YES] && sh.length < sizeof(g_balls_shadow)) {
                 strlcpy(g_balls_shadow, sh.UTF8String, sizeof(g_balls_shadow));
             }
-            bob_log::logf("[AC-BYPASS] L1 env guards active; build=bisect0 shadow=%s", g_balls_shadow);
         }
+#endif
+        bob_log::logf("[AC-BYPASS] L1 env guards active; build=bisect0 shadow=%s", g_balls_shadow);
+        bob_log::logf("[AC-BYPASS] L1 switches: ENV=%d G_DYLD=%d G_PROC=%d G_FILE=%d REBINDS=%d NTES_SWZ=%d",
+                      ENABLE_L1_ENV_GUARDS, L1_G_DYLD, L1_G_PROC, L1_G_FILE, ADD_ON_REBINDS, ENABLE_NTES_SWIZZLE);
         // 预先通过 dlsym 解析真实系统地址，防止 orig_* 指向某镜像的 stub_helper 触发 dyld_stub_binder 覆写回原地址
         orig_dyld_image_count = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "_dyld_image_count");
         orig_dyld_get_image_name = (const char* (*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
@@ -595,7 +612,9 @@ void install_l1_env_guards() {
         orig_class_getMethodImplementation = (IMP (*)(Class, SEL))dlsym(RTLD_DEFAULT, "class_getMethodImplementation");
 #endif
 
+#if ENABLE_L1_ENV_GUARDS
         struct rebinding rebinds[] = {
+#if L1_G_DYLD
 #if ADD_ON_DYLD_FIX
             {"dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count},
             {"dyld_get_image_name", (void*)hooked_dyld_get_image_name, (void**)&orig_dyld_get_image_name},
@@ -607,10 +626,14 @@ void install_l1_env_guards() {
             {"_dyld_get_image_header", (void*)hooked_dyld_get_image_header, (void**)&orig_dyld_get_image_header},
             {"_dyld_get_image_vmaddr_slide", (void*)hooked_dyld_get_image_vmaddr_slide, (void**)&orig_dyld_get_image_vmaddr_slide},
 #endif
+#endif // L1_G_DYLD
+#if L1_G_PROC
             {"sysctl", (void*)hooked_sysctl, (void**)&orig_sysctl},
             {"isatty", (void*)hooked_isatty, (void**)&orig_isatty},
             {"getppid", (void*)hooked_getppid, (void**)&orig_getppid},
             {"ioctl", (void*)hooked_ioctl, (void**)&orig_ioctl},
+#endif // L1_G_PROC
+#if L1_G_FILE
             {"stat", (void*)hooked_stat, (void**)&orig_stat},
             {"lstat", (void*)hooked_lstat, (void**)&orig_lstat},
             {"access", (void*)hooked_access, (void**)&orig_access},
@@ -620,6 +643,7 @@ void install_l1_env_guards() {
             {"fstat", (void*)hooked_fstat, (void**)&orig_fstat},
             {"mmap", (void*)hooked_mmap, (void**)&orig_mmap},
             {"close", (void*)hooked_close, (void**)&orig_close},
+#endif // L1_G_FILE
 #if ADD_ON_REBINDS
             {"sysctlbyname", (void*)hooked_sysctlbyname, (void**)&orig_sysctlbyname},
             {"getenv", (void*)hooked_getenv, (void**)&orig_getenv},
@@ -639,6 +663,7 @@ void install_l1_env_guards() {
 #endif
         };
         rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
+#endif // ENABLE_L1_ENV_GUARDS
         _dyld_register_func_for_add_image(on_dyld_image_added);
     });
 }
@@ -652,6 +677,8 @@ void install_l1_env_guards() {
 // 旧实现把 setupTimer / registerTouch 吞掉、ioctl 返回按 root/jail/cheat 关键字改写、
 // AntiCheatResult.codeStr 硬返回 nil —— 改动了易盾 SDK 自身状态与 token 字段，
 // 与“模拟器自产 token 过不了 892”同一类问题。修复：透传原实现，只留 probe 日志。
+// 12-30 14:33 后新日志：透传后 code=200/codeStr=success/token 40 字（原生），892 仍在
+// → 整块 swizzle 由 ENABLE_NTES_SWIZZLE 控制，=0 时不碰易盾任何方法（见其定义处注释）。
 static IMP g_orig_ntes_setupTimer = nullptr;
 static void hooked_ntes_setupTimer(id self, SEL _cmd, id timer, id block) {
     ac_probe_log("NTES setupTimer");
@@ -807,6 +834,8 @@ void install_sdk_guards() {
     }
     dispatch_once(&sdkOnce, ^{
         // 1. 网易易盾 NTESRiskUniPerception + AntiCheatResult
+        //    只在 ENABLE_NTES_SWIZZLE=1 才挂；=0 时易盾完全是原生的（我们的 IMP 不出现在它的方法表里）
+#if ENABLE_NTES_SWIZZLE
         swizzle_inst_method("NTESRiskUniPerception", "setupTimer:andTimerBlock:", (IMP)hooked_ntes_setupTimer, &g_orig_ntes_setupTimer);
         swizzle_inst_method("NTESRiskUniPerception", "registerTouchEvent:andSceneId:", (IMP)hooked_ntes_registerTouch, &g_orig_ntes_registerTouch);
         swizzle_inst_method("NTESRiskUniPerception", "ioctl:withData:", (IMP)hooked_ntes_ioctl, &g_orig_ntes_ioctl);
@@ -814,6 +843,8 @@ void install_sdk_guards() {
         swizzle_inst_method("AntiCheatResult", "code", (IMP)hooked_ac_code, &g_orig_ac_code);
         swizzle_inst_method("AntiCheatResult", "codeStr", (IMP)hooked_ac_codeStr, &g_orig_ac_codeStr);
         swizzle_inst_method("AntiCheatResult", "token", (IMP)hooked_ac_token, &g_orig_ac_token);
+#endif
+        bob_log::logf("[AC-BYPASS] NTES swizzle=%d (0=易盾全原生, 1=挂我们的IMP)", ENABLE_NTES_SWIZZLE);
 #if ADD_ON_SHUMEI
         swizzle_inst_method("SmAppCollector", "getExecuteFilePath", (IMP)hooked_sm_exec_path, &g_orig_sm_exec_path);
 #endif
