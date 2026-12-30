@@ -265,7 +265,7 @@ void tick_main_thread(uint64_t now_ms) {
         }
     }
 
-    // 1. 视野控制：优先走 CameraFollow.ViewScale（静/实例浮点，保留原生呼吸曲线，1.0=原生，<1.0 放大视野）；
+    // 1. 视野控制：优先走 CameraFollow.ViewScale（静/实例浮点，实测 1.0=原生，>1.0 放大视野，保留原生呼吸曲线）；
     //    回退 CameraFollow.viewScale_divisor（自动兼容 8.00 除数房间与 1.65~2.55 曲线，严格限制在 AOI 有效同步区内）
     if (g_cls_cam) {
         void* cam = nullptr;
@@ -334,9 +334,9 @@ void tick_main_thread(uint64_t now_ms) {
                 }
             } else {
                 float base_vs = g_has_baseline_vs ? g_baseline_vs : 1.0f;
-                float target_vs = base_vs / scale; // ViewScale 越小视野越广 (1.0=原生, 1.40x->0.714, 1.60x->0.625)
-                if (target_vs < 0.45f) target_vs = 0.45f;
-                if (target_vs > 2.00f) target_vs = 2.00f;
+                float target_vs = base_vs * scale; // 实测确认：ViewScale 越大视野越广 (1.0=原生, 1.40x->1.40, 1.60x->1.60)
+                if (target_vs < 1.00f) target_vs = 1.00f;
+                if (target_vs > 1.65f) target_vs = 1.65f;
                 if (!g_was_view_active) g_smooth_vs = cur_vs;
                 if (cfg.view_smooth) {
                     float k_speed = user_adjusting ? 14.0f : 7.0f;
