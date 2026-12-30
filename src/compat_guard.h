@@ -9,6 +9,8 @@ namespace compat_guard {
 void install_guards(const char* orig_bundle_id);
 void install_l1_env_guards();
 void install_sdk_guards();
+void start_early_sdk_guard_poll();
+bool is_sdk_guards_installed();
 void set_block_update(bool enabled);
 void set_spoof_version(const char* version_str);
 

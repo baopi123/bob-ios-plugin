@@ -9,9 +9,9 @@ static SymbolMap g_sym;
 const SymbolMap& symbols() { return g_sym; }
 
 static NSString* cache_path() {
-    NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString* doc = dirs.firstObject ?: NSTemporaryDirectory();
-    return [doc stringByAppendingPathComponent:@"cloud_manifest.json"];
+    NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    NSString* dir = dirs.firstObject ?: NSTemporaryDirectory();
+    return [dir stringByAppendingPathComponent:@"cloud_manifest.json"];
 }
 
 static void apply_json_dict(NSDictionary* d) {

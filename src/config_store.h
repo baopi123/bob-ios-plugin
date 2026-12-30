@@ -47,7 +47,7 @@ struct Settings {
     std::string custom_arrow_fx = ""; // ControlPlayer.curBallArrowFx
 
     // 6. 检测 / 防更新 / 语音 / 帧率 / 系统
-    bool  block_update      = true;
+    bool  block_update      = false;
     bool  anti_record       = false;  // 实时热切换防录屏（无需重启）
     bool  fab_match_only    = false;  // 仅对局显示快捷球
     bool  unban_voice       = false;

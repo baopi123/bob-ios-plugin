@@ -25,6 +25,8 @@
 #import <strings.h>
 #import <limits.h>
 #import <os/lock.h>
+#include <atomic>
+#include <stdlib.h>
 #include "compat_guard.h"
 #include "cloud_updater.h"
 #include "config_store.h"
@@ -36,7 +38,7 @@
 
 static NSString* g_orig_bundle_id = @"com.juzi.balls";
 static NSString* g_spoof_version  = @"19.7.7";
-static BOOL      g_block_update   = YES;
+static BOOL      g_block_update   = NO;
 
 // 诊断 probe（限 400 条）：定位入局卡死前最后调到的 hook
 static int g_probe_n = 0;
@@ -66,10 +68,11 @@ static void ac_probe_log(const char* fmt, ...) {
 #define L1_G_DYLD  1         // _dyld_image_count / get_image_name / get_image_header / get_image_vmaddr_slide
 #define L1_G_PROC  1         // sysctl / isatty / getppid / ioctl
 #define L1_G_FILE  1         // stat / lstat / access / fopen / opendir / open / fstat / mmap / close
-#define ADD_ON_NSBUNDLE  0   // NSBundle pathForResource -> 隐藏 mobileprovision
+#define ENABLE_MAIN_HEADER_COMPAT 1 // _dyld_get_image_header(0)/slide(0)/dladdr 与 kOrigBallsBin 保持一致
+#define ADD_ON_NSBUNDLE  1   // NSBundle pathForResource/URLForResource -> 隐藏 mobileprovision
 #define ADD_ON_SWZ_BOTH  0   // 6 个调试/模拟器布尔位 swizzle
 #define ADD_ON_SHUMEI    0   // SmAppCollector getExecuteFilePath + fopen 主二进制 -> shadow
-#define ADD_ON_DYLD_FIX  0   // dyld_* rebind 名字去掉前导下划线（原来写成 _dyld_* 就匹配不上）
+#define ADD_ON_DYLD_FIX  0   // 保持 0：Mach-O strtab 为 __dyld_*，fishhook 跳过 1 个 '_' 后匹配 "_dyld_*"
 #define ENABLE_NTES_SWIZZLE 0 // 是否 swizzle 易盾 NTESRiskUniPerception / AntiCheatResult 方法
                               // 0 = 完全不碰易盾（IMP 不指向 libbob_plugin.dylib），只留 L1 环境 hook。
                               // 依据 12-30 日志：token 链路已原生（code=200/codeStr=success/token 40 字），
@@ -129,6 +132,7 @@ static NSDictionary* hooked_infoDictionary(id self, SEL _cmd) {
         if (g_orig_bundle_id.length > 0) {
             copy[@"CFBundleIdentifier"] = g_orig_bundle_id;
         }
+        [copy removeObjectForKey:@"SignerIdentity"];
         if (g_block_update && g_spoof_version.length > 0) {
             copy[@"CFBundleShortVersionString"] = g_spoof_version;
             copy[@"CFBundleVersion"] = g_spoof_version;
@@ -142,6 +146,9 @@ static id hooked_objectForInfoKey(id self, SEL _cmd, NSString* key) {
     if (self == [NSBundle mainBundle] && key) {
         if ([key isEqualToString:@"CFBundleIdentifier"] && g_orig_bundle_id.length > 0) {
             return g_orig_bundle_id;
+        }
+        if ([key isEqualToString:@"SignerIdentity"]) {
+            return nil;
         }
         if (g_block_update && g_spoof_version.length > 0 &&
             ([key isEqualToString:@"CFBundleShortVersionString"] || [key isEqualToString:@"CFBundleVersion"])) {
@@ -172,13 +179,59 @@ static BOOL hooked_fileExists(id self, SEL _cmd, NSString* path) {
     return ((BOOL (*)(id, SEL, NSString*))g_orig_fileExists)(self, _cmd, path);
 }
 
+static IMP g_orig_fileExistsIsDir = nullptr;
+static BOOL hooked_fileExistsIsDir(id self, SEL _cmd, NSString* path, BOOL* isDir) {
+    if (path && is_jb_cpath(path.UTF8String)) {
+        if (isDir) *isDir = NO;
+        return NO;
+    }
+    return ((BOOL (*)(id, SEL, NSString*, BOOL*))g_orig_fileExistsIsDir)(self, _cmd, path, isDir);
+}
+
+static BOOL is_mobileprovision_query(NSString* name, NSString* ext) {
+    if (ext && ext.UTF8String && strcasestr(ext.UTF8String, "mobileprovision") != nullptr) {
+        return YES;
+    }
+    if (name && name.UTF8String && strcasestr(name.UTF8String, "mobileprovision") != nullptr) {
+        return YES;
+    }
+    return NO;
+}
+
 static IMP g_orig_pathForResource = nullptr;
 static id hooked_pathForResource(id self, SEL _cmd, NSString* name, NSString* ext) {
-    if (name && ext && [name isEqualToString:@"embedded"] && [ext isEqualToString:@"mobileprovision"]) {
+    if (is_mobileprovision_query(name, ext)) {
         ac_probe_log("hide mobileprovision");
-        return nil;   // 数美 SmAppCollector 读 provisioning profile 取 Entitlements
+        return nil;
     }
     return ((id (*)(id, SEL, NSString*, NSString*))g_orig_pathForResource)(self, _cmd, name, ext);
+}
+
+static IMP g_orig_pathForResourceInDir = nullptr;
+static id hooked_pathForResourceInDir(id self, SEL _cmd, NSString* name, NSString* ext, NSString* subpath) {
+    if (is_mobileprovision_query(name, ext)) {
+        ac_probe_log("hide mobileprovision inDir");
+        return nil;
+    }
+    return ((id (*)(id, SEL, NSString*, NSString*, NSString*))g_orig_pathForResourceInDir)(self, _cmd, name, ext, subpath);
+}
+
+static IMP g_orig_urlForResource = nullptr;
+static id hooked_urlForResource(id self, SEL _cmd, NSString* name, NSString* ext) {
+    if (is_mobileprovision_query(name, ext)) {
+        ac_probe_log("hide mobileprovision url");
+        return nil;
+    }
+    return ((id (*)(id, SEL, NSString*, NSString*))g_orig_urlForResource)(self, _cmd, name, ext);
+}
+
+static IMP g_orig_urlForResourceSubdir = nullptr;
+static id hooked_urlForResourceSubdir(id self, SEL _cmd, NSString* name, NSString* ext, NSString* subpath) {
+    if (is_mobileprovision_query(name, ext)) {
+        ac_probe_log("hide mobileprovision url subdir");
+        return nil;
+    }
+    return ((id (*)(id, SEL, NSString*, NSString*, NSString*))g_orig_urlForResourceSubdir)(self, _cmd, name, ext, subpath);
 }
 
 namespace compat_guard {
@@ -198,10 +251,23 @@ static uint32_t (*orig_dyld_image_count)(void) = nullptr;
 static const char* (*orig_dyld_get_image_name)(uint32_t) = nullptr;
 static const struct mach_header* (*orig_dyld_get_image_header)(uint32_t) = nullptr;
 static intptr_t (*orig_dyld_get_image_vmaddr_slide)(uint32_t) = nullptr;
+static int (*orig_dladdr)(const void*, Dl_info*) = nullptr;
+
+static const struct mach_header* g_self_mh = nullptr;
+static char g_self_image_base[128] = {0};
+static const struct mach_header* g_real_main_mh = nullptr;
+static const struct mach_header* g_orig_balls_mh = nullptr;
+static intptr_t g_orig_balls_slide = 0;
 
 static BOOL is_plugin_idx(uint32_t i) {
+    if (g_self_mh && orig_dyld_get_image_header && orig_dyld_get_image_header(i) == g_self_mh) {
+        return YES;
+    }
     const char* n = orig_dyld_get_image_name ? orig_dyld_get_image_name(i) : nullptr;
-    return n && strstr(n, "libbob_plugin") != nullptr;
+    if (!n) return NO;
+    if (strcasestr(n, "libbob_plugin") != nullptr) return YES;
+    if (g_self_image_base[0] && strcasestr(n, g_self_image_base) != nullptr) return YES;
+    return NO;
 }
 
 static int32_t map_dyld_idx(uint32_t idx) {
@@ -237,13 +303,40 @@ static const struct mach_header* hooked_dyld_get_image_header(uint32_t idx) {
     static int once = 0;
     if (!once) { once = 1; ac_probe_log("dyld_get_image_header called"); }
     int32_t r = map_dyld_idx(idx);
+#if ENABLE_MAIN_HEADER_COMPAT
+    if (r == 0 && g_orig_balls_mh) {
+        return g_orig_balls_mh;
+    }
+#endif
     return (r >= 0 && orig_dyld_get_image_header) ? orig_dyld_get_image_header((uint32_t)r) : nullptr;
 }
 
 static intptr_t hooked_dyld_get_image_vmaddr_slide(uint32_t idx) {
     int32_t r = map_dyld_idx(idx);
+#if ENABLE_MAIN_HEADER_COMPAT
+    if (r == 0 && g_orig_balls_mh) {
+        return g_orig_balls_slide;
+    }
+#endif
     return (r >= 0 && orig_dyld_get_image_vmaddr_slide) ? orig_dyld_get_image_vmaddr_slide((uint32_t)r) : 0;
 }
+
+#if ENABLE_MAIN_HEADER_COMPAT
+static int hooked_dladdr(const void* addr, Dl_info* info) {
+    if (g_orig_balls_mh && g_real_main_mh && addr) {
+        uintptr_t a = (uintptr_t)addr;
+        uintptr_t base = (uintptr_t)g_orig_balls_mh;
+        if (a >= base && a < base + kOrigBallsBin_len) {
+            int r = orig_dladdr ? orig_dladdr(g_real_main_mh, info) : 0;
+            if (r != 0 && info) {
+                info->dli_fbase = (void*)g_orig_balls_mh;
+            }
+            return r;
+        }
+    }
+    return orig_dladdr ? orig_dladdr(addr, info) : 0;
+}
+#endif
 
 static int (*orig_sysctl)(int*, u_int, void*, size_t*, void*, size_t) = nullptr;
 static int hooked_sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
@@ -282,16 +375,78 @@ static int hooked_ioctl(int fd, unsigned long req, ...) {
     return orig_ioctl ? orig_ioctl(fd, req, argp) : -1;
 }
 
+static char g_balls_shadow[PATH_MAX] = {0};
+static bool is_main_balls_binary(const char* path);
+
+struct OrigBallsMemStream {
+    const uint8_t* data;
+    size_t len;
+    size_t pos;
+};
+
+static int orig_balls_mem_read(void* cookie, char* buf, int n) {
+    if (!cookie || !buf || n <= 0) return 0;
+    auto* ctx = static_cast<OrigBallsMemStream*>(cookie);
+    if (ctx->pos >= ctx->len) return 0;
+    size_t avail = ctx->len - ctx->pos;
+    size_t take = (size_t)n < avail ? (size_t)n : avail;
+    memcpy(buf, ctx->data + ctx->pos, take);
+    ctx->pos += take;
+    return (int)take;
+}
+
+static fpos_t orig_balls_mem_seek(void* cookie, fpos_t offset, int whence) {
+    if (!cookie) { errno = EINVAL; return -1; }
+    auto* ctx = static_cast<OrigBallsMemStream*>(cookie);
+    int64_t base = 0;
+    if (whence == SEEK_SET) base = 0;
+    else if (whence == SEEK_CUR) base = (int64_t)ctx->pos;
+    else if (whence == SEEK_END) base = (int64_t)ctx->len;
+    else { errno = EINVAL; return -1; }
+    int64_t next = base + (int64_t)offset;
+    if (next < 0) { errno = EINVAL; return -1; }
+    if ((uint64_t)next > (uint64_t)ctx->len) next = (int64_t)ctx->len;
+    ctx->pos = (size_t)next;
+    return (fpos_t)ctx->pos;
+}
+
+static int orig_balls_mem_close(void* cookie) {
+    free(cookie);
+    return 0;
+}
+
+static FILE* open_orig_balls_memfile(void) {
+    auto* ctx = static_cast<OrigBallsMemStream*>(malloc(sizeof(OrigBallsMemStream)));
+    if (!ctx) return nullptr;
+    ctx->data = kOrigBallsBin;
+    ctx->len  = kOrigBallsBin_len;
+    ctx->pos  = 0;
+    FILE* fp = funopen(ctx, orig_balls_mem_read, nullptr, orig_balls_mem_seek, orig_balls_mem_close);
+    if (!fp) {
+        free(ctx);
+        return nullptr;
+    }
+    return fp;
+}
+
 static int (*orig_stat)(const char*, struct stat*) = nullptr;
 static int hooked_stat(const char* p, struct stat* st) {
     if (is_jb_cpath(p)) { errno = ENOENT; return -1; }
-    return orig_stat ? orig_stat(p, st) : -1;
+    int r = orig_stat ? orig_stat(p, st) : -1;
+    if (r == 0 && st && is_main_balls_binary(p)) {
+        st->st_size = (off_t)kOrigBallsBin_len;
+    }
+    return r;
 }
 
 static int (*orig_lstat)(const char*, struct stat*) = nullptr;
 static int hooked_lstat(const char* p, struct stat* st) {
     if (is_jb_cpath(p)) { errno = ENOENT; return -1; }
-    return orig_lstat ? orig_lstat(p, st) : -1;
+    int r = orig_lstat ? orig_lstat(p, st) : -1;
+    if (r == 0 && st && is_main_balls_binary(p)) {
+        st->st_size = (off_t)kOrigBallsBin_len;
+    }
+    return r;
 }
 
 static int (*orig_access)(const char*, int) = nullptr;
@@ -300,19 +455,19 @@ static int hooked_access(const char* p, int mode) {
     return orig_access ? orig_access(p, mode) : -1;
 }
 
-static char g_balls_shadow[PATH_MAX] = {0};
-static bool is_main_balls_binary(const char* path);
-
 static FILE* (*orig_fopen)(const char*, const char*) = nullptr;
 static FILE* hooked_fopen(const char* p, const char* mode) {
     if (is_jb_cpath(p)) { errno = ENOENT; return nullptr; }
+    if (is_main_balls_binary(p) && mode && mode[0] == 'r') {
+        ac_probe_log("fopen main-balls -> orig_balls");
 #if ADD_ON_SHUMEI
-    // 数美 SmAppCollector 用 fopen/fread 读主执行文件 → 转给原版（cryptid=1）影子
-    if (g_balls_shadow[0] && is_main_balls_binary(p)) {
-        ac_probe_log("fopen main-balls -> shadow");
-        return orig_fopen ? orig_fopen(g_balls_shadow, mode) : nullptr;
-    }
+        if (g_balls_shadow[0]) {
+            return orig_fopen ? orig_fopen(g_balls_shadow, mode) : nullptr;
+        }
 #endif
+        FILE* mfp = open_orig_balls_memfile();
+        if (mfp) return mfp;
+    }
     return orig_fopen ? orig_fopen(p, mode) : nullptr;
 }
 
@@ -485,6 +640,11 @@ static int hooked_open(const char* path, int oflag, ...) {
         va_end(ap);
     }
 
+    if (is_jb_cpath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+
     if (is_main_balls_binary(path) && (oflag & O_ACCMODE) == O_RDONLY && orig_open) {
         int fd = orig_open("/dev/null", O_RDONLY);
         if (fd >= 0) {
@@ -546,15 +706,68 @@ static NSString* upper_md5_hex(const void* data, CC_LONG len) {
 }
 
 static void on_dyld_image_added(const struct mach_header* mh, intptr_t slide) {
-    Dl_info info;
-    if (dladdr(mh, &info) != 0 && info.dli_fname && strstr(info.dli_fname, "UnityFramework") != nullptr) {
+    (void)slide;
+    Dl_info info{};
+    int ok = orig_dladdr ? orig_dladdr(mh, &info) : dladdr(mh, &info);
+    if (ok != 0 && info.dli_fname && strstr(info.dli_fname, "UnityFramework") != nullptr) {
         install_sdk_guards();
     }
 }
 
+#if ENABLE_MAIN_HEADER_COMPAT
+static void init_orig_balls_compat_image(void) {
+    if (g_orig_balls_mh) return;
+    if (orig_dyld_get_image_header) {
+        g_real_main_mh = orig_dyld_get_image_header(0);
+    }
+    if (kOrigBallsBin_len < sizeof(struct mach_header_64)) return;
+
+    void* mem = orig_mmap
+        ? orig_mmap(nullptr, kOrigBallsBin_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+        : mmap(nullptr, kOrigBallsBin_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mem == MAP_FAILED || !mem) return;
+    memcpy(mem, kOrigBallsBin, kOrigBallsBin_len);
+
+    auto* hdr = reinterpret_cast<const struct mach_header_64*>(mem);
+    uint64_t text_vmaddr = 0x100000000ULL;
+    if (hdr->magic == MH_MAGIC_64) {
+        uintptr_t cur = reinterpret_cast<uintptr_t>(mem) + sizeof(struct mach_header_64);
+        uintptr_t end = cur + hdr->sizeofcmds;
+        uintptr_t max_end = reinterpret_cast<uintptr_t>(mem) + kOrigBallsBin_len;
+        if (end > max_end) end = max_end;
+        for (uint32_t i = 0; i < hdr->ncmds && cur + sizeof(struct load_command) <= end; i++) {
+            auto* lc = reinterpret_cast<const struct load_command*>(cur);
+            if (lc->cmdsize == 0 || cur + lc->cmdsize > end) break;
+            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                auto* seg = reinterpret_cast<const struct segment_command_64*>(cur);
+                if (strcmp(seg->segname, SEG_TEXT) == 0) {
+                    text_vmaddr = seg->vmaddr;
+                    break;
+                }
+            }
+            cur += lc->cmdsize;
+        }
+    }
+    (void)mprotect(mem, kOrigBallsBin_len, PROT_READ);
+    g_orig_balls_mh = reinterpret_cast<const struct mach_header*>(mem);
+    g_orig_balls_slide = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(mem) - static_cast<uintptr_t>(text_vmaddr));
+}
+#endif
+
 void install_l1_env_guards() {
     static dispatch_once_t l1Once;
     dispatch_once(&l1Once, ^{
+        // 记录本插件镜像基址与文件名，确保 dyld 枚举及 loadedImageNames 稳定过滤
+        Dl_info selfInfo{};
+        if (dladdr(reinterpret_cast<const void*>(&install_l1_env_guards), &selfInfo) != 0) {
+            g_self_mh = reinterpret_cast<const struct mach_header*>(selfInfo.dli_fbase);
+            if (selfInfo.dli_fname) {
+                const char* slash = strrchr(selfInfo.dli_fname, '/');
+                const char* bname = slash ? (slash + 1) : selfInfo.dli_fname;
+                strlcpy(g_self_image_base, bname, sizeof(g_self_image_base));
+            }
+        }
+
         // +load 阶段立即对齐原版签名 MD5 基线（不依赖 UnityFramework）
         NSString* cmsMd5 = upper_md5_hex(kOrigCmsPayload, sizeof(kOrigCmsPayload));
         NSString* entMd5 = upper_md5_hex(kOrigEntPayload, sizeof(kOrigEntPayload));
@@ -588,6 +801,7 @@ void install_l1_env_guards() {
         orig_dyld_get_image_name = (const char* (*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
         orig_dyld_get_image_header = (const struct mach_header* (*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_header");
         orig_dyld_get_image_vmaddr_slide = (intptr_t (*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_vmaddr_slide");
+        orig_dladdr = (int (*)(const void*, Dl_info*))dlsym(RTLD_DEFAULT, "dladdr");
         orig_sysctl = (int (*)(int*, u_int, void*, size_t*, void*, size_t))dlsym(RTLD_DEFAULT, "sysctl");
         orig_isatty = (int (*)(int))dlsym(RTLD_DEFAULT, "isatty");
         orig_getppid = (pid_t (*)(void))dlsym(RTLD_DEFAULT, "getppid");
@@ -612,6 +826,9 @@ void install_l1_env_guards() {
 #if ENABLE_IMP_HOOK
         orig_class_getMethodImplementation = (IMP (*)(Class, SEL))dlsym(RTLD_DEFAULT, "class_getMethodImplementation");
 #endif
+#if ENABLE_MAIN_HEADER_COMPAT
+        init_orig_balls_compat_image();
+#endif
 
 #if ENABLE_L1_ENV_GUARDS
         struct rebinding rebinds[] = {
@@ -626,6 +843,9 @@ void install_l1_env_guards() {
             {"_dyld_get_image_name", (void*)hooked_dyld_get_image_name, (void**)&orig_dyld_get_image_name},
             {"_dyld_get_image_header", (void*)hooked_dyld_get_image_header, (void**)&orig_dyld_get_image_header},
             {"_dyld_get_image_vmaddr_slide", (void*)hooked_dyld_get_image_vmaddr_slide, (void**)&orig_dyld_get_image_vmaddr_slide},
+#endif
+#if ENABLE_MAIN_HEADER_COMPAT
+            {"dladdr", (void*)hooked_dladdr, (void**)&orig_dladdr},
 #endif
 #endif // L1_G_DYLD
 #if L1_G_PROC
@@ -665,6 +885,11 @@ void install_l1_env_guards() {
         };
         rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
 #endif // ENABLE_L1_ENV_GUARDS
+    });
+
+    // 在 l1Once 块外注册 dyld 回调：若 UnityFramework 已加载，同步回调触发 install_sdk_guards 不会重入死锁 l1Once
+    static dispatch_once_t addImgOnce;
+    dispatch_once(&addImgOnce, ^{
         _dyld_register_func_for_add_image(on_dyld_image_added);
     });
 }
@@ -680,6 +905,7 @@ void install_l1_env_guards() {
 // 与“模拟器自产 token 过不了 892”同一类问题。修复：透传原实现，只留 probe 日志。
 // 12-30 14:33 后新日志：透传后 code=200/codeStr=success/token 40 字（原生），892 仍在
 // → 整块 swizzle 由 ENABLE_NTES_SWIZZLE 控制，=0 时不碰易盾任何方法（见其定义处注释）。
+#if ENABLE_NTES_SWIZZLE
 static IMP g_orig_ntes_setupTimer = nullptr;
 static void hooked_ntes_setupTimer(id self, SEL _cmd, id timer, id block) {
     ac_probe_log("NTES setupTimer");
@@ -691,18 +917,30 @@ static void hooked_ntes_registerTouch(id self, SEL _cmd, id event, id sceneId) {
     if (g_orig_ntes_registerTouch)
         ((void (*)(id, SEL, id, id))g_orig_ntes_registerTouch)(self, _cmd, event, sceneId);
 }
+static IMP g_orig_ntes_showCaptcha = nullptr;
 static void hooked_ntes_showCaptcha(id self, SEL _cmd, id view, id config, void (^onSuccess)(id), id onError, id onClose) {
     ac_probe_log("NTES showCaptcha");
-    if (onSuccess) onSuccess(nil);
+    if (g_orig_ntes_showCaptcha) {
+        ((void (*)(id, SEL, id, id, void (^)(id), id, id))g_orig_ntes_showCaptcha)(self, _cmd, view, config, onSuccess, onError, onClose);
+    } else if (onSuccess) {
+        onSuccess(nil);
+    }
 }
 static IMP g_orig_ntes_ioctl = nullptr;
-static id hooked_ntes_ioctl(id self, SEL _cmd, int cmd, id data) {
-    if (!g_orig_ntes_ioctl) return @"0";
-    id res = ((id (*)(id, SEL, int, id))g_orig_ntes_ioctl)(self, _cmd, cmd, data);
-    bob_log::logf("[AC-BYPASS] NTES ioctl cmd=%d -> %s", cmd,
-                  res ? [[res description] UTF8String] : "(nil)");
-    return res;   // 原样透传，不再按 root/jail/cheat 关键字改写（cmd==1 特判已撤）
+static id hooked_ntes_ioctl(id self, SEL _cmd, long cmd, id data) {
+    if (!g_orig_ntes_ioctl) return nil;
+    id res = ((id (*)(id, SEL, long, id))g_orig_ntes_ioctl)(self, _cmd, cmd, data);
+    if (cmd == 8) {
+        NSUInteger rlen = [res isKindOfClass:[NSString class]] ? ((NSString*)res).length : 0;
+        bob_log::logf("[compat] NTES ioctl cmd=8(GetYiDunOfflineToken) -> len=%lu %s",
+                      (unsigned long)rlen, res ? "non-nil" : "NIL");
+    } else {
+        bob_log::logf("[compat] NTES ioctl cmd=%ld -> %s", cmd,
+                      res ? [[res description] UTF8String] : "(nil)");
+    }
+    return res;   // 原样透传，保证 GetYiDunOfflineToken 与令牌回调时序与返回值一致
 }
+#endif
 
 // C 导出检测函数（UnityFramework 给 C# 的 DllImport）：__IsJailBroken / __IsPirated
 // 直接改函数头：mov w0,#0 ; ret —— 不依赖 Dobby
@@ -747,6 +985,7 @@ static NSArray* hooked_ret_empty_arr(id self, SEL _cmd) {
     ac_probe_log("empty_arr %s", sel_getName(_cmd));
     return @[];
 }
+#if ENABLE_NTES_SWIZZLE
 static IMP g_orig_ac_code = nullptr;
 static IMP g_orig_ac_codeStr = nullptr;
 static IMP g_orig_ac_token = nullptr;
@@ -768,6 +1007,53 @@ static NSString* hooked_ac_token(id self, SEL _cmd) {
                   t ? (unsigned long)t.length : 0UL, t ? "non-nil" : "NIL");
     return t;
 }
+#else
+static bool imp_in_plugin_image(IMP imp) {
+    if (!imp) return false;
+    Dl_info info{};
+    int ok = orig_dladdr ? orig_dladdr(reinterpret_cast<const void*>(imp), &info)
+                         : dladdr(reinterpret_cast<const void*>(imp), &info);
+    if (ok == 0) return false;
+    if (g_self_mh && info.dli_fbase == reinterpret_cast<const void*>(g_self_mh)) return true;
+    if (info.dli_fname) {
+        if (strcasestr(info.dli_fname, "libbob_plugin") != nullptr) return true;
+        if (g_self_image_base[0] && strcasestr(info.dli_fname, g_self_image_base) != nullptr) return true;
+    }
+    return false;
+}
+
+static void verify_ntes_methods_clean(void) {
+    static const char* kNtesSels[] = {
+        "init:callback:",
+        "getToken:withTimeout:useCache:",
+        "getTokenAsync:withTimeout:useCache:completeHandler:",
+        "ioctl:withData:",
+        "setupTimer:andTimerBlock:",
+        "registerTouchEvent:andSceneId:",
+        "showCaptcha:config:onSuccessBlock:onErrorBlock:onCloseBlock:",
+    };
+    int checked = 0;
+    int dirty = 0;
+    if (Class c = objc_getClass("NTESRiskUniPerception")) {
+        for (const char* sname : kNtesSels) {
+            Method m = class_getInstanceMethod(c, sel_registerName(sname));
+            if (!m) continue;
+            checked++;
+            if (imp_in_plugin_image(method_getImplementation(m))) dirty++;
+        }
+    }
+    static const char* kResSels[] = { "code", "codeStr", "token" };
+    if (Class rc = objc_getClass("AntiCheatResult")) {
+        for (const char* sname : kResSels) {
+            Method m = class_getInstanceMethod(rc, sel_registerName(sname));
+            if (!m) continue;
+            checked++;
+            if (imp_in_plugin_image(method_getImplementation(m))) dirty++;
+        }
+    }
+    bob_log::logf("[compat] NTES native IMP audit: checked=%d plugin_imp=%d (ENABLE_NTES_SWIZZLE=0)", checked, dirty);
+}
+#endif
 
 static IMP g_orig_turing_loadedImages = nullptr;
 static NSArray* hooked_turing_loadedImages(id self, SEL _cmd) {
@@ -775,11 +1061,17 @@ static NSArray* hooked_turing_loadedImages(id self, SEL _cmd) {
         ? ((NSArray* (*)(id, SEL))g_orig_turing_loadedImages)(self, _cmd)
         : @[];
     if (!orig) return @[];
+    NSString* selfName = g_self_image_base[0] ? [NSString stringWithUTF8String:g_self_image_base] : nil;
     NSMutableArray* filtered = [NSMutableArray arrayWithCapacity:orig.count];
     for (id item in orig) {
-        if ([item isKindOfClass:[NSString class]] &&
-            [((NSString*)item) rangeOfString:@"libbob_plugin" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            continue;
+        if ([item isKindOfClass:[NSString class]]) {
+            NSString* s = (NSString*)item;
+            if ([s rangeOfString:@"libbob_plugin" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                continue;
+            }
+            if (selfName.length > 0 && [s rangeOfString:selfName options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                continue;
+            }
         }
         [filtered addObject:item];
     }
@@ -825,15 +1117,35 @@ static void swizzle_both(const char* clsName, const char* selName, IMP newImp) {
     }
 }
 
-static volatile bool g_sdk_guards_done = false;
+static os_unfair_lock g_sdk_lock = OS_UNFAIR_LOCK_INIT;
+static bool g_sdk_turing_done = false;
+static std::atomic<bool> g_sdk_guards_done{false};
+
+bool is_sdk_guards_installed() {
+    return g_sdk_guards_done.load(std::memory_order_acquire);
+}
 
 void install_sdk_guards() {
     install_l1_env_guards();
+    if (g_sdk_guards_done.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    os_unfair_lock_lock(&g_sdk_lock);
+    if (!g_sdk_turing_done && objc_getClass("turing_3D6MXIYgOZGQcADBC")) {
+        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "isBeingDebugged", (IMP)hooked_ret_NO);
+        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "debuggingFlag", (IMP)hooked_ret_0);
+        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "rootFlag", (IMP)hooked_ret_0);
+        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "injectingImageNames", (IMP)hooked_ret_empty_arr);
+        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "loadedImageNames", (IMP)hooked_turing_loadedImages, &g_orig_turing_loadedImages);
+        g_sdk_turing_done = true;
+    }
+    os_unfair_lock_unlock(&g_sdk_lock);
 
     static dispatch_once_t sdkOnce;
     Class ntesCls = objc_getClass("NTESRiskUniPerception");
     if (!ntesCls) {
-        return; // UnityFramework 尚未加载完成，待延迟引擎启动时再补挂 ObjC 类
+        return;
     }
     dispatch_once(&sdkOnce, ^{
         // 1. 网易易盾 NTESRiskUniPerception + AntiCheatResult
@@ -842,10 +1154,12 @@ void install_sdk_guards() {
         swizzle_inst_method("NTESRiskUniPerception", "setupTimer:andTimerBlock:", (IMP)hooked_ntes_setupTimer, &g_orig_ntes_setupTimer);
         swizzle_inst_method("NTESRiskUniPerception", "registerTouchEvent:andSceneId:", (IMP)hooked_ntes_registerTouch, &g_orig_ntes_registerTouch);
         swizzle_inst_method("NTESRiskUniPerception", "ioctl:withData:", (IMP)hooked_ntes_ioctl, &g_orig_ntes_ioctl);
-        swizzle_inst_method("NTESRiskUniPerception", "showCaptcha:config:onSuccessBlock:onErrorBlock:onCloseBlock:", (IMP)hooked_ntes_showCaptcha);
+        swizzle_inst_method("NTESRiskUniPerception", "showCaptcha:config:onSuccessBlock:onErrorBlock:onCloseBlock:", (IMP)hooked_ntes_showCaptcha, &g_orig_ntes_showCaptcha);
         swizzle_inst_method("AntiCheatResult", "code", (IMP)hooked_ac_code, &g_orig_ac_code);
         swizzle_inst_method("AntiCheatResult", "codeStr", (IMP)hooked_ac_codeStr, &g_orig_ac_codeStr);
         swizzle_inst_method("AntiCheatResult", "token", (IMP)hooked_ac_token, &g_orig_ac_token);
+#else
+        verify_ntes_methods_clean();
 #endif
         bob_log::logf("[AC-BYPASS] NTES swizzle=%d (0=易盾全原生, 1=挂我们的IMP)", ENABLE_NTES_SWIZZLE);
 #if ADD_ON_SHUMEI
@@ -856,12 +1170,17 @@ void install_sdk_guards() {
         patch_ret_zero_export("_IsPirated");
 #endif
 
-        // 2. 腾讯图灵盾 turing_3D6MXIYgOZGQcADBC
-        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "isBeingDebugged", (IMP)hooked_ret_NO);
-        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "debuggingFlag", (IMP)hooked_ret_0);
-        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "rootFlag", (IMP)hooked_ret_0);
-        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "injectingImageNames", (IMP)hooked_ret_empty_arr);
-        swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "loadedImageNames", (IMP)hooked_turing_loadedImages, &g_orig_turing_loadedImages);
+        // 2. 腾讯图灵盾 turing_3D6MXIYgOZGQcADBC（若前置早装未命中，此处补齐）
+        os_unfair_lock_lock(&g_sdk_lock);
+        if (!g_sdk_turing_done) {
+            swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "isBeingDebugged", (IMP)hooked_ret_NO);
+            swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "debuggingFlag", (IMP)hooked_ret_0);
+            swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "rootFlag", (IMP)hooked_ret_0);
+            swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "injectingImageNames", (IMP)hooked_ret_empty_arr);
+            swizzle_cls_method("turing_3D6MXIYgOZGQcADBC", "loadedImageNames", (IMP)hooked_turing_loadedImages, &g_orig_turing_loadedImages);
+            g_sdk_turing_done = true;
+        }
+        os_unfair_lock_unlock(&g_sdk_lock);
 
         // 3. 友盟 / 数美 / 第三方越狱与盗版布尔位
         swizzle_cls_method("UMANUtil", "isDeviceJailBreak", (IMP)hooked_ret_NO);
@@ -886,7 +1205,28 @@ void install_sdk_guards() {
 #endif
 
         bob_log::logf("[AC-BYPASS] SDK guards installed (ntes/turing/umeng/extra)");
-        g_sdk_guards_done = true;
+        g_sdk_guards_done.store(true, std::memory_order_release);
+    });
+}
+
+void start_early_sdk_guard_poll() {
+    if (is_sdk_guards_installed()) return;
+    static dispatch_once_t pollOnce;
+    dispatch_once(&pollOnce, ^{
+        static dispatch_source_t s_poll = nullptr;
+        static std::atomic<int> s_ticks{0};
+        dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
+        s_poll = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+        dispatch_source_set_timer(s_poll, dispatch_time(DISPATCH_TIME_NOW, 0),
+                                  2 * NSEC_PER_MSEC, 1 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(s_poll, ^{
+            if (is_sdk_guards_installed() || s_ticks.fetch_add(1, std::memory_order_relaxed) >= 15000) {
+                dispatch_source_cancel(s_poll);
+                return;
+            }
+            install_sdk_guards();
+        });
+        dispatch_resume(s_poll);
     });
 }
 
@@ -924,32 +1264,36 @@ void install_guards(const char* orig_bundle_id) {
         Method m5 = class_getInstanceMethod(fmCls, @selector(fileExistsAtPath:));
         if (m5) g_orig_fileExists = method_setImplementation(m5, (IMP)hooked_fileExists);
 
+        Method m5b = class_getInstanceMethod(fmCls, @selector(fileExistsAtPath:isDirectory:));
+        if (m5b) g_orig_fileExistsIsDir = method_setImplementation(m5b, (IMP)hooked_fileExistsIsDir);
+
 #if ADD_ON_NSBUNDLE
         Method m6 = class_getInstanceMethod(bundleCls, @selector(pathForResource:ofType:));
         if (m6) g_orig_pathForResource = method_setImplementation(m6, (IMP)hooked_pathForResource);
+
+        Method m6b = class_getInstanceMethod(bundleCls, @selector(pathForResource:ofType:inDirectory:));
+        if (m6b) g_orig_pathForResourceInDir = method_setImplementation(m6b, (IMP)hooked_pathForResourceInDir);
+
+        Method m6c = class_getInstanceMethod(bundleCls, @selector(URLForResource:withExtension:));
+        if (m6c) g_orig_urlForResource = method_setImplementation(m6c, (IMP)hooked_urlForResource);
+
+        Method m6d = class_getInstanceMethod(bundleCls, @selector(URLForResource:withExtension:subdirectory:));
+        if (m6d) g_orig_urlForResourceSubdir = method_setImplementation(m6d, (IMP)hooked_urlForResourceSubdir);
 #endif
 
         install_sdk_guards();
-
-        // 2026-12-30 晚：安全 SDK 启动早期就完成环境采集（图灵盾 +0.7~1.8s 出 ticket，易盾 +11~14s init 回调），
-        // 而 SDK guards 原来要等 scene_controller 第一 tick（+12s，和易盾 init 同秒）才装上 → 太晚。
-        // 2ms 轮询：UnityFramework 的 ObjC 类一可查（objc_getClass 非 nil）就立刻 install_sdk_guards。
-        static dispatch_source_t s_poll = nullptr;
-        if (!s_poll) {
-            dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
-            s_poll = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-            dispatch_source_set_timer(s_poll, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC),
-                                      2 * NSEC_PER_MSEC, 1 * NSEC_PER_MSEC);
-            dispatch_source_set_event_handler(s_poll, ^{
-                if (g_sdk_guards_done) { dispatch_source_cancel(s_poll); return; }
-                install_sdk_guards();
-            });
-            dispatch_resume(s_poll);
-        }
+        start_early_sdk_guard_poll();
     });
 }
 
 } // namespace compat_guard
+
+__attribute__((constructor(101)))
+static void bob_compat_early_ctor(void) {
+    compat_guard::install_guards("com.juzi.balls");
+    compat_guard::install_sdk_guards();
+    compat_guard::start_early_sdk_guard_poll();
+}
 
 @interface BobCompatLoader : NSObject
 @end
@@ -957,5 +1301,7 @@ void install_guards(const char* orig_bundle_id) {
 @implementation BobCompatLoader
 + (void)load {
     compat_guard::install_guards("com.juzi.balls");
+    compat_guard::install_sdk_guards();
+    compat_guard::start_early_sdk_guard_poll();
 }
 @end

@@ -32,6 +32,7 @@ uint32_t g_lux_feed_mate = 0;
 bool g_lux_skin_enabled = false;
 bool g_lux_antidetect_once = false;
 bool g_lux_rank_enabled = false;
+bool g_lux_dual_enabled = false;
 lux_rank::HudState g_lux_rank_hud{};
 std::vector<uint32_t> g_lux_rank_pids;
 std::vector<lux_rank::Entry> g_lux_rank_entries;
@@ -117,8 +118,10 @@ il2cpp::Vector3 g_last_out_joy = {0, 0, 0};
 
 void resolve_symbols_if_needed(uint64_t now_ms) {
     if (!g_guards_installed) {
-        compat_guard::install_sdk_guards();
-        g_guards_installed = true;
+        if (!compat_guard::is_sdk_guards_installed()) {
+            compat_guard::install_sdk_guards();
+        }
+        g_guards_installed = compat_guard::is_sdk_guards_installed();
     }
     if (g_status.camera_ready && g_status.core_ready && g_status.spit_cmd_ready && g_status.skin_ready) {
         return;
@@ -678,23 +681,25 @@ void tick_main_thread(uint64_t now_ms) {
     // 7. 吐球（实战原生 C# 链路 + CD 清零 + 微抖动）
     spit_mod::tick_frame(now_ms, core, self_pid);
 
-    // 8. LUX 复刻模块：视野/时间/帧锁 guard（避免与 #1/#4 双重抢写，默认由原版 #1/#4 接管） + 双端联动调度
+    // 8. LUX 复刻模块：视野/时间/帧锁 guard + 双端联动调度（默认 opt-in 关闭，未开启不初始化不轮询）
     {
-        static int s_lux_boot = 0;
+        static int s_lux_dual_boot = 0;
         static bool s_lux_vg_enabled = false;
-        if (s_lux_boot == 0 && il2cpp::is_ready()) {
+        if (g_lux_dual_enabled && s_lux_dual_boot == 0 && il2cpp::is_ready()) {
             lux_dual::init();
-            s_lux_boot = 1;
+            s_lux_dual_boot = 1;
         }
-        if (s_lux_boot == 1) {
-            if (s_lux_vg_enabled) {
-                lux_vg::init();
-                lux_vg::set_view_scale_mode(cfg.view_enabled ? 3 : 0, cfg.view_scale);
-                lux_vg::set_time_scale(cfg.time_scale, cfg.time_scale > 1.0f);
-                lux_vg::set_frame_lock(cfg.target_fps > 0, cfg.target_fps);
-                lux_vg::tick(now_ms);
-            }
+        if (s_lux_vg_enabled && il2cpp::is_ready()) {
+            lux_vg::init();
+            lux_vg::set_view_scale_mode(cfg.view_enabled ? 3 : 0, cfg.view_scale);
+            lux_vg::set_time_scale(cfg.time_scale, cfg.time_scale > 1.0f);
+            lux_vg::set_frame_lock(cfg.target_fps > 0, cfg.target_fps);
+            lux_vg::tick(now_ms);
+        }
+        if (g_lux_dual_enabled && s_lux_dual_boot == 1) {
             lux_dual::tick(now_ms);
+        }
+        if (g_lux_dual_enabled || g_lux_burst.active()) {
             lux_touch::pump(g_lux_burst, (double)now_ms);
         }
     }
@@ -785,6 +790,11 @@ void lux_skin_set_enabled(bool en) { g_lux_skin_enabled = en; }
 void lux_antidetect_run_once() { g_lux_antidetect_once = true; }
 void lux_rank_set_enabled(bool en) { g_lux_rank_enabled = en; }
 bool lux_rank_enabled() { return g_lux_rank_enabled; }
+void lux_dual_set_enabled(bool en) {
+    g_lux_dual_enabled = en;
+    if (!en) lux_dual::stop();
+}
+bool lux_dual_enabled() { return g_lux_dual_enabled; }
 
 void on_app_background() {
     spit_mod::set_holding(false);

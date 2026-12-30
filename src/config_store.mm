@@ -99,9 +99,13 @@ void load() {
     }
     fclose(fp);
 
-    // 自动迁移旧版配置（放宽视野 1.00~2.50x 与吐球间隔 12~150ms，便于明显分辨）
-    if (cfg_schema < 40) {
+    // 自动迁移旧版配置（schema 41: 默认关闭常驻修改项，恢复干净基线，仍可在面板手动开启）
+    if (cfg_schema < 41) {
+        g_settings.view_enabled = false;
         g_settings.desktop_view = false;
+        g_settings.skinless = false;
+        g_settings.skinless_in_match = false;
+        g_settings.block_update = false;
         if (g_settings.view_scale > 2.50f || g_settings.view_scale < 1.00f) g_settings.view_scale = 1.65f;
         if (g_settings.desktop_scale > 2.50f || g_settings.desktop_scale < 1.20f) g_settings.desktop_scale = 2.00f;
         if (g_settings.spit_ms < 12 || g_settings.spit_ms > 150) g_settings.spit_ms = 25;
@@ -120,7 +124,7 @@ void load() {
 void save() {
     FILE* fp = fopen(config_path().UTF8String, "w");
     if (!fp) return;
-    fprintf(fp, "cfg_schema=40\n");
+    fprintf(fp, "cfg_schema=41\n");
     fprintf(fp, "view_enabled=%d\n",      g_settings.view_enabled ? 1 : 0);
     fprintf(fp, "desktop_view=%d\n",      g_settings.desktop_view ? 1 : 0);
     fprintf(fp, "view_smooth=%d\n",       g_settings.view_smooth ? 1 : 0);

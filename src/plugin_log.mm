@@ -255,6 +255,7 @@ void bob_log_ns(NSString* fmt, ...) {
 
 // ======================= 全量诊断采集（模块偏移栈 / 弹窗 / FD / 镜像基址 / stderr） =======================
 
+#if ENABLE_FULL_LOG
 static std::string format_offset_backtrace(int max_frames, int skip_frames) {
     void* frames[32];
     int n = backtrace(frames, 32);
@@ -284,6 +285,7 @@ static std::string format_offset_backtrace(int max_frames, int skip_frames) {
     }
     return out;
 }
+#endif
 
 static void collect_visible_texts(UIView* root, NSMutableArray<NSString*>* out, int depth) {
     if (!root || depth > 8 || out.count >= 24) return;
@@ -314,6 +316,7 @@ static void collect_visible_texts(UIView* root, NSMutableArray<NSString*>* out, 
     }
 }
 
+#if ENABLE_FULL_LOG
 static void (*g_orig_present_vc)(id, SEL, UIViewController*, BOOL, void (^)(void)) = nullptr;
 
 static void bob_swizzled_present_vc(id self, SEL _cmd, UIViewController* vc, BOOL animated, void (^completion)(void)) {
@@ -412,12 +415,13 @@ static void start_stderr_tee(void) {
     }
     pthread_attr_destroy(&attr);
 }
+#endif
 
 namespace bob_log {
 
 const char* log_path() {
     (void)bob_log_path_ns();
-    return g_log_cpath[0] ? g_log_cpath : "/tmp/ac_bypass.log";
+    return g_log_cpath[0] ? g_log_cpath : "/tmp/bob_dbg.log";
 }
 
 void flush_sync() {
@@ -533,6 +537,7 @@ void dump_ui_snapshot() {
 }
 
 void install_full_capture() {
+#if ENABLE_FULL_LOG
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Method m = class_getInstanceMethod([UIViewController class], @selector(presentViewController:animated:completion:));
@@ -573,11 +578,34 @@ void install_full_capture() {
         dump_image_table();
         logf("[full-log] capture installed (presentVC+UIWindow off_bt + IMG + FD + stderr tee, rot=10MB)");
     });
+#endif
+}
+
+static void cleanup_legacy_sandbox_files(void) {
+    NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString* doc = dirs.firstObject;
+    if (doc.length > 0) {
+        NSArray<NSString*>* oldDocFiles = @[
+            @"ac_bypass.log", @"ac_bypass.log.1",
+            @"ac_compat.log", @"ac_compat.log.1",
+            @"cloud_manifest.json"
+        ];
+        for (NSString* name in oldDocFiles) {
+            NSString* p = [doc stringByAppendingPathComponent:name];
+            if (p.fileSystemRepresentation) (void)unlink(p.fileSystemRepresentation);
+        }
+    }
+    NSString* tmp = NSTemporaryDirectory();
+    if (tmp.length > 0) {
+        NSString* shadow = [tmp stringByAppendingPathComponent:@"balls_shadow.bin"];
+        if (shadow.fileSystemRepresentation) (void)unlink(shadow.fileSystemRepresentation);
+    }
 }
 
 void install_crash_handlers() {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        cleanup_legacy_sandbox_files();
         (void)bob_log_path_ns();
         bob_log_start_uploader();
         g_prev_exc_handler = NSGetUncaughtExceptionHandler();

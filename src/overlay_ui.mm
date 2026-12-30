@@ -1296,6 +1296,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 
 - (void)onResetConfig {
     bob_cfg::reset_defaults();
+    compat_guard::set_block_update(bob_cfg::get().block_update);
     [self applyAntiRecordState:NO];
     [self applyDisplayLinkFps];
     [self refreshComboFabTitle];
@@ -1429,8 +1430,10 @@ static void bob_plugin_entry(void) {
     bob_log::install_full_capture();
 #endif
     bob_log::logf("bob_plugin v3.8 Pro loaded | log=%s", bob_log::log_path());
-    compat_guard::install_sdk_guards();
     bob_cfg::load();
+    compat_guard::set_block_update(bob_cfg::get().block_update);
+    compat_guard::install_sdk_guards();
+    compat_guard::start_early_sdk_guard_poll();
     cloud_upd::load_cached();
     cloud_upd::fetch_async(kCloudManifestURL);
 

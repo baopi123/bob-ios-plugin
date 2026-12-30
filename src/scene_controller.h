@@ -36,5 +36,7 @@ void lux_skin_set_enabled(bool en);
 void lux_antidetect_run_once();
 void lux_rank_set_enabled(bool en);
 bool lux_rank_enabled();
+void lux_dual_set_enabled(bool en);
+bool lux_dual_enabled();
 
 } // namespace scene_ctrl
