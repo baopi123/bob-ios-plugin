@@ -297,6 +297,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     }
     self.overlayWindow.windowLevel = UIWindowLevelAlert + 200;
     self.overlayWindow.backgroundColor = [UIColor clearColor];
+    compat_guard::register_hidden_window(self.overlayWindow);
 
     BobOverlayVC *vc = [[BobOverlayVC alloc] init];
     vc.view.backgroundColor = [UIColor clearColor];

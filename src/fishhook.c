@@ -132,6 +132,15 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
 static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
                                      const struct mach_header *header,
                                      intptr_t slide) {
+    static const void *s_self_fbase = NULL;
+    if (!s_self_fbase) {
+        Dl_info self_info;
+        if (dladdr((const void *)&rebind_symbols, &self_info) != 0) {
+            s_self_fbase = self_info.dli_fbase;
+        }
+    }
+    if (s_self_fbase && (const void *)header == s_self_fbase) return;
+
     Dl_info info;
     if (dladdr(header, &info) == 0) return;
 
@@ -172,7 +181,9 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
         cur_seg_cmd = (segment_command_t *)cur;
         if (cur_seg_cmd->cmd == LC_SEGMENT_ARCH_DEPENDENT) {
             if (strcmp(cur_seg_cmd->segname, SEG_DATA) != 0 &&
-                strcmp(cur_seg_cmd->segname, "__DATA_CONST") != 0) {
+                strcmp(cur_seg_cmd->segname, "__DATA_CONST") != 0 &&
+                strcmp(cur_seg_cmd->segname, "__AUTH") != 0 &&
+                strcmp(cur_seg_cmd->segname, "__AUTH_CONST") != 0) {
                 continue;
             }
             for (uint32_t j = 0; j < cur_seg_cmd->nsects; j++) {
