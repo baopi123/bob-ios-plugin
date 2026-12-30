@@ -36,6 +36,7 @@ using fn_method_get_param_t        = const void* (*)(const MethodInfo*, uint32_t
 using fn_method_get_return_type_t  = const void* (*)(const MethodInfo*);
 using fn_method_get_flags_t        = uint32_t (*)(const MethodInfo*, uint32_t*);
 using fn_type_get_type_t           = int (*)(const void*);
+using fn_resolve_icall_t           = void* (*)(const char*);
 
 void*                      g_uf_handle = nullptr;
 uintptr_t                  g_uf_base = 0;
@@ -67,6 +68,7 @@ fn_method_get_param_t      p_method_get_param = nullptr;
 fn_method_get_return_type_t p_method_get_return_type = nullptr;
 fn_method_get_flags_t      p_method_get_flags = nullptr;
 fn_type_get_type_t         p_type_get_type = nullptr;
+fn_resolve_icall_t         p_resolve_icall = nullptr;
 std::atomic<void*>         g_captured_scene_mgr{nullptr};
 bool g_ready = false;
 
@@ -115,6 +117,11 @@ void* resolve_uf_symbol(const char* sym_name) {
     return resolve_symbol_with_va(sym_name, fallback_va);
 }
 
+void* resolve_icall(const char* name) {
+    if (!name || !p_resolve_icall) return nullptr;
+    return p_resolve_icall(name);
+}
+
 bool init() {
     if (g_ready) return true;
     p_domain_get            = (fn_domain_get_t)resolve_symbol_with_va("il2cpp_domain_get", 0x1712364);
@@ -145,6 +152,7 @@ bool init() {
     p_method_get_return_type = (fn_method_get_return_type_t)resolve_symbol_with_va("il2cpp_method_get_return_type", 0x1712778);
     p_method_get_flags      = (fn_method_get_flags_t)resolve_symbol_with_va("il2cpp_method_get_flags", 0x17127a8);
     p_type_get_type         = (fn_type_get_type_t)resolve_symbol_with_va("il2cpp_type_get_type", 0x1712908);
+    p_resolve_icall         = (fn_resolve_icall_t)resolve_symbol_with_va("il2cpp_resolve_icall", 0x1711d78);
 
     if (p_domain_get && p_domain_get_assemblies && p_assembly_get_image &&
         p_class_from_name && p_class_get_field && p_field_get_offset) {

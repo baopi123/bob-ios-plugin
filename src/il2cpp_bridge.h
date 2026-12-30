@@ -21,6 +21,7 @@ struct Vector4 { float x, y, z, w; };
 bool init();
 bool is_ready();
 void* resolve_uf_symbol(const char* sym_name);
+void* resolve_icall(const char* name);
 Thread* thread_attach();
 
 Class* find_class(const char* name_space, const char* class_name);

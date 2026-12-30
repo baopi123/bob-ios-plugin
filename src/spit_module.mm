@@ -9,13 +9,26 @@
 namespace spit_mod {
 
 namespace {
+using fn_transport_send_t = int (*)(void*, uint32_t, const uint8_t*, uint32_t, uint32_t);
+
 il2cpp::Class*            g_cls_core = nullptr;
-const il2cpp::MethodInfo* g_m_send_spit = nullptr;    // GameCoreCenter.SendSpit() (verified live in ac_bypass(6))
+il2cpp::Class*            g_cls_local_data = nullptr;
+il2cpp::Class*            g_cls_net_udp = nullptr;
+il2cpp::FieldInfo*        g_f_udp_ptr = nullptr;      // UnityNetwork.NetUdpClient.UdpPtr (static)
+
+const il2cpp::MethodInfo* g_m_btn_feeding = nullptr;  // LocalDataManager.set_BtnIsFeeding(bool)
+int                       g_btn_feeding_pt = -1;
+const il2cpp::MethodInfo* g_m_feed_btn_up = nullptr;  // LocalDataManager.set_FeedBtnUp(bool)
+int                       g_feed_btn_up_pt = -1;
+const il2cpp::MethodInfo* g_m_skill_press = nullptr;  // GameCoreCenter.set_skillFeedPress(bool)
+int                       g_skill_press_pt = -1;
+
+const il2cpp::MethodInfo* g_m_send_spit = nullptr;    // GameCoreCenter.SendSpit()
 const il2cpp::MethodInfo* g_m_free_press = nullptr;   // GameCoreCenter.FreeTypePress(bool/int)
 int                       g_free_press_ptype = -1;
 const il2cpp::MethodInfo* g_m_free_click = nullptr;   // GameCoreCenter.FreeTypeClick(bool/int)
 int                       g_free_click_ptype = -1;
-size_t                    g_off_last_spit = 0;        // GameCoreCenter.lastSendSpiting (0x470 only, no wildcard writes)
+size_t                    g_off_last_spit = 0;        // GameCoreCenter.lastSendSpiting (0x470)
 int                       g_type_last_spit = -1;
 bool                      g_logged_init = false;
 
@@ -25,6 +38,7 @@ std::atomic<uint32_t> g_sent_count{0};
 uint64_t              g_last_fire_ms = 0;
 uint32_t              g_rng_state = 0x13579bdfu;
 bool                  g_was_pressed = false;
+bool                  g_csharp_feed_held = false;
 bool                  g_active_want = false;
 int                   g_send_exc_streak = 0;
 bool                  g_send_disabled = false;
@@ -32,6 +46,8 @@ int                   g_free_exc_streak = 0;
 bool                  g_free_disabled = false;
 int                   g_click_exc_streak = 0;
 bool                  g_click_disabled = false;
+int                   g_cs_exc_streak = 0;
+bool                  g_cs_disabled = false;
 const char*           g_mode_name = "NONE";
 
 bool is_safe_primitive_ret(int rt) {
@@ -43,10 +59,12 @@ bool valid_core(void* core_inst) {
     return il2cpp::is_instance_of(core_inst, g_cls_core);
 }
 
-bool call_bool_or_int_method(const il2cpp::MethodInfo* mi, int ptype, void* core_inst, bool val,
+bool call_bool_or_int_method(const il2cpp::MethodInfo* mi, int ptype, void* obj, bool val,
                              int& exc_streak, bool& disabled) {
-    if (disabled || !mi || !valid_core(core_inst) || !il2cpp::is_readable_mem(core_inst, 0x200)) return false;
-    void* target = il2cpp::method_is_static(mi) ? nullptr : core_inst;
+    if (disabled || !mi) return false;
+    bool is_st = il2cpp::method_is_static(mi);
+    if (!is_st && (!il2cpp::is_valid_ptr(obj) || !il2cpp::is_readable_mem(obj, 0x200))) return false;
+    void* target = is_st ? nullptr : obj;
     il2cpp::Object* exc = nullptr;
     if (ptype == 0x02) {
         uint8_t b = val ? 1 : 0;
@@ -68,13 +86,33 @@ bool call_bool_or_int_method(const il2cpp::MethodInfo* mi, int ptype, void* core
 }
 
 bool call_free_type_press(void* core_inst, bool pressed) {
+    if (!valid_core(core_inst)) return false;
     return call_bool_or_int_method(g_m_free_press, g_free_press_ptype, core_inst, pressed,
                                    g_free_exc_streak, g_free_disabled);
 }
 
 bool call_free_type_click(void* core_inst, bool pressed) {
+    if (!valid_core(core_inst)) return false;
     return call_bool_or_int_method(g_m_free_click, g_free_click_ptype, core_inst, pressed,
                                    g_click_exc_streak, g_click_disabled);
+}
+
+bool set_csharp_feed_state(void* core_inst, bool pressed) {
+    if (g_cs_disabled || !valid_core(core_inst)) return false;
+    bool any_ok = false;
+    if (g_m_btn_feeding) {
+        any_ok |= call_bool_or_int_method(g_m_btn_feeding, g_btn_feeding_pt, nullptr, pressed,
+                                          g_cs_exc_streak, g_cs_disabled);
+    }
+    if (g_m_skill_press) {
+        any_ok |= call_bool_or_int_method(g_m_skill_press, g_skill_press_pt, core_inst, pressed,
+                                          g_cs_exc_streak, g_cs_disabled);
+    }
+    if (g_m_feed_btn_up) {
+        any_ok |= call_bool_or_int_method(g_m_feed_btn_up, g_feed_btn_up_pt, nullptr, pressed,
+                                          g_cs_exc_streak, g_cs_disabled);
+    }
+    return any_ok;
 }
 
 bool call_send_spit(void* core_inst) {
@@ -89,6 +127,34 @@ bool call_send_spit(void* core_inst) {
         return false;
     }
     g_send_exc_streak = 0;
+    return true;
+}
+
+// Direct UnityNetwork.NetUdpClient.UdpPtr -> transport -> vtable[+0x48](transport, 0x2f, {0x08, 0x02}, 2, 0)
+bool send_via_udp_ptr(void** out_udp, void** out_transport) {
+    if (out_udp) *out_udp = nullptr;
+    if (out_transport) *out_transport = nullptr;
+    if (!g_f_udp_ptr) return false;
+    void* udp_ptr = nullptr;
+    if (!il2cpp::get_static_field_value(g_f_udp_ptr, &udp_ptr)) return false;
+    if (out_udp) *out_udp = udp_ptr;
+    if (!il2cpp::is_valid_ptr(udp_ptr) || !il2cpp::is_readable_mem(udp_ptr, sizeof(void*))) return false;
+
+    void* transport = nullptr;
+    memcpy(&transport, udp_ptr, sizeof(void*));
+    if (out_transport) *out_transport = transport;
+    if (!il2cpp::is_valid_ptr(transport) || !il2cpp::is_readable_mem(transport, sizeof(void*))) return false;
+
+    void* vtable = nullptr;
+    memcpy(&vtable, transport, sizeof(void*));
+    if (!il2cpp::is_valid_ptr(vtable) || !il2cpp::is_readable_mem(vtable, 0x58)) return false;
+
+    void* send_fn = nullptr;
+    memcpy(&send_fn, reinterpret_cast<const uint8_t*>(vtable) + 0x48, sizeof(void*));
+    if (!il2cpp::is_valid_ptr(send_fn)) return false;
+
+    static const uint8_t kFeedPayload[2] = { 0x08, 0x02 };
+    reinterpret_cast<fn_transport_send_t>(send_fn)(transport, 0x2fu, kFeedPayload, 2u, 0u);
     return true;
 }
 
@@ -108,6 +174,39 @@ void init_symbols() {
     g_cls_core = il2cpp::find_class("", sym.core_center_class.c_str());
     if (!g_cls_core) return;
 
+    g_cls_net_udp = il2cpp::find_class("UnityNetwork", "NetUdpClient");
+    if (g_cls_net_udp) {
+        il2cpp::FieldInfo* fu = il2cpp::find_field(g_cls_net_udp, "UdpPtr");
+        if (fu && il2cpp::field_is_static(fu)) {
+            g_f_udp_ptr = fu;
+        }
+    }
+
+    g_cls_local_data = il2cpp::find_class("", "LocalDataManager");
+    if (g_cls_local_data) {
+        if (const il2cpp::MethodInfo* mf = il2cpp::find_method(g_cls_local_data, "set_BtnIsFeeding", 1)) {
+            int pt = il2cpp::method_param_type(mf, 0);
+            if ((pt == 0x02 || pt == 0x08) && is_safe_primitive_ret(il2cpp::method_return_type(mf))) {
+                g_m_btn_feeding = mf;
+                g_btn_feeding_pt = pt;
+            }
+        }
+        if (const il2cpp::MethodInfo* mu = il2cpp::find_method(g_cls_local_data, "set_FeedBtnUp", 1)) {
+            int pt = il2cpp::method_param_type(mu, 0);
+            if ((pt == 0x02 || pt == 0x08) && is_safe_primitive_ret(il2cpp::method_return_type(mu))) {
+                g_m_feed_btn_up = mu;
+                g_feed_btn_up_pt = pt;
+            }
+        }
+    }
+
+    if (const il2cpp::MethodInfo* msp = il2cpp::find_method(g_cls_core, "set_skillFeedPress", 1)) {
+        int pt = il2cpp::method_param_type(msp, 0);
+        if ((pt == 0x02 || pt == 0x08) && is_safe_primitive_ret(il2cpp::method_return_type(msp))) {
+            g_m_skill_press = msp;
+            g_skill_press_pt = pt;
+        }
+    }
     if (const il2cpp::MethodInfo* ms = il2cpp::find_method(g_cls_core, "SendSpit", 0)) {
         if (is_safe_primitive_ret(il2cpp::method_return_type(ms))) {
             g_m_send_spit = ms;
@@ -140,22 +239,26 @@ void init_symbols() {
         }
     }
 
-    if (g_m_send_spit)       g_mode_name = "SendSpit";
+    if (g_f_udp_ptr)         g_mode_name = "UdpPtr";
+    else if (g_m_skill_press || g_m_btn_feeding) g_mode_name = "CSharpFeed";
+    else if (g_m_send_spit)  g_mode_name = "SendSpit";
     else if (g_m_free_click) g_mode_name = "FreeClick";
     else if (g_m_free_press) g_mode_name = "FreeHold";
 
     if (!g_logged_init) {
         g_logged_init = true;
-        bob_log::logf("[spit-init] mode=%s sendSpit=%p freePress=%p(pt=%d) freeClick=%p(pt=%d) cd0=0x%llx(t=%d)",
-                      g_mode_name, (const void*)g_m_send_spit,
-                      (const void*)g_m_free_press, g_free_press_ptype,
-                      (const void*)g_m_free_click, g_free_click_ptype,
-                      (unsigned long long)g_off_last_spit, g_type_last_spit);
+        bob_log::logf("[spit-init] mode=%s udpPtr=%p btnFeed=%p skillPress=%p feedUp=%p sendSpit=%p cd0=0x%llx",
+                      g_mode_name, (const void*)g_f_udp_ptr,
+                      (const void*)g_m_btn_feeding, (const void*)g_m_skill_press,
+                      (const void*)g_m_feed_btn_up, (const void*)g_m_send_spit,
+                      (unsigned long long)g_off_last_spit);
     }
 }
 
 bool is_ready() {
-    return g_m_send_spit != nullptr || g_m_free_click != nullptr || g_m_free_press != nullptr;
+    return g_f_udp_ptr != nullptr || g_m_skill_press != nullptr ||
+           g_m_btn_feeding != nullptr || g_m_send_spit != nullptr ||
+           g_m_free_click != nullptr || g_m_free_press != nullptr;
 }
 
 const char* mode_tag() { return g_mode_name; }
@@ -168,37 +271,55 @@ uint32_t sent_count() { return g_sent_count.load(); }
 bool fire_once(void* core_inst, uint32_t self_pid) {
     if (self_pid == 0 || !il2cpp::is_valid_ptr(core_inst)) return false;
     init_symbols();
-    if (!valid_core(core_inst) || !il2cpp::is_readable_mem(core_inst, 0x200)) return false;
 
-    // Only clear the single verified lastSendSpiting field (0x470), never wildcard-overwrite unknown fields
-    if (g_off_last_spit >= 0x20) {
-        if (g_type_last_spit == 0x0d) il2cpp::write_field<double>(core_inst, g_off_last_spit, 0.0);
-        else if (g_type_last_spit == 0x0c) il2cpp::write_field<float>(core_inst, g_off_last_spit, 0.0f);
+    void* dbg_udp = nullptr;
+    void* dbg_tr = nullptr;
+    bool fired = false;
+
+    // 1. Primary: direct NetUdpClient.UdpPtr -> transport -> vtable[+0x48](0x2f, {0x08, 0x02}, 2, 0)
+    if (send_via_udp_ptr(&dbg_udp, &dbg_tr)) {
+        g_mode_name = "UdpPtr";
+        if (g_csharp_feed_held && valid_core(core_inst)) {
+            set_csharp_feed_state(core_inst, false);
+            g_csharp_feed_held = false;
+        }
+        fired = true;
     }
 
-    bool fired = false;
-    if (call_send_spit(core_inst)) {
-        g_mode_name = "SendSpit";
-        fired = true;
-    } else if (!g_click_disabled && g_m_free_click) {
-        if (call_free_type_click(core_inst, true)) {
-            call_free_type_click(core_inst, false);
-            g_mode_name = "FreeClick";
+    // 2. Fallback (offline/tutorial or when UdpPtr is null): full C# feed state + SendSpit
+    if (!fired && valid_core(core_inst) && il2cpp::is_readable_mem(core_inst, 0x200)) {
+        if (g_off_last_spit >= 0x20) {
+            if (g_type_last_spit == 0x0d) il2cpp::write_field<double>(core_inst, g_off_last_spit, 0.0);
+            else if (g_type_last_spit == 0x0c) il2cpp::write_field<float>(core_inst, g_off_last_spit, 0.0f);
+        }
+        if (!g_csharp_feed_held && set_csharp_feed_state(core_inst, true)) {
+            g_csharp_feed_held = true;
+            g_mode_name = "CSharpFeed";
             fired = true;
         }
-    } else if (!g_free_disabled && g_m_free_press) {
-        if (call_free_type_press(core_inst, true)) {
-            g_was_pressed = true;
-            g_mode_name = "FreeHold";
+        if (call_send_spit(core_inst)) {
+            if (!fired) g_mode_name = "SendSpit";
             fired = true;
+        } else if (!fired && !g_click_disabled && g_m_free_click) {
+            if (call_free_type_click(core_inst, true)) {
+                call_free_type_click(core_inst, false);
+                g_mode_name = "FreeClick";
+                fired = true;
+            }
+        } else if (!fired && !g_free_disabled && g_m_free_press) {
+            if (call_free_type_press(core_inst, true)) {
+                g_was_pressed = true;
+                g_mode_name = "FreeHold";
+                fired = true;
+            }
         }
     }
 
     if (fired) {
         uint32_t cnt = g_sent_count.fetch_add(1) + 1;
         if (cnt == 1 || (cnt % 50) == 0) {
-            bob_log::logf("[spit] cnt=%u mode=%s cd0=0x%llx",
-                          cnt, g_mode_name, (unsigned long long)g_off_last_spit);
+            bob_log::logf("[spit] cnt=%u mode=%s udp=%p tr=%p csHeld=%d",
+                          cnt, g_mode_name, dbg_udp, dbg_tr, g_csharp_feed_held ? 1 : 0);
         }
     }
     return fired;
@@ -207,6 +328,7 @@ bool fire_once(void* core_inst, uint32_t self_pid) {
 void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
     if (self_pid == 0 || !il2cpp::is_valid_ptr(core_inst)) {
         g_was_pressed = false;
+        g_csharp_feed_held = false;
         g_active_want = false;
         g_burst_rem.store(0);
         return;
@@ -218,19 +340,16 @@ void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
     bool want = (g_holding.load() || cfg.spit_enabled || burst);
 
     if (!want) {
+        if (g_csharp_feed_held && valid_core(core_inst)) {
+            set_csharp_feed_state(core_inst, false);
+        }
         if (g_was_pressed && valid_core(core_inst)) {
             call_free_type_press(core_inst, false);
         }
+        g_csharp_feed_held = false;
         g_was_pressed = false;
         g_active_want = false;
         return;
-    }
-
-    // Keep official FreeTypePress(true) state synchronized while spitting
-    if (!g_was_pressed && g_m_free_press && valid_core(core_inst)) {
-        if (call_free_type_press(core_inst, true)) {
-            g_was_pressed = true;
-        }
     }
 
     int base_ms = (cfg.spit_ms > 0) ? cfg.spit_ms : (1000 / (cfg.spit_rate > 0 ? cfg.spit_rate : 16));
@@ -242,8 +361,8 @@ void tick_frame(uint64_t now_ms, void* core_inst, uint32_t self_pid) {
         g_last_fire_ms = now_ms;
         fire_once(core_inst, self_pid);
         if (burst) {
-            int rem = g_burst_rem.load();
-            if (rem > 0) g_burst_rem.store(rem - 1);
+            int rem = g_burst_rem.fetch_sub(1) - 1;
+            if (rem <= 0) g_burst_rem.store(0);
         }
     }
 }
