@@ -43,7 +43,7 @@
 #endif
 
 static NSString* g_orig_bundle_id = @"com.juzi.balls";
-static NSString* g_spoof_version  = @"19.7.7";
+static NSString* g_spoof_version  = @"19.7.6";
 static BOOL      g_block_update   = NO;
 static os_unfair_lock g_info_cache_lock = OS_UNFAIR_LOCK_INIT;
 

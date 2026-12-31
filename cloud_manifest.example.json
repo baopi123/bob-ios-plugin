@@ -1,6 +1,6 @@
 {
   "version": "cloud-v2.2",
-  "spoof_version": "19.7.7",
+  "spoof_version": "19.7.6",
   "notice": "已启用去强制更新 + 全花式合球宏 + 摇杆HUD + 语音解禁",
   "camera_class": "CameraFollow",
   "view_divisor_field": "viewScale_divisor",

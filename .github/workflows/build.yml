@@ -63,7 +63,7 @@ jobs:
             build/libbob_plugin.dylib \
             "build/${IPA_NAME}" \
             --version "${SPOOF_VER}" \
-            --build-version "${BUILD_NUM}"
+            --build-version "29"
 
           python3 -c "import zipfile; z=zipfile.ZipFile('build/${IPA_NAME}'); p=[n for n in z.namelist() if 'PlugIns/notification.service.appex' in n]; print(f'[VERIFY] PlugIns/notification.service.appex entries={len(p)} sample={p[:5]}')"
 
