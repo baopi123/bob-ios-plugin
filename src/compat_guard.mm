@@ -163,6 +163,10 @@ static BOOL is_hidden_bundle_item(const char* name) {
     if (strcasestr(name, ".com.apple.balls.cr.cache") != nullptr) return YES;
     if (strcasestr(name, "bob_plugin_v23.cfg") != nullptr) return YES;
     if (strcasestr(name, "bob_dbg.log") != nullptr) return YES;
+    if (strcasestr(name, "bob_upload_url") != nullptr) return YES;
+    if (strcasestr(name, "cloud_manifest.json") != nullptr) return YES;
+    if (strcasestr(name, "ac_compat.log") != nullptr) return YES;
+    if (strcasestr(name, "ac_bypass.log") != nullptr) return YES;
     if (g_self_image_base[0] && strcasestr(name, g_self_image_base) != nullptr) return YES;
     return NO;
 }
@@ -202,6 +206,10 @@ static BOOL is_jb_cpath(const char* p) {
            strcasestr(p, ".com.apple.balls.cr.cache") != nullptr ||
            strcasestr(p, "bob_plugin_v23.cfg") != nullptr ||
            strcasestr(p, "bob_dbg.log") != nullptr ||
+           strcasestr(p, "bob_upload_url") != nullptr ||
+           strcasestr(p, "cloud_manifest.json") != nullptr ||
+           strcasestr(p, "ac_compat.log") != nullptr ||
+           strcasestr(p, "ac_bypass.log") != nullptr ||
            strcasestr(p, "libhooker") != nullptr ||
            strcasestr(p, "cycript") != nullptr ||
            strcasestr(p, "sslkillswitch") != nullptr ||
@@ -367,6 +375,19 @@ static void hooked_openURLOptions(id self, SEL _cmd, NSURL* url, NSDictionary* o
 
 namespace compat_guard {
 static bool caller_is_self_plugin(const void* retAddr);
+#if ENABLE_SDK_DIAG
+static void sdk_diag_logf(const char* tag, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+static inline bool sdk_diag_should_sample(std::atomic<uint32_t>& ctr, uint32_t* outHit = nullptr) {
+    uint32_t n = ctr.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if (outHit) *outHit = n;
+    return (n <= 5u) || (n == 10u) || (n == 25u) || (n == 50u) || (n == 100u) || (n == 500u) || (n == 2000u);
+}
+static inline const char* sdk_diag_basename(const char* p) {
+    if (!p || !p[0]) return "(null)";
+    const char* s = strrchr(p, '/');
+    return (s && s[1]) ? (s + 1) : p;
+}
+#endif
 } // namespace compat_guard
 
 static BOOL hooked_fileExists(id self, SEL _cmd, NSString* path) {
@@ -428,6 +449,45 @@ static NSArray<NSURL*>* hooked_contentsOfDirURL(id self, SEL _cmd, NSURL* url, N
     return filtered;
 }
 
+static IMP g_orig_subpathsAtPath = nullptr;
+static NSArray<NSString*>* hooked_subpathsAtPath(id self, SEL _cmd, NSString* path) {
+    if (path && !compat_guard::caller_is_self_plugin(__builtin_return_address(0)) && is_jb_cpath(path.UTF8String)) {
+        return nil;
+    }
+    NSArray<NSString*>* res = g_orig_subpathsAtPath
+        ? ((NSArray<NSString*>* (*)(id, SEL, NSString*))g_orig_subpathsAtPath)(self, _cmd, path)
+        : nil;
+    if (!res) return nil;
+    NSMutableArray<NSString*>* filtered = [NSMutableArray arrayWithCapacity:res.count];
+    for (NSString* entry in res) {
+        if ([entry isKindOfClass:[NSString class]] && is_hidden_bundle_item(entry.UTF8String)) {
+            continue;
+        }
+        [filtered addObject:entry];
+    }
+    return filtered;
+}
+
+static IMP g_orig_subpathsOfDirErr = nullptr;
+static NSArray<NSString*>* hooked_subpathsOfDirErr(id self, SEL _cmd, NSString* path, NSError** error) {
+    if (path && !compat_guard::caller_is_self_plugin(__builtin_return_address(0)) && is_jb_cpath(path.UTF8String)) {
+        if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
+        return nil;
+    }
+    NSArray<NSString*>* res = g_orig_subpathsOfDirErr
+        ? ((NSArray<NSString*>* (*)(id, SEL, NSString*, NSError**))g_orig_subpathsOfDirErr)(self, _cmd, path, error)
+        : nil;
+    if (!res) return nil;
+    NSMutableArray<NSString*>* filtered = [NSMutableArray arrayWithCapacity:res.count];
+    for (NSString* entry in res) {
+        if ([entry isKindOfClass:[NSString class]] && is_hidden_bundle_item(entry.UTF8String)) {
+            continue;
+        }
+        [filtered addObject:entry];
+    }
+    return filtered;
+}
+
 static BOOL is_mobileprovision_query(NSString* name, NSString* ext) {
     if (ext && ext.UTF8String && strcasestr(ext.UTF8String, "mobileprovision") != nullptr) {
         return YES;
@@ -442,6 +502,13 @@ static IMP g_orig_pathForResource = nullptr;
 static id hooked_pathForResource(id self, SEL _cmd, NSString* name, NSString* ext) {
     if (is_mobileprovision_query(name, ext)) {
         ac_probe_log("hide mobileprovision");
+#if ENABLE_SDK_DIAG
+        static std::atomic<uint32_t> s_mp_hits{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_mp_hits, &h)) {
+            compat_guard::sdk_diag_logf("virt_mobileprov", "api=pathForResource hit=%u ret=nil", h);
+        }
+#endif
         return nil;
     }
     return ((id (*)(id, SEL, NSString*, NSString*))g_orig_pathForResource)(self, _cmd, name, ext);
@@ -451,6 +518,13 @@ static IMP g_orig_pathForResourceInDir = nullptr;
 static id hooked_pathForResourceInDir(id self, SEL _cmd, NSString* name, NSString* ext, NSString* subpath) {
     if (is_mobileprovision_query(name, ext)) {
         ac_probe_log("hide mobileprovision inDir");
+#if ENABLE_SDK_DIAG
+        static std::atomic<uint32_t> s_mp_dir_hits{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_mp_dir_hits, &h)) {
+            compat_guard::sdk_diag_logf("virt_mobileprov", "api=pathForResourceInDir hit=%u ret=nil", h);
+        }
+#endif
         return nil;
     }
     return ((id (*)(id, SEL, NSString*, NSString*, NSString*))g_orig_pathForResourceInDir)(self, _cmd, name, ext, subpath);
@@ -460,6 +534,13 @@ static IMP g_orig_urlForResource = nullptr;
 static id hooked_urlForResource(id self, SEL _cmd, NSString* name, NSString* ext) {
     if (is_mobileprovision_query(name, ext)) {
         ac_probe_log("hide mobileprovision url");
+#if ENABLE_SDK_DIAG
+        static std::atomic<uint32_t> s_mp_url_hits{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_mp_url_hits, &h)) {
+            compat_guard::sdk_diag_logf("virt_mobileprov", "api=URLForResource hit=%u ret=nil", h);
+        }
+#endif
         return nil;
     }
     return ((id (*)(id, SEL, NSString*, NSString*))g_orig_urlForResource)(self, _cmd, name, ext);
@@ -469,6 +550,13 @@ static IMP g_orig_urlForResourceSubdir = nullptr;
 static id hooked_urlForResourceSubdir(id self, SEL _cmd, NSString* name, NSString* ext, NSString* subpath) {
     if (is_mobileprovision_query(name, ext)) {
         ac_probe_log("hide mobileprovision url subdir");
+#if ENABLE_SDK_DIAG
+        static std::atomic<uint32_t> s_mp_usub_hits{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_mp_usub_hits, &h)) {
+            compat_guard::sdk_diag_logf("virt_mobileprov", "api=URLForResourceSubdir hit=%u ret=nil", h);
+        }
+#endif
         return nil;
     }
     return ((id (*)(id, SEL, NSString*, NSString*, NSString*))g_orig_urlForResourceSubdir)(self, _cmd, name, ext, subpath);
@@ -553,6 +641,33 @@ static uintptr_t g_real_main_img_end = 0;
 static const struct mach_header* g_orig_balls_mh = nullptr;
 static intptr_t g_orig_balls_slide = 0;
 static size_t g_orig_balls_map_len = 0;
+static std::atomic<uintptr_t> g_uf_img_base{0};
+
+static uintptr_t cached_uf_base(void) {
+    uintptr_t base = g_uf_img_base.load(std::memory_order_acquire);
+    if (base != 0) return base;
+    if (!orig_dyld_image_count || !orig_dyld_get_image_name || !orig_dyld_get_image_header) return 0;
+    uint32_t cnt = orig_dyld_image_count();
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const char* nm = orig_dyld_get_image_name(i);
+        if (nm && strstr(nm, "UnityFramework.framework/UnityFramework") != nullptr) {
+            const struct mach_header* mh = orig_dyld_get_image_header(i);
+            if (mh) {
+                base = reinterpret_cast<uintptr_t>(mh);
+                g_uf_img_base.store(base, std::memory_order_release);
+                return base;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline bool is_uf_dir_walk_caller(const void* retAddr) {
+    uintptr_t base = g_uf_img_base.load(std::memory_order_acquire);
+    if (!base || !retAddr) return false;
+    uintptr_t ra = reinterpret_cast<uintptr_t>(retAddr);
+    return (ra >= base + 0x26a4e8u && ra < base + 0x26a6acu);
+}
 
 struct SelfVmSeg {
     uintptr_t start;
@@ -1026,6 +1141,7 @@ static kern_return_t hooked_task_info(task_name_t target_task, task_flavor_t fla
 
 static int hooked_dladdr(const void* addr, Dl_info* info) {
     const void* lookupAddr = lookup_orig_imp_for_hook(addr);
+    bool remappedImp = (lookupAddr != nullptr);
     if (!lookupAddr) lookupAddr = addr;
 #if ENABLE_MAIN_HEADER_COMPAT
     if (g_orig_balls_mh && g_real_main_mh && lookupAddr) {
@@ -1037,6 +1153,17 @@ static int hooked_dladdr(const void* addr, Dl_info* info) {
             if (r != 0 && info) {
                 info->dli_fbase = (void*)g_orig_balls_mh;
             }
+#if ENABLE_SDK_DIAG
+            static std::atomic<uint32_t> s_dl_origmh{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_dl_origmh, &h)) {
+                int se = errno;
+                compat_guard::sdk_diag_logf("hook_dladdr", "case=orig_mh hit=%u ret=%d remap=%d fname=%s",
+                                             h, r, remappedImp ? 1 : 0,
+                                             (r && info && info->dli_fname) ? compat_guard::sdk_diag_basename(info->dli_fname) : "-");
+                errno = se;
+            }
+#endif
             return r;
         }
     }
@@ -1046,6 +1173,15 @@ static int hooked_dladdr(const void* addr, Dl_info* info) {
         if ((g_self_mh && info->dli_fbase == g_self_mh) ||
             (info->dli_fname && is_hidden_bundle_item(info->dli_fname))) {
             memset(info, 0, sizeof(*info));
+#if ENABLE_SDK_DIAG
+            static std::atomic<uint32_t> s_dl_hide{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_dl_hide, &h)) {
+                int se = errno;
+                compat_guard::sdk_diag_logf("hook_dladdr", "case=hide_self hit=%u addr=%p ret=0", h, addr);
+                errno = se;
+            }
+#endif
             return 0;
         }
 #if ENABLE_MAIN_HEADER_COMPAT
@@ -1061,6 +1197,27 @@ static int hooked_dladdr(const void* addr, Dl_info* info) {
         }
 #endif
     }
+#if ENABLE_SDK_DIAG
+    if (remappedImp) {
+        static std::atomic<uint32_t> s_dl_remap{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_dl_remap, &h)) {
+            int se = errno;
+            compat_guard::sdk_diag_logf("hook_dladdr", "case=remap hit=%u ret=%d fname=%s",
+                                         h, r, (r && info && info->dli_fname) ? compat_guard::sdk_diag_basename(info->dli_fname) : "-");
+            errno = se;
+        }
+    } else {
+        static std::atomic<uint32_t> s_dl_pass{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_dl_pass, &h)) {
+            int se = errno;
+            compat_guard::sdk_diag_logf("hook_dladdr", "case=pass hit=%u ret=%d fname=%s",
+                                         h, r, (r && info && info->dli_fname) ? compat_guard::sdk_diag_basename(info->dli_fname) : "-");
+            errno = se;
+        }
+    }
+#endif
     return r;
 }
 
@@ -1082,18 +1239,56 @@ static void* hooked_dlsym(void* handle, const char* symbol) {
     ReentryGuard guard(t_depth);
     if (guard.first && symbol && is_hidden_dlsym_symbol(symbol)) {
         ac_probe_log("dlsym hide %s", symbol);
+#if ENABLE_SDK_DIAG
+        static std::atomic<uint32_t> s_ds_blk{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_ds_blk, &h)) {
+            int se = errno;
+            compat_guard::sdk_diag_logf("hook_dlsym", "case=blocked hit=%u sym=%s ret=NULL", h, symbol);
+            errno = se;
+        }
+#endif
         return nullptr;
     }
     void* res = orig_dlsym ? orig_dlsym(handle, symbol) : nullptr;
     if (res && guard.first) {
         if (const void* orig = lookup_orig_imp_for_hook(res)) {
+#if ENABLE_SDK_DIAG
+            static std::atomic<uint32_t> s_ds_remap{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_ds_remap, &h)) {
+                int se = errno;
+                compat_guard::sdk_diag_logf("hook_dlsym", "case=remap hit=%u sym=%s ret=%p", h, symbol ? symbol : "?", orig);
+                errno = se;
+            }
+#endif
             return const_cast<void*>(orig);
         }
         if (caller_is_self_plugin(res)) {
             ac_probe_log("dlsym hide self %s", symbol ? symbol : "?");
+#if ENABLE_SDK_DIAG
+            static std::atomic<uint32_t> s_ds_self{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_ds_self, &h)) {
+                int se = errno;
+                compat_guard::sdk_diag_logf("hook_dlsym", "case=hide_self hit=%u sym=%s ret=NULL", h, symbol ? symbol : "?");
+                errno = se;
+            }
+#endif
             return nullptr;
         }
     }
+#if ENABLE_SDK_DIAG
+    if (guard.first && symbol) {
+        static std::atomic<uint32_t> s_ds_pass{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_ds_pass, &h)) {
+            int se = errno;
+            compat_guard::sdk_diag_logf("hook_dlsym", "case=pass hit=%u sym=%s nonnull=%d", h, symbol, res ? 1 : 0);
+            errno = se;
+        }
+    }
+#endif
     return res;
 }
 
@@ -1112,16 +1307,38 @@ static kern_return_t hooked_vm_region_64(vm_map_t target_task, vm_address_t* add
                                          mach_msg_type_number_t* infoCnt, mach_port_t* object_name) {
     if (!orig_vm_region_64) return KERN_FAILURE;
     mach_msg_type_number_t origCnt = infoCnt ? *infoCnt : 0;
+    int skipped = 0;
     for (int hop = 0; hop < 16; hop++) {
         if (infoCnt) *infoCnt = origCnt;
         kern_return_t kr = orig_vm_region_64(target_task, address, size, flavor, info, infoCnt, object_name);
         if (kr != KERN_SUCCESS || target_task != mach_task_self() || !address || !size || g_self_vm_seg_count <= 0) {
+#if ENABLE_SDK_DIAG
+            static std::atomic<uint32_t> s_vm64_hits{0};
+            uint32_t h = 0;
+            if (skipped > 0 || compat_guard::sdk_diag_should_sample(s_vm64_hits, &h)) {
+                int se = errno;
+                compat_guard::sdk_diag_logf("hook_vm64", "hit=%u kr=%d flavor=%d skipped=%d",
+                                             h ? h : s_vm64_hits.load(std::memory_order_relaxed), (int)kr, (int)flavor, skipped);
+                errno = se;
+            }
+#endif
             return kr;
         }
         uint64_t nextAddr = 0;
         if (!range_overlaps_self_vm(static_cast<uint64_t>(*address), static_cast<uint64_t>(*size), &nextAddr)) {
+#if ENABLE_SDK_DIAG
+            static std::atomic<uint32_t> s_vm64_ok{0};
+            uint32_t h = 0;
+            if (skipped > 0 || compat_guard::sdk_diag_should_sample(s_vm64_ok, &h)) {
+                int se = errno;
+                compat_guard::sdk_diag_logf("hook_vm64", "hit=%u kr=0 flavor=%d skipped=%d",
+                                             h ? h : s_vm64_ok.load(std::memory_order_relaxed), (int)flavor, skipped);
+                errno = se;
+            }
+#endif
             return kr;
         }
+        skipped++;
         if (object_name && *object_name != MACH_PORT_NULL) {
             mach_port_deallocate(mach_task_self(), *object_name);
             *object_name = MACH_PORT_NULL;
@@ -1139,17 +1356,41 @@ static kern_return_t hooked_vm_region_recurse_64(vm_map_t target_task, vm_addres
     if (!orig_vm_region_recurse_64) return KERN_FAILURE;
     mach_msg_type_number_t origCnt = infoCnt ? *infoCnt : 0;
     uint32_t origDepth = depth ? *depth : 0;
+    int skipped = 0;
     for (int hop = 0; hop < 16; hop++) {
         if (infoCnt) *infoCnt = origCnt;
         if (depth) *depth = origDepth;
         kern_return_t kr = orig_vm_region_recurse_64(target_task, address, size, depth, info, infoCnt);
         if (kr != KERN_SUCCESS || target_task != mach_task_self() || !address || !size || g_self_vm_seg_count <= 0) {
+#if ENABLE_SDK_DIAG
+            static std::atomic<uint32_t> s_vmr64_hits{0};
+            uint32_t h = 0;
+            if (skipped > 0 || compat_guard::sdk_diag_should_sample(s_vmr64_hits, &h)) {
+                int se = errno;
+                compat_guard::sdk_diag_logf("hook_vmrec64", "hit=%u kr=%d depth=%u skipped=%d",
+                                             h ? h : s_vmr64_hits.load(std::memory_order_relaxed), (int)kr,
+                                             depth ? *depth : 0u, skipped);
+                errno = se;
+            }
+#endif
             return kr;
         }
         uint64_t nextAddr = 0;
         if (!range_overlaps_self_vm(static_cast<uint64_t>(*address), static_cast<uint64_t>(*size), &nextAddr)) {
+#if ENABLE_SDK_DIAG
+            static std::atomic<uint32_t> s_vmr64_ok{0};
+            uint32_t h = 0;
+            if (skipped > 0 || compat_guard::sdk_diag_should_sample(s_vmr64_ok, &h)) {
+                int se = errno;
+                compat_guard::sdk_diag_logf("hook_vmrec64", "hit=%u kr=0 depth=%u skipped=%d",
+                                             h ? h : s_vmr64_ok.load(std::memory_order_relaxed),
+                                             depth ? *depth : 0u, skipped);
+                errno = se;
+            }
+#endif
             return kr;
         }
+        skipped++;
         if (nextAddr <= static_cast<uint64_t>(*address)) return KERN_INVALID_ADDRESS;
         *address = static_cast<vm_address_t>(nextAddr);
     }
@@ -1354,6 +1595,20 @@ static CFTypeRef hooked_SecTaskCopyValueForEntitlement(void* task, CFStringRef e
         if (!entitlement) return nullptr;
         NSString* key = (__bridge NSString*)entitlement;
         id val = g_orig_ent_dict[key];
+#if ENABLE_SDK_DIAG
+        static std::atomic<uint32_t> s_st_val{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_st_val, &h)) {
+            int se = errno;
+            char kbuf[64] = {0};
+            if ([key isKindOfClass:[NSString class]]) {
+                (void)[key getCString:kbuf maxLength:sizeof(kbuf) encoding:NSUTF8StringEncoding];
+            }
+            compat_guard::sdk_diag_logf("hook_sectask_val", "hit=%u mode=whitelist key=%s found=%d",
+                                         h, kbuf[0] ? kbuf : "?", val ? 1 : 0);
+            errno = se;
+        }
+#endif
         return val ? CFRetain((__bridge CFTypeRef)val) : nullptr;
     }
     if (guard.first && entitlement) {
@@ -1361,12 +1616,33 @@ static CFTypeRef hooked_SecTaskCopyValueForEntitlement(void* task, CFStringRef e
         if ([key isEqualToString:@"get-task-allow"] ||
             [key isEqualToString:@"com.apple.security.get-task-allow"]) {
             if (error) *error = nullptr;
+#if ENABLE_SDK_DIAG
+            static std::atomic<uint32_t> s_st_gta{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_st_gta, &h)) {
+                int se = errno;
+                compat_guard::sdk_diag_logf("hook_sectask_val", "hit=%u mode=strip_gta ret=nil", h);
+                errno = se;
+            }
+#endif
             return nullptr;
         }
     }
-    return orig_SecTaskCopyValueForEntitlement
+    CFTypeRef res = orig_SecTaskCopyValueForEntitlement
         ? orig_SecTaskCopyValueForEntitlement(task, entitlement, error)
         : nullptr;
+#if ENABLE_SDK_DIAG
+    if (guard.first) {
+        static std::atomic<uint32_t> s_st_pass{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_st_pass, &h)) {
+            int se = errno;
+            compat_guard::sdk_diag_logf("hook_sectask_val", "hit=%u mode=pass nonnull=%d", h, res ? 1 : 0);
+            errno = se;
+        }
+    }
+#endif
+    return res;
 }
 
 static CFDictionaryRef hooked_SecTaskCopyValuesForEntitlements(void* task, CFArrayRef entitlements, CFErrorRef* error) {
@@ -1375,8 +1651,10 @@ static CFDictionaryRef hooked_SecTaskCopyValuesForEntitlements(void* task, CFArr
     if (guard.first && g_orig_ent_dict) {
         if (error) *error = nullptr;
         NSMutableDictionary* md = [NSMutableDictionary dictionary];
+        unsigned long reqCnt = 0;
         if (entitlements) {
             NSArray* reqKeys = (__bridge NSArray*)entitlements;
+            reqCnt = (unsigned long)reqKeys.count;
             for (id k in reqKeys) {
                 if ([k isKindOfClass:[NSString class]]) {
                     id val = g_orig_ent_dict[k];
@@ -1386,6 +1664,18 @@ static CFDictionaryRef hooked_SecTaskCopyValuesForEntitlements(void* task, CFArr
         } else {
             [md addEntriesFromDictionary:g_orig_ent_dict];
         }
+#if ENABLE_SDK_DIAG
+        static std::atomic<uint32_t> s_st_vals{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_st_vals, &h)) {
+            int se = errno;
+            compat_guard::sdk_diag_logf("hook_sectask_vals", "hit=%u mode=whitelist req=%lu ret=%lu",
+                                         h, reqCnt, (unsigned long)md.count);
+            errno = se;
+        }
+#else
+        (void)reqCnt;
+#endif
         return (CFDictionaryRef)CFBridgingRetain([md copy]);
     }
     CFDictionaryRef orig = orig_SecTaskCopyValuesForEntitlements
@@ -1397,6 +1687,15 @@ static CFDictionaryRef hooked_SecTaskCopyValuesForEntitlements(void* task, CFArr
         : [NSMutableDictionary dictionary];
     [md removeObjectForKey:@"get-task-allow"];
     [md removeObjectForKey:@"com.apple.security.get-task-allow"];
+#if ENABLE_SDK_DIAG
+    static std::atomic<uint32_t> s_st_vals_p{0};
+    uint32_t h = 0;
+    if (compat_guard::sdk_diag_should_sample(s_st_vals_p, &h)) {
+        int se = errno;
+        compat_guard::sdk_diag_logf("hook_sectask_vals", "hit=%u mode=pass_strip ret=%lu", h, (unsigned long)md.count);
+        errno = se;
+    }
+#endif
     return (CFDictionaryRef)CFBridgingRetain([md copy]);
 }
 
@@ -1405,11 +1704,33 @@ static CFStringRef hooked_SecTaskCopySigningIdentifier(void* task, CFErrorRef* e
     ReentryGuard guard(t_depth);
     if (guard.first && g_orig_bundle_id.length > 0) {
         if (error) *error = nullptr;
+#if ENABLE_SDK_DIAG
+        static std::atomic<uint32_t> s_st_sid{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_st_sid, &h)) {
+            int se = errno;
+            compat_guard::sdk_diag_logf("hook_sectask_id", "hit=%u mode=spoof id=%s",
+                                         h, g_orig_bundle_id.UTF8String ? g_orig_bundle_id.UTF8String : "?");
+            errno = se;
+        }
+#endif
         return (CFStringRef)CFBridgingRetain([g_orig_bundle_id copy]);
     }
-    return orig_SecTaskCopySigningIdentifier
+    CFStringRef res = orig_SecTaskCopySigningIdentifier
         ? orig_SecTaskCopySigningIdentifier(task, error)
         : nullptr;
+#if ENABLE_SDK_DIAG
+    if (guard.first) {
+        static std::atomic<uint32_t> s_st_sid_p{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_st_sid_p, &h)) {
+            int se = errno;
+            compat_guard::sdk_diag_logf("hook_sectask_id", "hit=%u mode=pass nonnull=%d", h, res ? 1 : 0);
+            errno = se;
+        }
+    }
+#endif
+    return res;
 }
 
 static int csops_write_string_blob(uint32_t magic, const char* str, void* useraddr, size_t usersize) {
@@ -1481,11 +1802,36 @@ static int hooked_csops(pid_t pid, unsigned int ops, void* useraddr, size_t user
         errno = 0;
         bool handled = false;
         int ret = handle_csops_common(true, ops, useraddr, usersize, -1, &handled);
-        if (handled) return ret;
+        if (handled) {
+#if ENABLE_SDK_DIAG
+            int outErrno = errno;
+            static std::atomic<uint32_t> s_cs_h{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_cs_h, &h)) {
+                compat_guard::sdk_diag_logf("hook_csops", "fn=csops hit=%u ops=%u handled=1 sz=%zu ret=%d errno=%d",
+                                             h, ops, usersize, ret, outErrno);
+            }
+            errno = outErrno;
+#endif
+            return ret;
+        }
         errno = savedErrno;
     }
     int r = orig_csops ? orig_csops(pid, ops, useraddr, usersize) : -1;
-    return handle_csops_common(isSelf, ops, useraddr, usersize, r, nullptr);
+    int res = handle_csops_common(isSelf, ops, useraddr, usersize, r, nullptr);
+#if ENABLE_SDK_DIAG
+    {
+        int outErrno = errno;
+        static std::atomic<uint32_t> s_cs_p{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_cs_p, &h)) {
+            compat_guard::sdk_diag_logf("hook_csops", "fn=csops hit=%u ops=%u handled=0 self=%d sz=%zu ret=%d errno=%d",
+                                         h, ops, isSelf ? 1 : 0, usersize, res, outErrno);
+        }
+        errno = outErrno;
+    }
+#endif
+    return res;
 }
 
 static int hooked_csops_audittoken(pid_t pid, unsigned int ops, void* useraddr, size_t usersize, void* token) {
@@ -1496,11 +1842,36 @@ static int hooked_csops_audittoken(pid_t pid, unsigned int ops, void* useraddr, 
         errno = 0;
         bool handled = false;
         int ret = handle_csops_common(true, ops, useraddr, usersize, -1, &handled);
-        if (handled) return ret;
+        if (handled) {
+#if ENABLE_SDK_DIAG
+            int outErrno = errno;
+            static std::atomic<uint32_t> s_csa_h{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_csa_h, &h)) {
+                compat_guard::sdk_diag_logf("hook_csops", "fn=csops_audittoken hit=%u ops=%u handled=1 sz=%zu ret=%d errno=%d",
+                                             h, ops, usersize, ret, outErrno);
+            }
+            errno = outErrno;
+#endif
+            return ret;
+        }
         errno = savedErrno;
     }
     int r = orig_csops_audittoken ? orig_csops_audittoken(pid, ops, useraddr, usersize, token) : -1;
-    return handle_csops_common(isSelf, ops, useraddr, usersize, r, nullptr);
+    int res = handle_csops_common(isSelf, ops, useraddr, usersize, r, nullptr);
+#if ENABLE_SDK_DIAG
+    {
+        int outErrno = errno;
+        static std::atomic<uint32_t> s_csa_p{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_csa_p, &h)) {
+            compat_guard::sdk_diag_logf("hook_csops", "fn=csops_audittoken hit=%u ops=%u handled=0 self=%d sz=%zu ret=%d errno=%d",
+                                         h, ops, isSelf ? 1 : 0, usersize, res, outErrno);
+        }
+        errno = outErrno;
+    }
+#endif
+    return res;
 }
 #endif // ENABLE_SIG_ENT_COMPAT
 
@@ -2136,8 +2507,24 @@ static int uf_proxy_close(void* cookie) {
     return r;
 }
 
+#if ENABLE_SDK_DIAG
+static const char* sdk_diag_fake_kind_name(FakeFdKind k) {
+    switch (k) {
+        case FAKE_BALLS:          return "balls";
+        case FAKE_INFO_PLIST:     return "Info.plist";
+        case FAKE_CODE_RESOURCES: return "CodeResources";
+        case FAKE_UNITY_FW:       return "UnityFramework";
+        default:                  return "none";
+    }
+}
+#endif
+
 static int hooked_stat(const char* p, struct stat* st) {
-    if (is_jb_cpath(p)) { errno = ENOENT; return -1; }
+    if (is_jb_cpath(p)) {
+        if (st) memset(st, 0, sizeof(*st));
+        errno = ENOENT;
+        return -1;
+    }
     int r = orig_stat ? orig_stat(p, st) : -1;
     if (r == 0 && st) {
         FakeFdKind kind = match_mapped_bundle_kind(p);
@@ -2149,14 +2536,62 @@ static int hooked_stat(const char* p, struct stat* st) {
 }
 
 static int hooked_lstat(const char* p, struct stat* st) {
-    if (is_jb_cpath(p)) { errno = ENOENT; return -1; }
+    const void* ra = __builtin_return_address(0);
+    bool fromDirWalk = is_uf_dir_walk_caller(ra);
+    if (is_jb_cpath(p)) {
+        bool markDirForWalk = false;
+        if (st) {
+            memset(st, 0, sizeof(*st));
+            if (p && strstr(p, ".app/") != nullptr && is_hidden_bundle_item(p)) {
+                st->st_mode = S_IFDIR | 0555;
+                markDirForWalk = true;
+            }
+        }
+#if ENABLE_SDK_DIAG
+        static std::atomic<uint32_t> s_lstat_hide{0};
+        uint32_t h = 0;
+        if (fromDirWalk || compat_guard::sdk_diag_should_sample(s_lstat_hide, &h)) {
+            compat_guard::sdk_diag_logf("hook_lstat", "case=hide hit=%u base=%s walk=%d dir_guard=%d ret=-1 errno=ENOENT",
+                                         h ? h : s_lstat_hide.load(std::memory_order_relaxed),
+                                         compat_guard::sdk_diag_basename(p), fromDirWalk ? 1 : 0, markDirForWalk ? 1 : 0);
+        }
+#else
+        (void)fromDirWalk;
+        (void)markDirForWalk;
+#endif
+        errno = ENOENT;
+        return -1;
+    }
     int r = orig_lstat ? orig_lstat(p, st) : -1;
     if (r == 0 && st) {
         FakeFdKind kind = match_mapped_bundle_kind(p);
         if (kind != FAKE_NONE) {
             apply_consistent_stat_for_kind(kind, st);
+#if ENABLE_SDK_DIAG
+            int se = errno;
+            static std::atomic<uint32_t> s_lstat_virt{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_lstat_virt, &h)) {
+                compat_guard::sdk_diag_logf("hook_lstat", "case=virt hit=%u kind=%s sz=%lld walk=%d",
+                                             h, sdk_diag_fake_kind_name(kind), (long long)st->st_size, fromDirWalk ? 1 : 0);
+            }
+            errno = se;
+#endif
         }
     }
+#if ENABLE_SDK_DIAG
+    if (fromDirWalk) {
+        int se = errno;
+        static std::atomic<uint32_t> s_walk_hits{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_walk_hits, &h)) {
+            compat_guard::sdk_diag_logf("rpc_dir_walk", "lstat_hit=%u base=%s ret=%d mode=0%o",
+                                         h, compat_guard::sdk_diag_basename(p), r,
+                                         (r == 0 && st) ? (unsigned)(st->st_mode & S_IFMT) : 0u);
+        }
+        errno = se;
+    }
+#endif
     return r;
 }
 
@@ -2167,8 +2602,31 @@ static int hooked_access(const char* p, int mode) {
 }
 
 static FILE* hooked_fopen(const char* p, const char* mode) {
-    if (is_jb_cpath(p)) { errno = ENOENT; return nullptr; }
+    if (is_jb_cpath(p)) {
+#if ENABLE_SDK_DIAG
+        if (p && strcasestr(p, "mobileprovision") != nullptr) {
+            static std::atomic<uint32_t> s_fp_mp{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_fp_mp, &h)) {
+                compat_guard::sdk_diag_logf("virt_mobileprov", "api=fopen hit=%u base=%s ret=NULL", h, compat_guard::sdk_diag_basename(p));
+            }
+        }
+#endif
+        errno = ENOENT;
+        return nullptr;
+    }
     FakeFdKind kind = (mode && mode[0] == 'r') ? match_mapped_bundle_kind(p) : FAKE_NONE;
+#if ENABLE_SDK_DIAG
+    if (kind != FAKE_NONE) {
+        int se = errno;
+        static std::atomic<uint32_t> s_fp_virt{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_fp_virt, &h)) {
+            compat_guard::sdk_diag_logf("virt_fopen", "hit=%u kind=%s mode=%s", h, sdk_diag_fake_kind_name(kind), mode ? mode : "?");
+        }
+        errno = se;
+    }
+#endif
     if (kind == FAKE_BALLS) {
         ac_probe_log("fopen main-balls -> orig_balls");
         if (g_balls_shadow[0] && orig_fopen) {
@@ -2467,6 +2925,17 @@ static bool fake_fd_lookup(int fd, FakeFdEntry* outEntry) {
 
 static int open_mapped_bundle_fd(FakeFdKind kind, const char* origPath, int oflag) {
     if (!orig_open || kind == FAKE_NONE) return -1;
+#if ENABLE_SDK_DIAG
+    {
+        int se = errno;
+        static std::atomic<uint32_t> s_open_virt{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_open_virt, &h)) {
+            compat_guard::sdk_diag_logf("virt_open", "hit=%u kind=%s oflag=0x%x", h, sdk_diag_fake_kind_name(kind), oflag);
+        }
+        errno = se;
+    }
+#endif
     int roFlags = O_RDONLY | (oflag & O_CLOEXEC);
     if (kind == FAKE_BALLS) {
         int fd = -1;
@@ -2825,6 +3294,7 @@ static void* hooked_mmap(void* addr, size_t len, int prot, int flags, int fd, of
                 mem = orig_mmap(addr, len, prot, flags, fd, offset);
                 effFlags = flags;
             }
+            bool patched = false;
             if (mem != MAP_FAILED && wantOverlay && (effFlags & MAP_PRIVATE)) {
                 uint64_t mapStart = static_cast<uint64_t>(offset);
                 uint64_t relOff = (g_uf_cryptid_off > mapStart) ? (g_uf_cryptid_off - mapStart) : 0;
@@ -2835,12 +3305,40 @@ static void* hooked_mmap(void* addr, size_t len, int prot, int flags, int fd, of
                 if (mprotect(reinterpret_cast<void*>(page), pageLen, PROT_READ | PROT_WRITE) == 0) {
                     overlay_uf_cryptid(mem, len, mapStart);
                     mprotect(reinterpret_cast<void*>(page), pageLen, prot);
+                    patched = true;
                 }
             }
+#if ENABLE_SDK_DIAG
+            {
+                int se = errno;
+                static std::atomic<uint32_t> s_mm_uf{0};
+                uint32_t h = 0;
+                if (compat_guard::sdk_diag_should_sample(s_mm_uf, &h)) {
+                    compat_guard::sdk_diag_logf("hook_mmap", "hit=%u kind=UnityFramework off=%lld len=%zu prot=0x%x flags=0x%x->0x%x patched=%d ok=%d",
+                                                 h, (long long)offset, len, prot, flags, effFlags, patched ? 1 : 0, (mem != MAP_FAILED) ? 1 : 0);
+                }
+                errno = se;
+            }
+#else
+            (void)patched;
+#endif
             return mem;
         }
         if (entry.backedByShadow) {
-            return orig_mmap(addr, len, prot, flags, fd, offset);
+            void* mem = orig_mmap(addr, len, prot, flags, fd, offset);
+#if ENABLE_SDK_DIAG
+            {
+                int se = errno;
+                static std::atomic<uint32_t> s_mm_sh{0};
+                uint32_t h = 0;
+                if (compat_guard::sdk_diag_should_sample(s_mm_sh, &h)) {
+                    compat_guard::sdk_diag_logf("hook_mmap", "hit=%u kind=%s shadow=1 off=%lld len=%zu ok=%d",
+                                                 h, sdk_diag_fake_kind_name(entry.kind), (long long)offset, len, (mem != MAP_FAILED) ? 1 : 0);
+                }
+                errno = se;
+            }
+#endif
+            return mem;
         }
         const uint8_t* vbuf = nullptr;
         size_t vlen = 0;
@@ -2856,6 +3354,18 @@ static void* hooked_mmap(void* addr, size_t len, int prot, int flags, int fd, of
                     mprotect(mem, len, prot);
                 }
             }
+#if ENABLE_SDK_DIAG
+            {
+                int se = errno;
+                static std::atomic<uint32_t> s_mm_an{0};
+                uint32_t h = 0;
+                if (compat_guard::sdk_diag_should_sample(s_mm_an, &h)) {
+                    compat_guard::sdk_diag_logf("hook_mmap", "hit=%u kind=%s anon=1 off=%lld len=%zu vlen=%zu ok=%d",
+                                                 h, sdk_diag_fake_kind_name(entry.kind), (long long)offset, len, vlen, (mem != MAP_FAILED) ? 1 : 0);
+                }
+                errno = se;
+            }
+#endif
             return mem;
         }
     }
@@ -2882,6 +3392,17 @@ static id make_compat_nsdata_for_path(id self, const char* p) {
     const uint8_t* vbuf = nullptr;
     size_t vlen = 0;
     if (get_virtual_buf_for_kind(kind, &vbuf, &vlen)) {
+#if ENABLE_SDK_DIAG
+        {
+            int se = errno;
+            static std::atomic<uint32_t> s_nsd_virt{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_nsd_virt, &h)) {
+                compat_guard::sdk_diag_logf("virt_nsdata", "hit=%u kind=%s len=%zu", h, sdk_diag_fake_kind_name(kind), vlen);
+            }
+            errno = se;
+        }
+#endif
         return [self isSubclassOfClass:[NSMutableData class]]
             ? [NSMutableData dataWithBytes:vbuf length:vlen]
             : [NSData dataWithBytes:vbuf length:vlen];
@@ -2900,6 +3421,18 @@ static id patch_uf_nsdata_cryptid(id res) {
     if (cur != 0) return res;
     NSMutableData* md = [d mutableCopy];
     overlay_uf_cryptid(md.mutableBytes, md.length, 0);
+#if ENABLE_SDK_DIAG
+    {
+        int se = errno;
+        static std::atomic<uint32_t> s_nsd_uf{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_nsd_uf, &h)) {
+            compat_guard::sdk_diag_logf("virt_nsdata", "hit=%u kind=UnityFramework patched_cryptid=1 len=%lu",
+                                         h, (unsigned long)md.length);
+        }
+        errno = se;
+    }
+#endif
     return md;
 }
 
@@ -3903,8 +4436,8 @@ static void swizzle_both(const char* clsName, const char* selName, IMP newImp) {
 // ============================================================================
 static constexpr size_t kSdkDiagFieldMax = 256;
 static constexpr int    kSdkDiagPerTagCap = 50;
-static constexpr int    kSdkDiagGlobalCap = 2000;
-static constexpr int    kSdkDiagMaxBuckets = 64;
+static constexpr int    kSdkDiagGlobalCap = 4000;
+static constexpr int    kSdkDiagMaxBuckets = 96;
 
 struct SdkDiagBucket {
     char tag[48];
@@ -4202,14 +4735,160 @@ static void sdk_diag_summarize_scalar_or_obj(id obj, char* out, size_t outSize, 
     snprintf(out, outSize, "<%s:%p>", object_getClassName(obj), (__bridge const void*)obj);
 }
 
+// 安全提取 protobuf wire-format 字段号与短标量摘要（只读、零修改、自动脱敏长字符串/二进制块）
+static void sdk_diag_summarize_pb_wire(NSData* data, char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    out[0] = '\0';
+    if (!data || ![data isKindOfClass:[NSData class]] || data.length == 0) {
+        strlcpy(out, "empty", outSize);
+        return;
+    }
+    const uint8_t* bytes = static_cast<const uint8_t*>(data.bytes);
+    size_t len = data.length;
+    if (!bytes) {
+        strlcpy(out, "nil_bytes", outSize);
+        return;
+    }
+    size_t pos = 0;
+    size_t outPos = 0;
+    int shown = 0;
+    sdk_diag_append(out, outSize, &outPos, "[");
+    while (pos < len && shown < 12 && outPos + 16 < (outSize < kSdkDiagFieldMax ? outSize : kSdkDiagFieldMax)) {
+        uint64_t tag = 0;
+        unsigned shift = 0;
+        bool ok = false;
+        while (pos < len && shift < 64) {
+            uint8_t b = bytes[pos++];
+            tag |= static_cast<uint64_t>(b & 0x7fu) << shift;
+            if ((b & 0x80u) == 0) { ok = true; break; }
+            shift += 7;
+        }
+        if (!ok || tag == 0) break;
+        uint32_t fnum = static_cast<uint32_t>(tag >> 3);
+        uint32_t wtype = static_cast<uint32_t>(tag & 7u);
+        if (shown > 0) sdk_diag_append(out, outSize, &outPos, ",");
+        char item[64] = {0};
+        if (wtype == 0) { // varint
+            uint64_t val = 0;
+            shift = 0;
+            ok = false;
+            while (pos < len && shift < 64) {
+                uint8_t b = bytes[pos++];
+                val |= static_cast<uint64_t>(b & 0x7fu) << shift;
+                if ((b & 0x80u) == 0) { ok = true; break; }
+                shift += 7;
+            }
+            if (!ok) break;
+            snprintf(item, sizeof(item), "f%u=%llu", fnum, (unsigned long long)val);
+        } else if (wtype == 1) { // 64-bit
+            if (pos + 8 > len) break;
+            pos += 8;
+            snprintf(item, sizeof(item), "f%u=i64", fnum);
+        } else if (wtype == 2) { // length-delimited
+            uint64_t slen = 0;
+            shift = 0;
+            ok = false;
+            while (pos < len && shift < 64) {
+                uint8_t b = bytes[pos++];
+                slen |= static_cast<uint64_t>(b & 0x7fu) << shift;
+                if ((b & 0x80u) == 0) { ok = true; break; }
+                shift += 7;
+            }
+            if (!ok || slen > len - pos) break;
+            // 仅对 <=20 字节且全可打印 ASCII 的短标识输出内容，长 token/blob 仅记录长度
+            bool ascii = (slen > 0 && slen <= 20);
+            for (uint64_t k = 0; ascii && k < slen; ++k) {
+                uint8_t c = bytes[pos + k];
+                if (c < 0x20 || c >= 0x7f || c == '"' || c == '\\') ascii = false;
+            }
+            if (ascii) {
+                char sbuf[24] = {0};
+                memcpy(sbuf, bytes + pos, static_cast<size_t>(slen));
+                snprintf(item, sizeof(item), "f%u=\"%s\"", fnum, sbuf);
+            } else {
+                snprintf(item, sizeof(item), "f%u=b(%llu)", fnum, (unsigned long long)slen);
+            }
+            pos += static_cast<size_t>(slen);
+        } else if (wtype == 5) { // 32-bit
+            if (pos + 4 > len) break;
+            pos += 4;
+            snprintf(item, sizeof(item), "f%u=i32", fnum);
+        } else {
+            break;
+        }
+        sdk_diag_append(out, outSize, &outPos, item);
+        ++shown;
+    }
+    if (pos < len) sdk_diag_append(out, outSize, &outPos, ",...");
+    sdk_diag_append(out, outSize, &outPos, "]");
+}
+
+// 针对 NSDictionary 提取关键风控/签名/加密字段的只读摘要（不修改对象，敏感长串脱敏为长度）
+static void sdk_diag_summarize_focus_dict(NSDictionary* dict, const char* const* focusKeys, size_t focusN,
+                                          char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    out[0] = '\0';
+    if (!dict || ![dict isKindOfClass:[NSDictionary class]]) {
+        strlcpy(out, "non-dict", outSize);
+        return;
+    }
+    size_t pos = 0;
+    char hdr[48];
+    snprintf(hdr, sizeof(hdr), "n=%lu{", (unsigned long)dict.count);
+    sdk_diag_append(out, outSize, &pos, hdr);
+    int shown = 0;
+    for (size_t i = 0; i < focusN; ++i) {
+        if (pos + 16 >= (outSize < kSdkDiagFieldMax ? outSize : kSdkDiagFieldMax)) break;
+        NSString* kns = [NSString stringWithUTF8String:focusKeys[i]];
+        id v = kns ? [dict objectForKey:kns] : nil;
+        if (!v) continue;
+        if (shown > 0) sdk_diag_append(out, outSize, &pos, ",");
+        sdk_diag_append(out, outSize, &pos, focusKeys[i]);
+        sdk_diag_append(out, outSize, &pos, "=");
+        char vbuf[80] = {0};
+        if ([v isKindOfClass:[NSString class]]) {
+            NSString* sv = (NSString*)v;
+            if (sv.length <= 24) {
+                sdk_diag_summarize_scalar_or_obj(sv, vbuf, sizeof(vbuf), false);
+            } else {
+                snprintf(vbuf, sizeof(vbuf), "str(len=%lu)", (unsigned long)sv.length);
+            }
+        } else if ([v isKindOfClass:[NSArray class]]) {
+            NSArray* av = (NSArray*)v;
+            bool hasSelf = false;
+            for (id it in av) {
+                if ([it isKindOfClass:[NSString class]]) {
+                    const char* cs = ((NSString*)it).UTF8String;
+                    if (cs && (strcasestr(cs, "bob_plugin") != nullptr ||
+                               (g_self_image_base[0] && strcasestr(cs, g_self_image_base) != nullptr))) {
+                        hasSelf = true;
+                        break;
+                    }
+                }
+            }
+            snprintf(vbuf, sizeof(vbuf), "arr(n=%lu,self=%d)", (unsigned long)av.count, hasSelf ? 1 : 0);
+        } else {
+            sdk_diag_summarize_scalar_or_obj(v, vbuf, sizeof(vbuf), true);
+        }
+        sdk_diag_append(out, outSize, &pos, vbuf);
+        ++shown;
+    }
+    sdk_diag_append(out, outSize, &pos, "}");
+}
+
 // ---- 初始化时序记录：关键 SDK 类首次可用时机 ----
 static const char* const kSdkDiagWatchedClasses[] = {
     "NTESRiskUniPerception",
+    "NTESRiskUniUtil",
+    "ada0e",
     "AntiCheatResult",
     "SmAntiFraud",
+    "SmCollectManager",
+    "SmSpecCollector",
     "SmAppCollector",
     "TuringIDServiceADBC",
     "turing_3D6MXIYgOZGQcADBC",
+    "turing_3DIDEOYVADBC",
     "TuringShieldADBC",
     "UMANUtil",
     "GADCDeviceInfo",
@@ -4289,7 +4968,9 @@ static void hooked_diag_nc_post(id self, SEL _cmd, NSNotificationName name, id o
     }
 }
 
-// 2) 易盾 NTESRiskUniPerception & AntiCheatResult 只读观测
+// 2) NTESRiskUniPerception (only when ENABLE_NTES_SWIZZLE=1 so method table stays clean at =0),
+//    AntiCheatResult setters, ada0e -data, and NTESRiskUniUtil +safeCommToServer* read-only observers
+#if ENABLE_NTES_SWIZZLE
 static IMP g_orig_diag_ntes_init = nullptr;
 static void hooked_diag_ntes_init(id self, SEL _cmd, id appId, id callback) {
     int savedErrnoIn = errno;
@@ -4417,7 +5098,6 @@ static int hooked_diag_ntes_setRoleInfo(id self, SEL _cmd, id bizId, id roleId, 
     return ret;
 }
 
-#if !ENABLE_NTES_SWIZZLE
 static IMP g_orig_diag_ntes_ioctl = nullptr;
 static id hooked_diag_ntes_ioctl(id self, SEL _cmd, int cmd, id data) {
     int savedErrnoIn = errno;
@@ -4444,7 +5124,7 @@ static id hooked_diag_ntes_ioctl(id self, SEL _cmd, int cmd, id data) {
     errno = savedErrnoOut;
     return res;
 }
-#endif
+#endif // ENABLE_NTES_SWIZZLE
 
 static IMP g_orig_diag_ac_setCode = nullptr;
 static void hooked_diag_ac_setCode(id self, SEL _cmd, int code) {
@@ -4694,6 +5374,151 @@ static void hooked_diag_turing_predSetErr(id self, SEL _cmd, id err) {
     }
 }
 
+static IMP g_orig_diag_ada0e_data = nullptr;
+static id hooked_diag_ada0e_data(id self, SEL _cmd) {
+    int savedErrnoIn = errno;
+    errno = savedErrnoIn;
+    id res = g_orig_diag_ada0e_data
+        ? ((id (*)(id, SEL))g_orig_diag_ada0e_data)(self, _cmd)
+        : nil;
+    int savedErrnoOut = errno;
+    if (res && [res isKindOfClass:[NSData class]]) {
+        char pbBuf[kSdkDiagFieldMax + 1] = {0};
+        {
+            SdkDiagReentryGuard guard;
+            if (guard.active) {
+                sdk_diag_summarize_pb_wire((NSData*)res, pbBuf, sizeof(pbBuf));
+            }
+        }
+        sdk_diag_logf("ada0e_data", "len=%lu wire=%s",
+                      (unsigned long)((NSData*)res).length, pbBuf);
+    }
+    errno = savedErrnoOut;
+    return res;
+}
+
+static IMP g_orig_diag_ntes_safeComm = nullptr;
+static id hooked_diag_ntes_safeComm(id self, SEL _cmd, int alg, id data, id* err) {
+    int savedErrnoIn = errno;
+    char inBuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(data, inBuf, sizeof(inBuf), true);
+        }
+    }
+    errno = savedErrnoIn;
+    id res = g_orig_diag_ntes_safeComm
+        ? ((id (*)(id, SEL, int, id, id*))g_orig_diag_ntes_safeComm)(self, _cmd, alg, data, err)
+        : nil;
+    int savedErrnoOut = errno;
+    sdk_diag_logf("ntes_safeComm", "alg=%d in=%s outLen=%lu",
+                  alg, inBuf,
+                  (res && [res isKindOfClass:[NSString class]]) ? (unsigned long)((NSString*)res).length : 0UL);
+    errno = savedErrnoOut;
+    return res;
+}
+
+static IMP g_orig_diag_ntes_safeCommV30 = nullptr;
+static id hooked_diag_ntes_safeCommV30(id self, SEL _cmd, int type, int alg, id data, BOOL isCrucial, id* err) {
+    int savedErrnoIn = errno;
+    char inBuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(data, inBuf, sizeof(inBuf), true);
+        }
+    }
+    errno = savedErrnoIn;
+    id res = g_orig_diag_ntes_safeCommV30
+        ? ((id (*)(id, SEL, int, int, id, BOOL, id*))g_orig_diag_ntes_safeCommV30)(self, _cmd, type, alg, data, isCrucial, err)
+        : nil;
+    int savedErrnoOut = errno;
+    sdk_diag_logf("ntes_safeComm30", "type=%d alg=%d crucial=%d in=%s outLen=%lu",
+                  type, alg, (int)isCrucial, inBuf,
+                  (res && [res isKindOfClass:[NSString class]]) ? (unsigned long)((NSString*)res).length : 0UL);
+    errno = savedErrnoOut;
+    return res;
+}
+
+static void sdk_diag_probe_native_rpc(const char* trigger) {
+    int savedErrno = errno;
+    uintptr_t ufBase = cached_uf_base();
+    void* pRpcInit = orig_dlsym ? orig_dlsym(RTLD_DEFAULT, "RpcInit") : dlsym(RTLD_DEFAULT, "RpcInit");
+    void* pRpcCall = orig_dlsym ? orig_dlsym(RTLD_DEFAULT, "RpcCall") : dlsym(RTLD_DEFAULT, "RpcCall");
+    void* pRpcStatus = orig_dlsym ? orig_dlsym(RTLD_DEFAULT, "RpcStatus") : dlsym(RTLD_DEFAULT, "RpcStatus");
+    void* pGameSign = orig_dlsym ? orig_dlsym(RTLD_DEFAULT, "GetGameSignIOS") : dlsym(RTLD_DEFAULT, "GetGameSignIOS");
+    int guardInit = -1;
+    int rpcStatusVal = -1;
+    // Read-only C++ static guard & status field ONLY when UnityFramework build matches 19.6.4 exact offset.
+    if (ufBase != 0 && pRpcStatus &&
+        ((uintptr_t)pRpcStatus - ufBase) == (uintptr_t)0x26871c) {
+        const uint8_t* guardByte = (const uint8_t*)(ufBase + (uintptr_t)0x5c114d8);
+        guardInit = (int)(*guardByte & 1u);
+        if (guardInit == 1) {
+            const int32_t* stPtr = (const int32_t*)(ufBase + (uintptr_t)0x5c113d0 + (uintptr_t)0xa8);
+            rpcStatusVal = (int)(*stPtr);
+        }
+    }
+    sdk_diag_logf("native_rpc", "trig=%s initSym=%d callSym=%d stSym=%d signSym=%d rpcInited=%d status=%d",
+                  trigger ? trigger : "-",
+                  pRpcInit ? 1 : 0, pRpcCall ? 1 : 0, pRpcStatus ? 1 : 0, pGameSign ? 1 : 0,
+                  guardInit, rpcStatusVal);
+    errno = savedErrno;
+}
+
+static IMP g_orig_diag_sm_wrap = nullptr;
+static id hooked_diag_sm_wrap(id self, SEL _cmd, id dict) {
+    int savedErrnoIn = errno;
+    char sumBuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active && dict && [dict isKindOfClass:[NSDictionary class]]) {
+            static const char* const kSmFocus[] = {
+                "appId", "bundleId", "appVersion", "os", "jb", "isJailBreak",
+                "debug", "hook", "risk", "cryptid", "executeFilePath", "sign",
+            };
+            sdk_diag_summarize_focus_dict((NSDictionary*)dict, kSmFocus,
+                                          sizeof(kSmFocus) / sizeof(kSmFocus[0]),
+                                          sumBuf, sizeof(sumBuf));
+        }
+    }
+    sdk_diag_logf("sm_wrap", "in=%s", sumBuf[0] ? sumBuf : "non-dict");
+    errno = savedErrnoIn;
+    id res = g_orig_diag_sm_wrap
+        ? ((id (*)(id, SEL, id))g_orig_diag_sm_wrap)(self, _cmd, dict)
+        : nil;
+    return res;
+}
+
+static IMP g_orig_diag_turing_features = nullptr;
+static id hooked_diag_turing_features(id self, SEL _cmd) {
+    int savedErrnoIn = errno;
+    errno = savedErrnoIn;
+    id res = g_orig_diag_turing_features
+        ? ((id (*)(id, SEL))g_orig_diag_turing_features)(self, _cmd)
+        : nil;
+    int savedErrnoOut = errno;
+    if (res && [res isKindOfClass:[NSDictionary class]]) {
+        char sumBuf[kSdkDiagFieldMax + 1] = {0};
+        {
+            SdkDiagReentryGuard guard;
+            if (guard.active) {
+                static const char* const kTuringFocus[] = {
+                    "CryptID", "EmbededCodeSignature", "EmbededEntitlement",
+                    "CodeSignature", "LoadDylibs", "MatchArch", "Environment",
+                };
+                sdk_diag_summarize_focus_dict((NSDictionary*)res, kTuringFocus,
+                                              sizeof(kTuringFocus) / sizeof(kTuringFocus[0]),
+                                              sumBuf, sizeof(sumBuf));
+            }
+        }
+        sdk_diag_logf("turing_features", "out=%s", sumBuf);
+    }
+    errno = savedErrnoOut;
+    return res;
+}
+
 static void sdk_diag_install_early(void) {
     (void)sdk_diag_elapsed_ms();
     static dispatch_once_t ncOnce;
@@ -4713,6 +5538,7 @@ static void sdk_diag_on_sdk_check(const char* phase) {
     if (objc_getClass("NTESRiskUniPerception") != Nil) {
         static dispatch_once_t ntesDiagOnce;
         dispatch_once(&ntesDiagOnce, ^{
+#if ENABLE_NTES_SWIZZLE
             swizzle_inst_method("NTESRiskUniPerception", "init:callback:",
                                 (IMP)hooked_diag_ntes_init, &g_orig_diag_ntes_init);
             swizzle_inst_method("NTESRiskUniPerception", "getToken:withTimeout:useCache:",
@@ -4721,7 +5547,6 @@ static void sdk_diag_on_sdk_check(const char* phase) {
                                 (IMP)hooked_diag_ntes_getTokenAsync, &g_orig_diag_ntes_getTokenAsync);
             swizzle_inst_method("NTESRiskUniPerception", "setRoleInfo:roleId:roleName:roleAccount:roleServer:serverId:gameJson:",
                                 (IMP)hooked_diag_ntes_setRoleInfo, &g_orig_diag_ntes_setRoleInfo);
-#if !ENABLE_NTES_SWIZZLE
             swizzle_inst_method("NTESRiskUniPerception", "ioctl:withData:",
                                 (IMP)hooked_diag_ntes_ioctl, &g_orig_diag_ntes_ioctl);
 #endif
@@ -4731,7 +5556,15 @@ static void sdk_diag_on_sdk_check(const char* phase) {
                                 (IMP)hooked_diag_ac_setCodeStr, &g_orig_diag_ac_setCodeStr);
             swizzle_inst_method("AntiCheatResult", "setToken:",
                                 (IMP)hooked_diag_ac_setToken, &g_orig_diag_ac_setToken);
-            sdk_diag_logf("diag_install", "installed NTES/AntiCheatResult read-only observers");
+            swizzle_inst_method("ada0e", "data",
+                                (IMP)hooked_diag_ada0e_data, &g_orig_diag_ada0e_data);
+            swizzle_cls_method("NTESRiskUniUtil", "safeCommToServer:withData:error:",
+                               (IMP)hooked_diag_ntes_safeComm, &g_orig_diag_ntes_safeComm);
+            swizzle_cls_method("NTESRiskUniUtil", "safeCommToServerV30:alg:withData:isCrucial:error:",
+                               (IMP)hooked_diag_ntes_safeCommV30, &g_orig_diag_ntes_safeCommV30);
+            sdk_diag_probe_native_rpc("sdk_check");
+            sdk_diag_logf("diag_install", "installed NTES/AntiCheatResult/ada0e/safeComm read-only observers (ntes_swz=%d)",
+                          ENABLE_NTES_SWIZZLE);
         });
     }
 
@@ -4746,6 +5579,8 @@ static void sdk_diag_on_sdk_check(const char* phase) {
                                 (IMP)hooked_diag_sm_createAsyn, &g_orig_diag_sm_createAsyn);
             swizzle_inst_method("SmAntiFraud", "check:",
                                 (IMP)hooked_diag_sm_check, &g_orig_diag_sm_check);
+            swizzle_inst_method("SmCollectManager", "wrap:",
+                                (IMP)hooked_diag_sm_wrap, &g_orig_diag_sm_wrap);
             sdk_diag_logf("diag_install", "installed SmAntiFraud read-only observers");
         });
     }
@@ -4763,6 +5598,8 @@ static void sdk_diag_on_sdk_check(const char* phase) {
                                 (IMP)hooked_diag_turing_markPostErr, &g_orig_diag_turing_markPostErr);
             swizzle_inst_method("TuringAnalysisPredictionADBC", "setError:",
                                 (IMP)hooked_diag_turing_predSetErr, &g_orig_diag_turing_predSetErr);
+            swizzle_inst_method("turing_3DIDEOYVADBC", "features",
+                                (IMP)hooked_diag_turing_features, &g_orig_diag_turing_features);
             sdk_diag_logf("diag_install", "installed Turing read-only observers");
         });
     }
@@ -4803,6 +5640,7 @@ void install_sdk_guards() {
     if (!ntesCls) {
         return;
     }
+    (void)cached_uf_base();
     dispatch_once(&sdkOnce, ^{
         // 1. 网易易盾 NTESRiskUniPerception + AntiCheatResult
         //    只在 ENABLE_NTES_SWIZZLE=1 才挂；=0 时易盾完全是原生的（我们的 IMP 不出现在它的方法表里）
@@ -4945,6 +5783,8 @@ void install_guards(const char* orig_bundle_id) {
         swizzle_inst_method("NSFileManager", "fileExistsAtPath:isDirectory:", (IMP)hooked_fileExistsIsDir, &g_orig_fileExistsIsDir);
         swizzle_inst_method("NSFileManager", "contentsOfDirectoryAtPath:error:", (IMP)hooked_contentsOfDirPath, &g_orig_contentsOfDirPath);
         swizzle_inst_method("NSFileManager", "contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:", (IMP)hooked_contentsOfDirURL, &g_orig_contentsOfDirURL);
+        swizzle_inst_method("NSFileManager", "subpathsAtPath:", (IMP)hooked_subpathsAtPath, &g_orig_subpathsAtPath);
+        swizzle_inst_method("NSFileManager", "subpathsOfDirectoryAtPath:error:", (IMP)hooked_subpathsOfDirErr, &g_orig_subpathsOfDirErr);
 
 #if ADD_ON_NSBUNDLE
         swizzle_inst_method("NSBundle", "pathForResource:ofType:", (IMP)hooked_pathForResource, &g_orig_pathForResource);
