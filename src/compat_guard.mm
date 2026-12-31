@@ -487,12 +487,6 @@ static void dispatch_ext_add_image(uint32_t slot, const struct mach_header* mh, 
     dyld_add_image_cb_t cb = g_ext_add_funcs[slot];
     if (!cb) return;
     if (is_plugin_mh(mh)) return;
-#if ENABLE_MAIN_HEADER_COMPAT
-    if (g_orig_balls_mh && g_real_main_mh && mh == g_real_main_mh) {
-        mh = g_orig_balls_mh;
-        slide = g_orig_balls_slide;
-    }
-#endif
     cb(mh, slide);
 }
 
@@ -524,6 +518,8 @@ static void hooked_dyld_register_func_for_add_image(dyld_add_image_cb_t func) {
     os_unfair_lock_unlock(&g_add_img_lock);
     if (slot < 16) {
         orig_dyld_register_func_for_add_image(kExtAddImgTrampolines[slot]);
+    } else {
+        orig_dyld_register_func_for_add_image(func);
     }
 }
 
@@ -574,17 +570,13 @@ static kern_return_t hooked_task_info(task_name_t target_task, task_flavor_t fla
                 (entry.imageFilePath && is_hidden_bundle_item(entry.imageFilePath))) {
                 continue;
             }
-#if ENABLE_MAIN_HEADER_COMPAT
-            if (g_orig_balls_mh && g_real_main_mh && entry.imageLoadAddress == g_real_main_mh) {
-                entry.imageLoadAddress = g_orig_balls_mh;
-            }
-#endif
             g_shadow_info_arr[outCount++] = entry;
         }
         g_shadow_all_infos.infoArrayCount = outCount;
         g_shadow_all_infos.infoArray = g_shadow_info_arr;
         dyldInfo->all_image_info_addr = static_cast<mach_vm_address_t>(
             reinterpret_cast<uintptr_t>(&g_shadow_all_infos));
+        dyldInfo->all_image_info_size = static_cast<mach_vm_size_t>(copySz);
     }
     os_unfair_lock_unlock(&g_shadow_dyld_lock);
     return kr;
@@ -614,7 +606,8 @@ static int hooked_dladdr(const void* addr, Dl_info* info) {
             return 0;
         }
 #if ENABLE_MAIN_HEADER_COMPAT
-        if (g_orig_balls_mh && g_real_main_mh && info->dli_fbase == g_real_main_mh) {
+        if (g_orig_balls_mh && g_real_main_mh && lookupAddr == g_real_main_mh &&
+            info->dli_fbase == g_real_main_mh) {
             info->dli_fbase = (void*)g_orig_balls_mh;
         }
 #endif
@@ -864,6 +857,9 @@ struct FakeBallsFd {
 };
 static FakeBallsFd g_fake_balls_fds[64] = {};
 static int g_fake_fd_count = 0;
+static std::atomic<int> g_fake_fd_active{0};
+static dev_t g_devnull_rdev = 0;
+static std::atomic<bool> g_has_devnull_rdev{false};
 
 static void fake_fd_add(int fd) {
     os_unfair_lock_lock(&g_fake_fd_lock);
@@ -876,31 +872,49 @@ static void fake_fd_add(int fd) {
     }
     if (g_fake_fd_count < 64) {
         g_fake_balls_fds[g_fake_fd_count++] = {fd, 0};
+        g_fake_fd_active.store(g_fake_fd_count, std::memory_order_release);
     }
     os_unfair_lock_unlock(&g_fake_fd_lock);
 }
 
+static void fake_fd_remove(int fd) {
+    if (fd < 0 || g_fake_fd_active.load(std::memory_order_acquire) == 0) return;
+    os_unfair_lock_lock(&g_fake_fd_lock);
+    for (int i = 0; i < g_fake_fd_count; i++) {
+        if (g_fake_balls_fds[i].fd == fd) {
+            g_fake_balls_fds[i] = g_fake_balls_fds[--g_fake_fd_count];
+            g_fake_fd_active.store(g_fake_fd_count, std::memory_order_release);
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_fake_fd_lock);
+}
+
+static int (*orig_fstat)(int, struct stat*) = nullptr;
+
+static bool fake_fd_is_devnull(int fd) {
+    if (!orig_fstat) return true;
+    struct stat st{};
+    if (orig_fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+        fake_fd_remove(fd);
+        return false;
+    }
+    if (g_has_devnull_rdev.load(std::memory_order_acquire) && st.st_rdev != g_devnull_rdev) {
+        fake_fd_remove(fd);
+        return false;
+    }
+    return true;
+}
+
 static bool fake_fd_has(int fd) {
-    if (fd < 0) return false;
+    if (fd < 0 || g_fake_fd_active.load(std::memory_order_acquire) == 0) return false;
     os_unfair_lock_lock(&g_fake_fd_lock);
     bool found = false;
     for (int i = 0; i < g_fake_fd_count; i++) {
         if (g_fake_balls_fds[i].fd == fd) { found = true; break; }
     }
     os_unfair_lock_unlock(&g_fake_fd_lock);
-    return found;
-}
-
-static void fake_fd_remove(int fd) {
-    if (fd < 0) return;
-    os_unfair_lock_lock(&g_fake_fd_lock);
-    for (int i = 0; i < g_fake_fd_count; i++) {
-        if (g_fake_balls_fds[i].fd == fd) {
-            g_fake_balls_fds[i] = g_fake_balls_fds[--g_fake_fd_count];
-            break;
-        }
-    }
-    os_unfair_lock_unlock(&g_fake_fd_lock);
+    return found && fake_fd_is_devnull(fd);
 }
 
 static bool is_main_balls_binary(const char* path) {
@@ -919,9 +933,24 @@ static int (*orig_openat)(int, const char*, int, ...) = nullptr;
 static ssize_t (*orig_read)(int, void*, size_t) = nullptr;
 static ssize_t (*orig_pread)(int, void*, size_t, off_t) = nullptr;
 static off_t (*orig_lseek)(int, off_t, int) = nullptr;
-static int (*orig_fstat)(int, struct stat*) = nullptr;
 static int (*orig_close)(int) = nullptr;
 static void* (*orig_mmap)(void*, size_t, int, int, int, off_t) = nullptr;
+
+static int open_fake_balls_fd(void) {
+    if (!orig_open) return -1;
+    int fd = orig_open("/dev/null", O_RDONLY);
+    if (fd >= 0) {
+        if (!g_has_devnull_rdev.load(std::memory_order_acquire) && orig_fstat) {
+            struct stat st{};
+            if (orig_fstat(fd, &st) == 0 && S_ISCHR(st.st_mode)) {
+                g_devnull_rdev = st.st_rdev;
+                g_has_devnull_rdev.store(true, std::memory_order_release);
+            }
+        }
+        fake_fd_add(fd);
+    }
+    return fd;
+}
 
 static int hooked_open(const char* path, int oflag, ...) {
     mode_t mode = 0;
@@ -938,15 +967,16 @@ static int hooked_open(const char* path, int oflag, ...) {
     }
 
     if (is_main_balls_binary(path) && (oflag & O_ACCMODE) == O_RDONLY && orig_open) {
-        int fd = orig_open("/dev/null", O_RDONLY);
-        if (fd >= 0) {
-            fake_fd_add(fd);
-            return fd;
-        }
+        int fd = open_fake_balls_fd();
+        if (fd >= 0) return fd;
     }
 
     if (!orig_open) { errno = ENOSYS; return -1; }
-    return (oflag & O_CREAT) ? orig_open(path, oflag, mode) : orig_open(path, oflag);
+    int fd = (oflag & O_CREAT) ? orig_open(path, oflag, mode) : orig_open(path, oflag);
+    if (fd >= 0 && g_fake_fd_active.load(std::memory_order_acquire) > 0) {
+        fake_fd_remove(fd);
+    }
+    return fd;
 }
 
 static int hooked_openat(int dirfd, const char* path, int oflag, ...) {
@@ -972,19 +1002,20 @@ static int hooked_openat(int dirfd, const char* path, int oflag, ...) {
     }
 
     if (is_main_balls_binary(checkPath) && (oflag & O_ACCMODE) == O_RDONLY && orig_open) {
-        int fd = orig_open("/dev/null", O_RDONLY);
-        if (fd >= 0) {
-            fake_fd_add(fd);
-            return fd;
-        }
+        int fd = open_fake_balls_fd();
+        if (fd >= 0) return fd;
     }
 
     if (!orig_openat) { errno = ENOSYS; return -1; }
-    return (oflag & O_CREAT) ? orig_openat(dirfd, path, oflag, mode) : orig_openat(dirfd, path, oflag);
+    int fd = (oflag & O_CREAT) ? orig_openat(dirfd, path, oflag, mode) : orig_openat(dirfd, path, oflag);
+    if (fd >= 0 && g_fake_fd_active.load(std::memory_order_acquire) > 0) {
+        fake_fd_remove(fd);
+    }
+    return fd;
 }
 
 static ssize_t hooked_read(int fd, void* buf, size_t nbyte) {
-    if (fd >= 0) {
+    if (fd >= 0 && g_fake_fd_active.load(std::memory_order_acquire) > 0 && fake_fd_has(fd)) {
         bool found = false;
         size_t startPos = 0;
         size_t take = 0;
@@ -1023,7 +1054,7 @@ static ssize_t hooked_pread(int fd, void* buf, size_t nbyte, off_t offset) {
 }
 
 static off_t hooked_lseek(int fd, off_t offset, int whence) {
-    if (fd >= 0) {
+    if (fd >= 0 && g_fake_fd_active.load(std::memory_order_acquire) > 0 && fake_fd_has(fd)) {
         bool found = false;
         int err = 0;
         off_t nextPos = -1;
@@ -1172,6 +1203,7 @@ static id hooked_stringWithFileEncErr(id self, SEL _cmd, NSString* path, NSStrin
 static os_unfair_lock g_hidden_win_lock = OS_UNFAIR_LOCK_INIT;
 static const void* g_hidden_win_ptrs[8] = {nullptr};
 static int g_hidden_win_count = 0;
+static std::atomic<int> g_hidden_win_active{0};
 
 void register_hidden_window(id window) {
     if (!window) return;
@@ -1183,6 +1215,7 @@ void register_hidden_window(id window) {
     }
     if (!exists && g_hidden_win_count < 8) {
         g_hidden_win_ptrs[g_hidden_win_count++] = p;
+        g_hidden_win_active.store(g_hidden_win_count, std::memory_order_release);
     }
     os_unfair_lock_unlock(&g_hidden_win_lock);
 }
@@ -1245,8 +1278,8 @@ static bool caller_is_uikit(const void* retAddr) {
     Dl_info info{};
     int ok = orig_dladdr ? orig_dladdr(retAddr, &info) : dladdr(retAddr, &info);
     if (ok != 0 && info.dli_fname) {
-        if (strstr(info.dli_fname, "UIKitCore") != nullptr ||
-            strstr(info.dli_fname, "UIKit.framework") != nullptr) {
+        if (strncmp(info.dli_fname, "/System/", 8) == 0 ||
+            strncmp(info.dli_fname, "/usr/lib/", 9) == 0) {
             return true;
         }
     }
@@ -1274,7 +1307,8 @@ static NSArray<UIWindow*>* hooked_app_windows(id self, SEL _cmd) {
     NSArray<UIWindow*>* orig = g_orig_app_windows
         ? ((NSArray<UIWindow*>* (*)(id, SEL))g_orig_app_windows)(self, _cmd)
         : nil;
-    if (!orig || caller_is_uikit(__builtin_return_address(0))) return orig;
+    if (!orig || g_hidden_win_active.load(std::memory_order_acquire) == 0 ||
+        caller_is_uikit(__builtin_return_address(0))) return orig;
     return filter_hidden_windows(orig);
 }
 
@@ -1283,16 +1317,8 @@ static NSArray<UIWindow*>* hooked_scene_windows(id self, SEL _cmd) {
     NSArray<UIWindow*>* orig = g_orig_scene_windows
         ? ((NSArray<UIWindow*>* (*)(id, SEL))g_orig_scene_windows)(self, _cmd)
         : nil;
-    if (!orig || caller_is_uikit(__builtin_return_address(0))) return orig;
-    return filter_hidden_windows(orig);
-}
-
-static IMP g_orig_allWindowsInclInternal = nullptr;
-static NSArray<UIWindow*>* hooked_allWindowsInclInternal(id self, SEL _cmd, BOOL inclInternal, BOOL onlyVisible) {
-    NSArray<UIWindow*>* orig = g_orig_allWindowsInclInternal
-        ? ((NSArray<UIWindow*>* (*)(id, SEL, BOOL, BOOL))g_orig_allWindowsInclInternal)(self, _cmd, inclInternal, onlyVisible)
-        : nil;
-    if (!orig || caller_is_uikit(__builtin_return_address(0))) return orig;
+    if (!orig || g_hidden_win_active.load(std::memory_order_acquire) == 0 ||
+        caller_is_uikit(__builtin_return_address(0))) return orig;
     return filter_hidden_windows(orig);
 }
 
@@ -1312,7 +1338,8 @@ static UIWindow* hooked_app_keyWindow(id self, SEL _cmd) {
     UIWindow* kw = g_orig_app_keyWindow
         ? ((UIWindow* (*)(id, SEL))g_orig_app_keyWindow)(self, _cmd)
         : nil;
-    if (!kw || !is_hidden_window(kw) || caller_is_uikit(__builtin_return_address(0))) return kw;
+    if (!kw || g_hidden_win_active.load(std::memory_order_acquire) == 0 ||
+        !is_hidden_window(kw) || caller_is_uikit(__builtin_return_address(0))) return kw;
     NSArray<UIWindow*>* wins = g_orig_app_windows
         ? ((NSArray<UIWindow*>* (*)(id, SEL))g_orig_app_windows)(self, @selector(windows))
         : nil;
@@ -1324,7 +1351,8 @@ static UIWindow* hooked_scene_keyWindow(id self, SEL _cmd) {
     UIWindow* kw = g_orig_scene_keyWindow
         ? ((UIWindow* (*)(id, SEL))g_orig_scene_keyWindow)(self, _cmd)
         : nil;
-    if (!kw || !is_hidden_window(kw) || caller_is_uikit(__builtin_return_address(0))) return kw;
+    if (!kw || g_hidden_win_active.load(std::memory_order_acquire) == 0 ||
+        !is_hidden_window(kw) || caller_is_uikit(__builtin_return_address(0))) return kw;
     NSArray<UIWindow*>* wins = g_orig_scene_windows
         ? ((NSArray<UIWindow*>* (*)(id, SEL))g_orig_scene_windows)(self, @selector(windows))
         : nil;
@@ -1740,9 +1768,12 @@ static void swizzle_cls_method(const char* clsName, const char* selName, IMP new
     SEL s = sel_registerName(selName);
     Method m = class_getClassMethod(c, s);
     if (!m) return;
+    IMP prev = method_getImplementation(m);
+    if (prev == newImp) return;
+    if (outOrig) *outOrig = prev;
     IMP old = method_setImplementation(m, newImp);
-    if (outOrig) *outOrig = old;
-    ac_swz_record(clsName, s, old, newImp);
+    if (outOrig && old) *outOrig = old;
+    ac_swz_record(clsName, s, old ? old : prev, newImp);
 }
 
 static void swizzle_inst_method(const char* clsName, const char* selName, IMP newImp, IMP* outOrig = nullptr) {
@@ -1751,9 +1782,12 @@ static void swizzle_inst_method(const char* clsName, const char* selName, IMP ne
     SEL s = sel_registerName(selName);
     Method m = class_getInstanceMethod(c, s);
     if (!m) return;
+    IMP prev = method_getImplementation(m);
+    if (prev == newImp) return;
+    if (outOrig) *outOrig = prev;
     IMP old = method_setImplementation(m, newImp);
-    if (outOrig) *outOrig = old;
-    ac_swz_record(clsName, s, old, newImp);
+    if (outOrig && old) *outOrig = old;
+    ac_swz_record(clsName, s, old ? old : prev, newImp);
 }
 
 // 类方法/实例方法都试（不知道某个布尔位是 + 还是 -）
@@ -1933,7 +1967,6 @@ void install_guards(const char* orig_bundle_id) {
         swizzle_inst_method("UIApplication", "keyWindow", (IMP)hooked_app_keyWindow, &g_orig_app_keyWindow);
         swizzle_inst_method("UIWindowScene", "windows", (IMP)hooked_scene_windows, &g_orig_scene_windows);
         swizzle_inst_method("UIWindowScene", "keyWindow", (IMP)hooked_scene_keyWindow, &g_orig_scene_keyWindow);
-        swizzle_cls_method("UIWindow", "allWindowsIncludingInternalWindows:onlyVisibleWindows:", (IMP)hooked_allWindowsInclInternal, &g_orig_allWindowsInclInternal);
 #endif
 
         install_sdk_guards();

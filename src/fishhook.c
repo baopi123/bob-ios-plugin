@@ -181,9 +181,7 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
         cur_seg_cmd = (segment_command_t *)cur;
         if (cur_seg_cmd->cmd == LC_SEGMENT_ARCH_DEPENDENT) {
             if (strcmp(cur_seg_cmd->segname, SEG_DATA) != 0 &&
-                strcmp(cur_seg_cmd->segname, "__DATA_CONST") != 0 &&
-                strcmp(cur_seg_cmd->segname, "__AUTH") != 0 &&
-                strcmp(cur_seg_cmd->segname, "__AUTH_CONST") != 0) {
+                strcmp(cur_seg_cmd->segname, "__DATA_CONST") != 0) {
                 continue;
             }
             for (uint32_t j = 0; j < cur_seg_cmd->nsects; j++) {
