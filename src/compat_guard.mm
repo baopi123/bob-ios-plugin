@@ -36,6 +36,11 @@
 #include "orig_balls_bin.h"
 #include "fishhook.h"
 #include "plugin_log.h"
+#if ENABLE_SDK_DIAG
+#import <objc/message.h>
+#include <pthread.h>
+#include <time.h>
+#endif
 
 static NSString* g_orig_bundle_id = @"com.juzi.balls";
 static NSString* g_spoof_version  = @"19.7.7";
@@ -3892,6 +3897,878 @@ static void swizzle_both(const char* clsName, const char* selName, IMP newImp) {
     }
 }
 
+#if ENABLE_SDK_DIAG
+// ============================================================================
+// 只读 SDK 诊断日志与观测模块（ENABLE_SDK_DIAG == 0 时完全不参与编译）
+// ============================================================================
+static constexpr size_t kSdkDiagFieldMax = 256;
+static constexpr int    kSdkDiagPerTagCap = 50;
+static constexpr int    kSdkDiagGlobalCap = 2000;
+static constexpr int    kSdkDiagMaxBuckets = 64;
+
+struct SdkDiagBucket {
+    char tag[48];
+    int  count;
+};
+
+static SdkDiagBucket     g_sdk_diag_buckets[kSdkDiagMaxBuckets] = {};
+static int               g_sdk_diag_bucket_n = 0;
+static int               g_sdk_diag_total_n  = 0;
+static os_unfair_lock    g_sdk_diag_lock     = OS_UNFAIR_LOCK_INIT;
+static std::atomic<uint64_t> g_sdk_diag_t0_ns{0};
+static thread_local int  g_sdk_diag_reentry  = 0;
+
+struct SdkDiagReentryGuard {
+    int  savedErrno;
+    bool active;
+    SdkDiagReentryGuard() : savedErrno(errno), active(g_sdk_diag_reentry == 0) {
+        ++g_sdk_diag_reentry;
+    }
+    ~SdkDiagReentryGuard() {
+        --g_sdk_diag_reentry;
+        errno = savedErrno;
+    }
+};
+
+static uint64_t sdk_diag_now_ns(void) {
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+static uint64_t sdk_diag_dur_ms(uint64_t startNs) {
+    uint64_t endNs = sdk_diag_now_ns();
+    return (endNs >= startNs) ? ((endNs - startNs) / 1000000ULL) : 0ULL;
+}
+
+static uint64_t sdk_diag_elapsed_ms(void) {
+    uint64_t now = sdk_diag_now_ns();
+    uint64_t base = g_sdk_diag_t0_ns.load(std::memory_order_acquire);
+    if (base == 0 && now != 0) {
+        uint64_t expected = 0;
+        if (g_sdk_diag_t0_ns.compare_exchange_strong(expected, now, std::memory_order_acq_rel)) {
+            base = now;
+        } else {
+            base = expected;
+        }
+    }
+    return (now >= base) ? ((now - base) / 1000000ULL) : 0ULL;
+}
+
+static void sdk_diag_trunc_cstr(const char* src, char* dst, size_t dstSize) {
+    if (!dst || dstSize == 0) return;
+    if (!src) {
+        strlcpy(dst, "(null)", dstSize);
+        return;
+    }
+    size_t cap = dstSize - 1;
+    if (cap > kSdkDiagFieldMax) cap = kSdkDiagFieldMax;
+    size_t i = 0;
+    while (i < cap && src[i] != '\0') {
+        char ch = src[i];
+        dst[i] = (ch == '\r' || ch == '\n' || ch == '\t') ? ' ' : ch;
+        ++i;
+    }
+    if (src[i] != '\0' && cap >= 3) {
+        dst[cap - 3] = '.';
+        dst[cap - 2] = '.';
+        dst[cap - 1] = '.';
+        dst[cap] = '\0';
+    } else {
+        dst[i] = '\0';
+    }
+}
+
+static void sdk_diag_thread_desc(char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    uint64_t tid = 0;
+    (void)pthread_threadid_np(nullptr, &tid);
+    const char* qlabel = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+    char qtrunc[48];
+    if (qlabel && qlabel[0]) {
+        sdk_diag_trunc_cstr(qlabel, qtrunc, sizeof(qtrunc));
+    } else {
+        strlcpy(qtrunc, "-", sizeof(qtrunc));
+    }
+    if (pthread_main_np() != 0) {
+        snprintf(out, cap, "main/tid=%llu/q=%s", (unsigned long long)tid, qtrunc);
+    } else {
+        snprintf(out, cap, "bg/tid=%llu/q=%s", (unsigned long long)tid, qtrunc);
+    }
+}
+
+static bool sdk_diag_try_acquire_quota(const char* tag, int* outSeq) {
+    if (!tag || !tag[0]) tag = "misc";
+    bool allow = false;
+    int seq = 0;
+    os_unfair_lock_lock(&g_sdk_diag_lock);
+    if (g_sdk_diag_total_n < kSdkDiagGlobalCap) {
+        int idx = -1;
+        for (int i = 0; i < g_sdk_diag_bucket_n; ++i) {
+            if (strcmp(g_sdk_diag_buckets[i].tag, tag) == 0) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0 && g_sdk_diag_bucket_n < kSdkDiagMaxBuckets) {
+            idx = g_sdk_diag_bucket_n++;
+            strlcpy(g_sdk_diag_buckets[idx].tag, tag, sizeof(g_sdk_diag_buckets[idx].tag));
+            g_sdk_diag_buckets[idx].count = 0;
+        }
+        if (idx >= 0) {
+            if (g_sdk_diag_buckets[idx].count < kSdkDiagPerTagCap) {
+                seq = ++g_sdk_diag_buckets[idx].count;
+                ++g_sdk_diag_total_n;
+                allow = true;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_sdk_diag_lock);
+    if (outSeq) *outSeq = seq;
+    return allow;
+}
+
+static void sdk_diag_logf(const char* tag, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+static void sdk_diag_logf(const char* tag, const char* fmt, ...) {
+    SdkDiagReentryGuard guard;
+    if (!guard.active) return;
+
+    int seq = 0;
+    if (!sdk_diag_try_acquire_quota(tag, &seq)) return;
+
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    char tdesc[96];
+    sdk_diag_thread_desc(tdesc, sizeof(tdesc));
+    uint64_t ms = sdk_diag_elapsed_ms();
+    bob_log::logf("[SDK-DIAG] +%llums [%s] (%s#%d) %s",
+                  (unsigned long long)ms,
+                  tdesc,
+                  (tag && tag[0]) ? tag : "misc",
+                  seq,
+                  msg);
+}
+
+static void sdk_diag_append(char* dst, size_t cap, size_t* pos, const char* text) {
+    if (!dst || !pos || !text || *pos + 1 >= cap) return;
+    size_t maxEnd = cap - 1;
+    if (maxEnd > kSdkDiagFieldMax) maxEnd = kSdkDiagFieldMax;
+    while (*text && *pos < maxEnd) {
+        char ch = *text++;
+        dst[(*pos)++] = (ch == '\r' || ch == '\n' || ch == '\t') ? ' ' : ch;
+    }
+    dst[*pos] = '\0';
+}
+
+// 安全提取基础类型、类名、长度、错误码与容器键/标量摘要（不调用未知对象 -description，不修改原对象）
+static void sdk_diag_summarize_scalar_or_obj(id obj, char* out, size_t outSize, bool redactString = false) {
+    if (!out || outSize == 0) return;
+    if (outSize > kSdkDiagFieldMax + 1) outSize = kSdkDiagFieldMax + 1;
+    out[0] = '\0';
+    if (!obj) {
+        strlcpy(out, "nil", outSize);
+        return;
+    }
+    if ([obj isKindOfClass:[NSString class]]) {
+        NSString* s = (NSString*)obj;
+        NSUInteger len = s.length;
+        if (redactString) {
+            snprintf(out, outSize, "NSString(len=%lu)", (unsigned long)len);
+            return;
+        }
+        char tmp[kSdkDiagFieldMax + 1];
+        tmp[0] = '\0';
+        const char* utf8 = nullptr;
+        if ([s getCString:tmp maxLength:sizeof(tmp) encoding:NSUTF8StringEncoding]) {
+            utf8 = tmp;
+        } else {
+            NSUInteger prefixLen = (len > 192) ? 192 : len;
+            NSString* sub = (prefixLen < len) ? [s substringToIndex:prefixLen] : s;
+            if (![sub getCString:tmp maxLength:sizeof(tmp) encoding:NSUTF8StringEncoding]) {
+                utf8 = "<non-utf8>";
+            } else {
+                utf8 = tmp;
+            }
+        }
+        char trunc[kSdkDiagFieldMax + 1];
+        sdk_diag_trunc_cstr(utf8, trunc, sizeof(trunc));
+        snprintf(out, outSize, "str(len=%lu,\"%s\")", (unsigned long)len, trunc);
+        return;
+    }
+    if ([obj isKindOfClass:[NSNumber class]]) {
+        NSNumber* num = (NSNumber*)obj;
+        const char* tc = num.objCType;
+        if (tc && (tc[0] == 'B' || tc[0] == 'c')) {
+            snprintf(out, outSize, "num(%d)", num.intValue);
+        } else if (tc && (tc[0] == 'f' || tc[0] == 'd')) {
+            snprintf(out, outSize, "num(%.4g)", num.doubleValue);
+        } else {
+            snprintf(out, outSize, "num(%lld)", num.longLongValue);
+        }
+        return;
+    }
+    if ([obj isKindOfClass:[NSError class]]) {
+        NSError* err = (NSError*)obj;
+        char dom[96];
+        NSString* d = err.domain;
+        if (d && [d isKindOfClass:[NSString class]] && [d getCString:dom maxLength:sizeof(dom) encoding:NSUTF8StringEncoding]) {
+            char domTrunc[96];
+            sdk_diag_trunc_cstr(dom, domTrunc, sizeof(domTrunc));
+            snprintf(out, outSize, "NSError(domain=%s,code=%ld)", domTrunc, (long)err.code);
+        } else {
+            snprintf(out, outSize, "NSError(domain=?,code=%ld)", (long)err.code);
+        }
+        return;
+    }
+    if ([obj isKindOfClass:[NSData class]]) {
+        NSData* d = (NSData*)obj;
+        snprintf(out, outSize, "NSData(len=%lu)", (unsigned long)d.length);
+        return;
+    }
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary* dict = (NSDictionary*)obj;
+        size_t pos = 0;
+        char hdr[64];
+        snprintf(hdr, sizeof(hdr), "NSDict(n=%lu,keys=[", (unsigned long)dict.count);
+        sdk_diag_append(out, outSize, &pos, hdr);
+        NSUInteger shown = 0;
+        for (id key in dict) {
+            if (shown >= 10 || pos + 12 >= (outSize < kSdkDiagFieldMax ? outSize : kSdkDiagFieldMax)) {
+                if (dict.count > shown) sdk_diag_append(out, outSize, &pos, ",...");
+                break;
+            }
+            if (shown > 0) sdk_diag_append(out, outSize, &pos, ",");
+            char kbuf[48];
+            if ([key isKindOfClass:[NSString class]] &&
+                [(NSString*)key getCString:kbuf maxLength:sizeof(kbuf) encoding:NSUTF8StringEncoding]) {
+                sdk_diag_append(out, outSize, &pos, kbuf);
+            } else {
+                sdk_diag_append(out, outSize, &pos, object_getClassName(key));
+            }
+            id val = [dict objectForKey:key];
+            if (val && ([val isKindOfClass:[NSNumber class]] || [val isKindOfClass:[NSError class]])) {
+                char vbuf[64];
+                sdk_diag_summarize_scalar_or_obj(val, vbuf, sizeof(vbuf));
+                sdk_diag_append(out, outSize, &pos, "=");
+                sdk_diag_append(out, outSize, &pos, vbuf);
+            } else if (val && [val isKindOfClass:[NSString class]]) {
+                char vbuf[48];
+                snprintf(vbuf, sizeof(vbuf), "=str(%lu)", (unsigned long)((NSString*)val).length);
+                sdk_diag_append(out, outSize, &pos, vbuf);
+            }
+            ++shown;
+        }
+        sdk_diag_append(out, outSize, &pos, "])");
+        return;
+    }
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSArray* arr = (NSArray*)obj;
+        size_t pos = 0;
+        char hdr[64];
+        snprintf(hdr, sizeof(hdr), "NSArray(n=%lu,[", (unsigned long)arr.count);
+        sdk_diag_append(out, outSize, &pos, hdr);
+        NSUInteger shown = 0;
+        for (id item in arr) {
+            if (shown >= 6 || pos + 12 >= (outSize < kSdkDiagFieldMax ? outSize : kSdkDiagFieldMax)) {
+                if (arr.count > shown) sdk_diag_append(out, outSize, &pos, ",...");
+                break;
+            }
+            if (shown > 0) sdk_diag_append(out, outSize, &pos, ",");
+            if (item && ([item isKindOfClass:[NSNumber class]] || [item isKindOfClass:[NSError class]])) {
+                char ibuf[64];
+                sdk_diag_summarize_scalar_or_obj(item, ibuf, sizeof(ibuf));
+                sdk_diag_append(out, outSize, &pos, ibuf);
+            } else if (item && [item isKindOfClass:[NSString class]]) {
+                char ibuf[48];
+                snprintf(ibuf, sizeof(ibuf), "str(%lu)", (unsigned long)((NSString*)item).length);
+                sdk_diag_append(out, outSize, &pos, ibuf);
+            } else {
+                sdk_diag_append(out, outSize, &pos, item ? object_getClassName(item) : "nil");
+            }
+            ++shown;
+        }
+        sdk_diag_append(out, outSize, &pos, "])");
+        return;
+    }
+    if ([obj isKindOfClass:[NSSet class]]) {
+        NSSet* set = (NSSet*)obj;
+        snprintf(out, outSize, "NSSet(n=%lu)", (unsigned long)set.count);
+        return;
+    }
+    snprintf(out, outSize, "<%s:%p>", object_getClassName(obj), (__bridge const void*)obj);
+}
+
+// ---- 初始化时序记录：关键 SDK 类首次可用时机 ----
+static const char* const kSdkDiagWatchedClasses[] = {
+    "NTESRiskUniPerception",
+    "AntiCheatResult",
+    "SmAntiFraud",
+    "SmAppCollector",
+    "TuringIDServiceADBC",
+    "turing_3D6MXIYgOZGQcADBC",
+    "TuringShieldADBC",
+    "UMANUtil",
+    "GADCDeviceInfo",
+    "BLYDevice",
+};
+static constexpr size_t kSdkDiagWatchedClassCount =
+    sizeof(kSdkDiagWatchedClasses) / sizeof(kSdkDiagWatchedClasses[0]);
+static bool           g_sdk_diag_cls_seen[kSdkDiagWatchedClassCount] = {};
+static os_unfair_lock g_sdk_diag_cls_lock = OS_UNFAIR_LOCK_INIT;
+
+static void sdk_diag_scan_classes(const char* phase) {
+    // 禁止在 dyld 回调持锁路径调用；objc_getClass 与日志均在锁外执行
+    for (size_t i = 0; i < kSdkDiagWatchedClassCount; ++i) {
+        const char* cname = kSdkDiagWatchedClasses[i];
+        bool already = false;
+        os_unfair_lock_lock(&g_sdk_diag_cls_lock);
+        already = g_sdk_diag_cls_seen[i];
+        os_unfair_lock_unlock(&g_sdk_diag_cls_lock);
+        if (already) continue;
+
+        if (objc_getClass(cname) == Nil) continue;
+
+        bool firstSeen = false;
+        os_unfair_lock_lock(&g_sdk_diag_cls_lock);
+        if (!g_sdk_diag_cls_seen[i]) {
+            g_sdk_diag_cls_seen[i] = true;
+            firstSeen = true;
+        }
+        os_unfair_lock_unlock(&g_sdk_diag_cls_lock);
+        if (firstSeen) {
+            sdk_diag_logf("cls_ready", "phase=%s class=%s", phase ? phase : "?", cname);
+        }
+    }
+}
+
+// ---- 只读生命周期与错误回调观测点（严禁修改入参、返回值与执行路径，原样透传并隔离 errno）----
+
+// 1) NSNotificationCenter：只读观测含 SDK/错误关键词的通知摘要
+static IMP g_orig_diag_nc_post = nullptr;
+static bool sdk_diag_is_interesting_notif(const char* name) {
+    if (!name || !name[0]) return false;
+    static const char* const kKeywords[] = {
+        "error", "fail", "risk", "ntes", "yidun", "turing",
+        "shumei", "smanti", "anticheat", "cheat", "token", "penalty",
+    };
+    for (const char* kw : kKeywords) {
+        if (strcasestr(name, kw) != nullptr) return true;
+    }
+    return false;
+}
+
+static void hooked_diag_nc_post(id self, SEL _cmd, NSNotificationName name, id obj, NSDictionary* userInfo) {
+    int savedErrnoIn = errno;
+    bool shouldLog = false;
+    char nameBuf[128] = {0};
+    char objBuf[kSdkDiagFieldMax + 1] = {0};
+    char infoBuf[kSdkDiagFieldMax + 1] = {0};
+
+    if (g_sdk_diag_reentry == 0 && name && [name isKindOfClass:[NSString class]]) {
+        if ([name getCString:nameBuf maxLength:sizeof(nameBuf) encoding:NSUTF8StringEncoding] &&
+            sdk_diag_is_interesting_notif(nameBuf)) {
+            SdkDiagReentryGuard guard;
+            if (guard.active) {
+                shouldLog = true;
+                sdk_diag_summarize_scalar_or_obj(obj, objBuf, sizeof(objBuf));
+                sdk_diag_summarize_scalar_or_obj(userInfo, infoBuf, sizeof(infoBuf));
+            }
+        }
+    }
+    if (shouldLog) {
+        sdk_diag_logf("notif", "name=%s obj=%s userInfo=%s", nameBuf, objBuf, infoBuf);
+    }
+
+    errno = savedErrnoIn;
+    if (g_orig_diag_nc_post) {
+        ((void (*)(id, SEL, NSNotificationName, id, NSDictionary*))g_orig_diag_nc_post)(self, _cmd, name, obj, userInfo);
+    }
+}
+
+// 2) 易盾 NTESRiskUniPerception & AntiCheatResult 只读观测
+static IMP g_orig_diag_ntes_init = nullptr;
+static void hooked_diag_ntes_init(id self, SEL _cmd, id appId, id callback) {
+    int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
+    char appBuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(appId, appBuf, sizeof(appBuf));
+        }
+    }
+    sdk_diag_logf("ntes_init", "enter cls=%s appId=%s hasCb=%d",
+                  object_getClassName(self), appBuf, callback ? 1 : 0);
+
+    errno = savedErrnoIn;
+    if (g_orig_diag_ntes_init) {
+        ((void (*)(id, SEL, id, id))g_orig_diag_ntes_init)(self, _cmd, appId, callback);
+    }
+    int savedErrnoOut = errno;
+
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
+    sdk_diag_logf("ntes_init", "exit cls=%s dur=%llums",
+                  object_getClassName(self), (unsigned long long)durMs);
+    errno = savedErrnoOut;
+}
+
+static IMP g_orig_diag_ntes_getToken = nullptr;
+static id hooked_diag_ntes_getToken(id self, SEL _cmd, id businessId, int timeout, BOOL useCache) {
+    int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
+    char bidBuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(businessId, bidBuf, sizeof(bidBuf));
+        }
+    }
+
+    errno = savedErrnoIn;
+    id res = g_orig_diag_ntes_getToken
+        ? ((id (*)(id, SEL, id, int, BOOL))g_orig_diag_ntes_getToken)(self, _cmd, businessId, timeout, useCache)
+        : nil;
+    int savedErrnoOut = errno;
+
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
+    int resCode = -1;
+    char codeStrBuf[kSdkDiagFieldMax + 1] = "nil";
+    unsigned long tokLen = 0;
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active && res) {
+            SEL sCode = sel_registerName("code");
+            SEL sCodeStr = sel_registerName("codeStr");
+            SEL sTok = sel_registerName("token");
+            if ([res respondsToSelector:sCode]) {
+                resCode = ((int (*)(id, SEL))objc_msgSend)(res, sCode);
+            }
+            if ([res respondsToSelector:sCodeStr]) {
+                id cs = ((id (*)(id, SEL))objc_msgSend)(res, sCodeStr);
+                sdk_diag_summarize_scalar_or_obj(cs, codeStrBuf, sizeof(codeStrBuf));
+            }
+            if ([res respondsToSelector:sTok]) {
+                id tk = ((id (*)(id, SEL))objc_msgSend)(res, sTok);
+                if (tk && [tk isKindOfClass:[NSString class]]) {
+                    tokLen = (unsigned long)((NSString*)tk).length;
+                }
+            }
+        }
+    }
+    sdk_diag_logf("ntes_token", "sync bid=%s timeout=%d cache=%d dur=%llums res=%s code=%d codeStr=%s tokLen=%lu",
+                  bidBuf, timeout, useCache ? 1 : 0, (unsigned long long)durMs,
+                  res ? object_getClassName(res) : "nil", resCode, codeStrBuf, tokLen);
+    errno = savedErrnoOut;
+    return res;
+}
+
+static IMP g_orig_diag_ntes_getTokenAsync = nullptr;
+static void hooked_diag_ntes_getTokenAsync(id self, SEL _cmd, id businessId, int timeout, BOOL useCache, id handler) {
+    int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
+    char bidBuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(businessId, bidBuf, sizeof(bidBuf));
+        }
+    }
+
+    errno = savedErrnoIn;
+    if (g_orig_diag_ntes_getTokenAsync) {
+        ((void (*)(id, SEL, id, int, BOOL, id))g_orig_diag_ntes_getTokenAsync)(self, _cmd, businessId, timeout, useCache, handler);
+    }
+    int savedErrnoOut = errno;
+
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
+    sdk_diag_logf("ntes_token_async", "bid=%s timeout=%d cache=%d hasHandler=%d dur=%llums",
+                  bidBuf, timeout, useCache ? 1 : 0, handler ? 1 : 0, (unsigned long long)durMs);
+    errno = savedErrnoOut;
+}
+
+static IMP g_orig_diag_ntes_setRoleInfo = nullptr;
+static int hooked_diag_ntes_setRoleInfo(id self, SEL _cmd, id bizId, id roleId, id roleName,
+                                        id roleAccount, id roleServer, int serverId, id gameJson) {
+    int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
+
+    errno = savedErrnoIn;
+    int ret = g_orig_diag_ntes_setRoleInfo
+        ? ((int (*)(id, SEL, id, id, id, id, id, int, id))g_orig_diag_ntes_setRoleInfo)(
+              self, _cmd, bizId, roleId, roleName, roleAccount, roleServer, serverId, gameJson)
+        : 0;
+    int savedErrnoOut = errno;
+
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
+    char jsonBuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(gameJson, jsonBuf, sizeof(jsonBuf), true);
+        }
+    }
+    sdk_diag_logf("ntes_role", "serverId=%d ret=%d dur=%llums gameJson=%s",
+                  serverId, ret, (unsigned long long)durMs, jsonBuf);
+    errno = savedErrnoOut;
+    return ret;
+}
+
+#if !ENABLE_NTES_SWIZZLE
+static IMP g_orig_diag_ntes_ioctl = nullptr;
+static id hooked_diag_ntes_ioctl(id self, SEL _cmd, int cmd, id data) {
+    int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
+
+    errno = savedErrnoIn;
+    id res = g_orig_diag_ntes_ioctl
+        ? ((id (*)(id, SEL, int, id))g_orig_diag_ntes_ioctl)(self, _cmd, cmd, data)
+        : nil;
+    int savedErrnoOut = errno;
+
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
+    char inBuf[kSdkDiagFieldMax + 1] = {0};
+    char outBuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(data, inBuf, sizeof(inBuf));
+            sdk_diag_summarize_scalar_or_obj(res, outBuf, sizeof(outBuf), cmd == 8);
+        }
+    }
+    sdk_diag_logf("ntes_ioctl", "cmd=%d dur=%llums in=%s out=%s",
+                  cmd, (unsigned long long)durMs, inBuf, outBuf);
+    errno = savedErrnoOut;
+    return res;
+}
+#endif
+
+static IMP g_orig_diag_ac_setCode = nullptr;
+static void hooked_diag_ac_setCode(id self, SEL _cmd, int code) {
+    int savedErrnoIn = errno;
+    sdk_diag_logf("ac_result_code", "cls=%s sel=%s code=%d err=%d",
+                  object_getClassName(self), sel_getName(_cmd), code,
+                  (code != 0 && code != 200) ? 1 : 0);
+    errno = savedErrnoIn;
+    if (g_orig_diag_ac_setCode) {
+        ((void (*)(id, SEL, int))g_orig_diag_ac_setCode)(self, _cmd, code);
+    }
+}
+
+static IMP g_orig_diag_ac_setCodeStr = nullptr;
+static void hooked_diag_ac_setCodeStr(id self, SEL _cmd, id codeStr) {
+    int savedErrnoIn = errno;
+    char sbuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(codeStr, sbuf, sizeof(sbuf));
+        }
+    }
+    sdk_diag_logf("ac_result_codeStr", "cls=%s codeStr=%s", object_getClassName(self), sbuf);
+    errno = savedErrnoIn;
+    if (g_orig_diag_ac_setCodeStr) {
+        ((void (*)(id, SEL, id))g_orig_diag_ac_setCodeStr)(self, _cmd, codeStr);
+    }
+}
+
+static IMP g_orig_diag_ac_setToken = nullptr;
+static void hooked_diag_ac_setToken(id self, SEL _cmd, id token) {
+    int savedErrnoIn = errno;
+    char tbuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(token, tbuf, sizeof(tbuf), true);
+        }
+    }
+    sdk_diag_logf("ac_result_token", "cls=%s token=%s", object_getClassName(self), tbuf);
+    errno = savedErrnoIn;
+    if (g_orig_diag_ac_setToken) {
+        ((void (*)(id, SEL, id))g_orig_diag_ac_setToken)(self, _cmd, token);
+    }
+}
+
+// 3) 数美 SmAntiFraud 只读观测
+static IMP g_orig_diag_sm_initOpt = nullptr;
+static long hooked_diag_sm_initOpt(id self, SEL _cmd, id opt) {
+    int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
+
+    errno = savedErrnoIn;
+    long ret = g_orig_diag_sm_initOpt
+        ? ((long (*)(id, SEL, id))g_orig_diag_sm_initOpt)(self, _cmd, opt)
+        : 0;
+    int savedErrnoOut = errno;
+
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
+    char optBuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(opt, optBuf, sizeof(optBuf));
+        }
+    }
+    sdk_diag_logf("sm_init", "cls=%s opt=%s ret=%ld dur=%llums",
+                  object_getClassName(self), optBuf, ret, (unsigned long long)durMs);
+    errno = savedErrnoOut;
+    return ret;
+}
+
+static IMP g_orig_diag_sm_create = nullptr;
+static void hooked_diag_sm_create(id self, SEL _cmd, id opt) {
+    int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
+
+    errno = savedErrnoIn;
+    if (g_orig_diag_sm_create) {
+        ((void (*)(id, SEL, id))g_orig_diag_sm_create)(self, _cmd, opt);
+    }
+    int savedErrnoOut = errno;
+
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
+    sdk_diag_logf("sm_create", "cls=%s opt=%s dur=%llums",
+                  object_getClassName(self), opt ? object_getClassName(opt) : "nil",
+                  (unsigned long long)durMs);
+    errno = savedErrnoOut;
+}
+
+static IMP g_orig_diag_sm_createAsyn = nullptr;
+static void hooked_diag_sm_createAsyn(id self, SEL _cmd) {
+    int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
+
+    errno = savedErrnoIn;
+    if (g_orig_diag_sm_createAsyn) {
+        ((void (*)(id, SEL))g_orig_diag_sm_createAsyn)(self, _cmd);
+    }
+    int savedErrnoOut = errno;
+
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
+    sdk_diag_logf("sm_createAsyn", "cls=%s dur=%llums",
+                  object_getClassName(self), (unsigned long long)durMs);
+    errno = savedErrnoOut;
+}
+
+static IMP g_orig_diag_sm_check = nullptr;
+static long hooked_diag_sm_check(id self, SEL _cmd, id arg) {
+    int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
+
+    errno = savedErrnoIn;
+    long ret = g_orig_diag_sm_check
+        ? ((long (*)(id, SEL, id))g_orig_diag_sm_check)(self, _cmd, arg)
+        : 0;
+    int savedErrnoOut = errno;
+
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
+    char argBuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(arg, argBuf, sizeof(argBuf));
+        }
+    }
+    sdk_diag_logf("sm_check", "cls=%s arg=%s ret=%ld dur=%llums",
+                  object_getClassName(self), argBuf, ret, (unsigned long long)durMs);
+    errno = savedErrnoOut;
+    return ret;
+}
+
+// 4) 腾讯图灵盾 TuringIDServiceADBC / TuringShieldADBC / 错误回调只读观测
+static IMP g_orig_diag_turing_start = nullptr;
+static void hooked_diag_turing_start(id self, SEL _cmd) {
+    int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
+
+    errno = savedErrnoIn;
+    if (g_orig_diag_turing_start) {
+        ((void (*)(id, SEL))g_orig_diag_turing_start)(self, _cmd);
+    }
+    int savedErrnoOut = errno;
+
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
+    sdk_diag_logf("turing_start", "cls=%s dur=%llums",
+                  object_getClassName(self), (unsigned long long)durMs);
+    errno = savedErrnoOut;
+}
+
+static IMP g_orig_diag_turing_startUid = nullptr;
+static void hooked_diag_turing_startUid(id self, SEL _cmd, id uid) {
+    int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
+
+    errno = savedErrnoIn;
+    if (g_orig_diag_turing_startUid) {
+        ((void (*)(id, SEL, id))g_orig_diag_turing_startUid)(self, _cmd, uid);
+    }
+    int savedErrnoOut = errno;
+
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
+    char uidBuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(uid, uidBuf, sizeof(uidBuf), true);
+        }
+    }
+    sdk_diag_logf("turing_startUid", "cls=%s uid=%s dur=%llums",
+                  object_getClassName(self), uidBuf, (unsigned long long)durMs);
+    errno = savedErrnoOut;
+}
+
+static IMP g_orig_diag_turing_fetchSync = nullptr;
+static id hooked_diag_turing_fetchSync(id self, SEL _cmd) {
+    int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
+
+    errno = savedErrnoIn;
+    id res = g_orig_diag_turing_fetchSync
+        ? ((id (*)(id, SEL))g_orig_diag_turing_fetchSync)(self, _cmd)
+        : nil;
+    int savedErrnoOut = errno;
+
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
+    char errBuf[kSdkDiagFieldMax + 1] = "nil";
+    unsigned long tdidLen = 0;
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active && res) {
+            SEL sErr = sel_registerName("error");
+            SEL sTdid = sel_registerName("TDIDTicket");
+            if ([res respondsToSelector:sErr]) {
+                id err = ((id (*)(id, SEL))objc_msgSend)(res, sErr);
+                sdk_diag_summarize_scalar_or_obj(err, errBuf, sizeof(errBuf));
+            }
+            if ([res respondsToSelector:sTdid]) {
+                id td = ((id (*)(id, SEL))objc_msgSend)(res, sTdid);
+                if (td && [td isKindOfClass:[NSString class]]) {
+                    tdidLen = (unsigned long)((NSString*)td).length;
+                }
+            }
+        }
+    }
+    sdk_diag_logf("turing_fetchSync", "cls=%s dur=%llums res=%s tdidLen=%lu err=%s",
+                  object_getClassName(self), (unsigned long long)durMs,
+                  res ? object_getClassName(res) : "nil", tdidLen, errBuf);
+    errno = savedErrnoOut;
+    return res;
+}
+
+static IMP g_orig_diag_turing_markPostErr = nullptr;
+static void hooked_diag_turing_markPostErr(id self, SEL _cmd, id err) {
+    int savedErrnoIn = errno;
+    char errBuf[kSdkDiagFieldMax + 1] = {0};
+    {
+        SdkDiagReentryGuard guard;
+        if (guard.active) {
+            sdk_diag_summarize_scalar_or_obj(err, errBuf, sizeof(errBuf));
+        }
+    }
+    sdk_diag_logf("turing_postErr", "cls=%s err=%s", object_getClassName(self), errBuf);
+    errno = savedErrnoIn;
+    if (g_orig_diag_turing_markPostErr) {
+        ((void (*)(id, SEL, id))g_orig_diag_turing_markPostErr)(self, _cmd, err);
+    }
+}
+
+static IMP g_orig_diag_turing_predSetErr = nullptr;
+static void hooked_diag_turing_predSetErr(id self, SEL _cmd, id err) {
+    int savedErrnoIn = errno;
+    if (err) {
+        char errBuf[kSdkDiagFieldMax + 1] = {0};
+        {
+            SdkDiagReentryGuard guard;
+            if (guard.active) {
+                sdk_diag_summarize_scalar_or_obj(err, errBuf, sizeof(errBuf));
+            }
+        }
+        sdk_diag_logf("turing_predErr", "cls=%s err=%s", object_getClassName(self), errBuf);
+    }
+    errno = savedErrnoIn;
+    if (g_orig_diag_turing_predSetErr) {
+        ((void (*)(id, SEL, id))g_orig_diag_turing_predSetErr)(self, _cmd, err);
+    }
+}
+
+static void sdk_diag_install_early(void) {
+    (void)sdk_diag_elapsed_ms();
+    static dispatch_once_t ncOnce;
+    dispatch_once(&ncOnce, ^{
+        swizzle_inst_method("NSNotificationCenter",
+                            "postNotificationName:object:userInfo:",
+                            (IMP)hooked_diag_nc_post,
+                            &g_orig_diag_nc_post);
+        sdk_diag_logf("diag_boot", "ENABLE_SDK_DIAG=1 early observers installed");
+    });
+    sdk_diag_scan_classes("install_guards");
+}
+
+static void sdk_diag_on_sdk_check(const char* phase) {
+    sdk_diag_scan_classes(phase);
+
+    if (objc_getClass("NTESRiskUniPerception") != Nil) {
+        static dispatch_once_t ntesDiagOnce;
+        dispatch_once(&ntesDiagOnce, ^{
+            swizzle_inst_method("NTESRiskUniPerception", "init:callback:",
+                                (IMP)hooked_diag_ntes_init, &g_orig_diag_ntes_init);
+            swizzle_inst_method("NTESRiskUniPerception", "getToken:withTimeout:useCache:",
+                                (IMP)hooked_diag_ntes_getToken, &g_orig_diag_ntes_getToken);
+            swizzle_inst_method("NTESRiskUniPerception", "getTokenAsync:withTimeout:useCache:completeHandler:",
+                                (IMP)hooked_diag_ntes_getTokenAsync, &g_orig_diag_ntes_getTokenAsync);
+            swizzle_inst_method("NTESRiskUniPerception", "setRoleInfo:roleId:roleName:roleAccount:roleServer:serverId:gameJson:",
+                                (IMP)hooked_diag_ntes_setRoleInfo, &g_orig_diag_ntes_setRoleInfo);
+#if !ENABLE_NTES_SWIZZLE
+            swizzle_inst_method("NTESRiskUniPerception", "ioctl:withData:",
+                                (IMP)hooked_diag_ntes_ioctl, &g_orig_diag_ntes_ioctl);
+#endif
+            swizzle_inst_method("AntiCheatResult", "setCode:",
+                                (IMP)hooked_diag_ac_setCode, &g_orig_diag_ac_setCode);
+            swizzle_inst_method("AntiCheatResult", "setCodeStr:",
+                                (IMP)hooked_diag_ac_setCodeStr, &g_orig_diag_ac_setCodeStr);
+            swizzle_inst_method("AntiCheatResult", "setToken:",
+                                (IMP)hooked_diag_ac_setToken, &g_orig_diag_ac_setToken);
+            sdk_diag_logf("diag_install", "installed NTES/AntiCheatResult read-only observers");
+        });
+    }
+
+    if (objc_getClass("SmAntiFraud") != Nil) {
+        static dispatch_once_t smDiagOnce;
+        dispatch_once(&smDiagOnce, ^{
+            swizzle_inst_method("SmAntiFraud", "initWithOption:",
+                                (IMP)hooked_diag_sm_initOpt, &g_orig_diag_sm_initOpt);
+            swizzle_inst_method("SmAntiFraud", "create:",
+                                (IMP)hooked_diag_sm_create, &g_orig_diag_sm_create);
+            swizzle_inst_method("SmAntiFraud", "createAsyn",
+                                (IMP)hooked_diag_sm_createAsyn, &g_orig_diag_sm_createAsyn);
+            swizzle_inst_method("SmAntiFraud", "check:",
+                                (IMP)hooked_diag_sm_check, &g_orig_diag_sm_check);
+            sdk_diag_logf("diag_install", "installed SmAntiFraud read-only observers");
+        });
+    }
+
+    if (objc_getClass("TuringIDServiceADBC") != Nil || objc_getClass("TuringShieldADBC") != Nil) {
+        static dispatch_once_t turingDiagOnce;
+        dispatch_once(&turingDiagOnce, ^{
+            swizzle_inst_method("TuringIDServiceADBC", "startService",
+                                (IMP)hooked_diag_turing_start, &g_orig_diag_turing_start);
+            swizzle_inst_method("TuringIDServiceADBC", "startServiceWithUserID:",
+                                (IMP)hooked_diag_turing_startUid, &g_orig_diag_turing_startUid);
+            swizzle_inst_method("TuringIDServiceADBC", "fetchTuringIDSynchronically",
+                                (IMP)hooked_diag_turing_fetchSync, &g_orig_diag_turing_fetchSync);
+            swizzle_inst_method("TuringShieldADBC", "markFingerprintDidPostWithError:",
+                                (IMP)hooked_diag_turing_markPostErr, &g_orig_diag_turing_markPostErr);
+            swizzle_inst_method("TuringAnalysisPredictionADBC", "setError:",
+                                (IMP)hooked_diag_turing_predSetErr, &g_orig_diag_turing_predSetErr);
+            sdk_diag_logf("diag_install", "installed Turing read-only observers");
+        });
+    }
+}
+#endif // ENABLE_SDK_DIAG
+
 static os_unfair_lock g_sdk_lock = OS_UNFAIR_LOCK_INIT;
 static bool g_sdk_turing_done = false;
 static std::atomic<bool> g_sdk_guards_done{false};
@@ -3902,6 +4779,9 @@ bool is_sdk_guards_installed() {
 
 void install_sdk_guards() {
     install_l1_env_guards();
+#if ENABLE_SDK_DIAG
+    sdk_diag_on_sdk_check("install_sdk_guards");
+#endif
     if (g_sdk_guards_done.load(std::memory_order_acquire)) {
         return;
     }
@@ -3981,6 +4861,9 @@ void install_sdk_guards() {
 #endif
 
         bob_log::logf("[AC-BYPASS] SDK guards installed (ntes/turing/umeng/extra)");
+#if ENABLE_SDK_DIAG
+        sdk_diag_on_sdk_check("sdk_guards_ready");
+#endif
         g_sdk_guards_done.store(true, std::memory_order_release);
     });
 }
@@ -4090,6 +4973,9 @@ void install_guards(const char* orig_bundle_id) {
         swizzle_cls_method("UIWindow", "allWindowsIncludingInternalWindows:onlyVisibleWindows:", (IMP)hooked_window_allWindows, &g_orig_window_allWindows);
 #endif
 
+#if ENABLE_SDK_DIAG
+        sdk_diag_install_early();
+#endif
         install_sdk_guards();
         start_early_sdk_guard_poll();
     });

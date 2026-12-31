@@ -31,7 +31,7 @@ jobs:
           clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 -O2 \
             -c src/fishhook.c -o build/fishhook.o
           clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 \
-            -dynamiclib -fobjc-arc -O2 -std=c++17 \
+            -dynamiclib -fobjc-arc -O2 -std=c++17 -DENABLE_SDK_DIAG=1 \
             -install_name "@executable_path/Frameworks/libbob_plugin.dylib" \
             -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
             build/fishhook.o \

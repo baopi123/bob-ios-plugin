@@ -5,6 +5,11 @@
 #define ENABLE_FULL_LOG 1
 #endif
 
+// 只读 SDK 生命周期与错误回调诊断开关（默认 0，排查时通过 -DENABLE_SDK_DIAG=1 开启）
+#ifndef ENABLE_SDK_DIAG
+#define ENABLE_SDK_DIAG 0
+#endif
+
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 NSString* bob_log_path_ns(void);
