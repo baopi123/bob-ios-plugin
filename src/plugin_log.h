@@ -1,8 +1,7 @@
 #pragma once
 
-// 2026-12-30 晚：full-log 的 UIViewController swizzle / UIWindow 通知观察 / stderr tee / IMG+FD dump
-// 都是“改客户端运行态”的指纹（12 次测试全开）→ 默认 0，要抓 UI 弹窗时再改 1
-#define ENABLE_FULL_LOG 0
+// 诊断期临时开启 full-log（保留 STDERR tee 与完整启动/对局采集）；确认无 892 后正式打包前改回 0
+#define ENABLE_FULL_LOG 1
 
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>

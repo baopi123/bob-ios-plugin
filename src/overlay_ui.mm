@@ -10,7 +10,7 @@
 #include <cmath>
 #include <mach/mach_time.h>
 
-static const char* kCloudManifestURL = "https://raw.githubusercontent.com/baopi123/bob-ios-plugin/main/cloud_manifest.example.json";
+static const char* kCloudManifestURL = "";
 
 static uint64_t monotonic_ms() {
     static mach_timebase_info_data_t tb = {0, 0};

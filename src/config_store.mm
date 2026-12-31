@@ -2,6 +2,7 @@
 #include "config_store.h"
 #include <cstdio>
 #include <cstring>
+#include <unistd.h>
 
 namespace bob_cfg {
 
@@ -9,11 +10,19 @@ static Settings g_settings;
 
 Settings& get() { return g_settings; }
 
-static NSString* config_path() {
+static NSString* legacy_config_path() {
     NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString* doc = dirs.firstObject ?: NSTemporaryDirectory();
-    return [doc stringByAppendingPathComponent:@"bob_plugin_v23.cfg"];
+    NSString* doc = dirs.firstObject;
+    return doc.length > 0 ? [doc stringByAppendingPathComponent:@"bob_plugin_v23.cfg"] : nil;
 }
+
+static NSString* config_path() {
+    NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    NSString* cacheDir = dirs.firstObject ?: NSTemporaryDirectory();
+    return [cacheDir stringByAppendingPathComponent:@"bob_plugin_v23.cfg"];
+}
+
+static bool save_impl();
 
 void reset_defaults() {
     g_settings = Settings{};
@@ -21,7 +30,15 @@ void reset_defaults() {
 }
 
 void load() {
+    bool migrated_from_legacy = false;
     FILE* fp = fopen(config_path().UTF8String, "r");
+    if (!fp) {
+        NSString* legacy = legacy_config_path();
+        if (legacy.length > 0) {
+            fp = fopen(legacy.UTF8String, "r");
+            if (fp) migrated_from_legacy = true;
+        }
+    }
     if (!fp) return;
     int cfg_schema = 0;
     char line[512];
@@ -100,6 +117,7 @@ void load() {
     fclose(fp);
 
     // 自动迁移旧版配置（schema 41: 默认关闭常驻修改项，恢复干净基线，仍可在面板手动开启）
+    bool saved_ok = false;
     if (cfg_schema < 41) {
         g_settings.view_enabled = false;
         g_settings.desktop_view = false;
@@ -112,18 +130,27 @@ void load() {
         if (g_settings.spit_jitter_ms < 0) g_settings.spit_jitter_ms = 3;
         if (g_settings.split16_ms < 25) g_settings.split16_ms = 40;
         if (g_settings.joy_force_angle < 5.0f) g_settings.joy_force_angle = 12.0f;
-        save();
+        saved_ok = save_impl();
     } else {
         if (g_settings.view_scale > 2.50f) g_settings.view_scale = 2.50f;
         if (g_settings.desktop_scale > 2.50f) g_settings.desktop_scale = 2.50f;
         if (g_settings.spit_ms < 12) g_settings.spit_ms = 12;
         if (g_settings.split16_ms < 25) g_settings.split16_ms = 25;
+        if (migrated_from_legacy) {
+            saved_ok = save_impl();
+        }
+    }
+    if (migrated_from_legacy && saved_ok) {
+        NSString* legacy = legacy_config_path();
+        if (legacy.length > 0 && legacy.fileSystemRepresentation) {
+            (void)unlink(legacy.fileSystemRepresentation);
+        }
     }
 }
 
-void save() {
+static bool save_impl() {
     FILE* fp = fopen(config_path().UTF8String, "w");
-    if (!fp) return;
+    if (!fp) return false;
     fprintf(fp, "cfg_schema=41\n");
     fprintf(fp, "view_enabled=%d\n",      g_settings.view_enabled ? 1 : 0);
     fprintf(fp, "desktop_view=%d\n",      g_settings.desktop_view ? 1 : 0);
@@ -179,7 +206,13 @@ void save() {
     fprintf(fp, "fab_combo_rx=%.4f\n",    g_settings.fab_combo_rx);
     fprintf(fp, "fab_combo_ry=%.4f\n",    g_settings.fab_combo_ry);
     fprintf(fp, "fav_skins=%s\n",         g_settings.fav_skins.c_str());
-    fclose(fp);
+    bool ok = (ferror(fp) == 0);
+    if (fclose(fp) != 0) ok = false;
+    return ok;
+}
+
+void save() {
+    (void)save_impl();
 }
 
 } // namespace bob_cfg

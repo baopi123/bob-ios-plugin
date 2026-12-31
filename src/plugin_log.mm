@@ -103,18 +103,17 @@ static void write_log_line(const char* utf8, bool mirror_nslog = true) {
 }
 
 
-// ======================= 远程日志上传（可选） =======================
-// 在 Documents/bob_upload_url.txt 写一行 http://<PC局域网IP>:8080/log 就开启；
-// 文件不存在/为空则不上传。PC 端跑 tools/log_sink.py 即可。
+// ======================= 远程日志上传（默认关闭，仅本地显式配置时开启） =======================
+// 默认不连接任何外部地址；仅在 Caches/bob_upload_url.txt 写入 http://<局域网IP>:<port>/log 时才开启。
 #ifndef BOB_LOG_UPLOAD_URL
-#define BOB_LOG_UPLOAD_URL @"https://webhook.site/292dfa47-d608-4b08-a4fb-25910f6b7135"
+#define BOB_LOG_UPLOAD_URL @""
 #endif
 
 static NSString* bob_upload_url(void) {
     static NSString* s_url = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
         NSString* base = dirs.firstObject;
         if (base) {
             NSString* f = [base stringByAppendingPathComponent:@"bob_upload_url.txt"];
@@ -157,6 +156,7 @@ static void bob_log_upload_once(void) {
 
 // 写日志后立即触发一次上传（节流 2s；后台队列，绝不阻塞写日志的线程）
 static void bob_log_schedule_upload(void) {
+    if (bob_upload_url().length < 8) return;
     static time_t s_last_fire = 0;
     time_t now = time(NULL);
     if (now - s_last_fire < 2) return;
@@ -165,6 +165,7 @@ static void bob_log_schedule_upload(void) {
 }
 
 static void bob_log_start_uploader(void) {
+    if (bob_upload_url().length < 8) return;
     static dispatch_once_t once;
     static dispatch_source_t g_up_timer = nil;
     dispatch_once(&once, ^{
@@ -410,6 +411,8 @@ static void start_stderr_tee(void) {
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&th, &attr, stderr_tee_thread, ctx) != 0) {
+        (void)dup2(orig_err, STDERR_FILENO);
+        close(orig_err);
         close(fds[0]);
         delete ctx;
     }
@@ -576,6 +579,7 @@ void install_full_capture() {
 
         start_stderr_tee();
         dump_image_table();
+        dump_open_fds();
         logf("[full-log] capture installed (presentVC+UIWindow off_bt + IMG + FD + stderr tee, rot=10MB)");
     });
 #endif
@@ -584,21 +588,33 @@ void install_full_capture() {
 static void cleanup_legacy_sandbox_files(void) {
     NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString* doc = dirs.firstObject;
+    NSArray<NSString*>* cdirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    NSString* cacheDir = cdirs.firstObject;
     if (doc.length > 0) {
         NSArray<NSString*>* oldDocFiles = @[
             @"ac_bypass.log", @"ac_bypass.log.1",
             @"ac_compat.log", @"ac_compat.log.1",
-            @"cloud_manifest.json"
+            @"cloud_manifest.json",
+            @"bob_upload_url.txt"
         ];
         for (NSString* name in oldDocFiles) {
             NSString* p = [doc stringByAppendingPathComponent:name];
             if (p.fileSystemRepresentation) (void)unlink(p.fileSystemRepresentation);
         }
+        // 仅当新配置已迁入 Caches 后再删除旧 Documents/bob_plugin_v23.cfg，避免丢失已保存设置
+        if (cacheDir.length > 0) {
+            NSString* newCfg = [cacheDir stringByAppendingPathComponent:@"bob_plugin_v23.cfg"];
+            NSString* oldCfg = [doc stringByAppendingPathComponent:@"bob_plugin_v23.cfg"];
+            struct stat st;
+            if (newCfg.fileSystemRepresentation && oldCfg.fileSystemRepresentation &&
+                stat(newCfg.fileSystemRepresentation, &st) == 0) {
+                (void)unlink(oldCfg.fileSystemRepresentation);
+            }
+        }
     }
-    NSString* tmp = NSTemporaryDirectory();
-    if (tmp.length > 0) {
-        NSString* shadow = [tmp stringByAppendingPathComponent:@"balls_shadow.bin"];
-        if (shadow.fileSystemRepresentation) (void)unlink(shadow.fileSystemRepresentation);
+    if (cacheDir.length > 0) {
+        NSString* oldManifest = [cacheDir stringByAppendingPathComponent:@"cloud_manifest.json"];
+        if (oldManifest.fileSystemRepresentation) (void)unlink(oldManifest.fileSystemRepresentation);
     }
 }
 

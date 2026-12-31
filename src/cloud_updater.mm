@@ -51,7 +51,7 @@ void load_cached() {
 void fetch_async(const char* manifest_url) {
     if (!manifest_url || !manifest_url[0]) return;
     NSURL* url = [NSURL URLWithString:[NSString stringWithUTF8String:manifest_url]];
-    if (!url) return;
+    if (!url || !url.host.length) return;
 
     NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url
                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData

@@ -40,40 +40,83 @@
 static NSString* g_orig_bundle_id = @"com.juzi.balls";
 static NSString* g_spoof_version  = @"19.7.7";
 static BOOL      g_block_update   = NO;
+static os_unfair_lock g_info_cache_lock = OS_UNFAIR_LOCK_INIT;
 
-// 诊断 probe（限 400 条）：定位入局卡死前最后调到的 hook
+// 诊断 probe（按 tag 分别限流，总上限 800）：避免 sysctlbyname 刷屏占满配额
 static int g_probe_n = 0;
+static os_unfair_lock g_probe_lock = OS_UNFAIR_LOCK_INIT;
+struct ProbeBucket {
+    char tag[24];
+    int count;
+};
+static ProbeBucket g_probe_buckets[32] = {};
+static int g_probe_bucket_n = 0;
+
 static void ac_probe_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void ac_probe_log(const char* fmt, ...) {
-    if (g_probe_n > 400) return;
-    g_probe_n++;
     char buf[256];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+
+    char tag[24] = {0};
+    int tlen = 0;
+    while (tlen < 23 && buf[tlen] && buf[tlen] != '(' && buf[tlen] != ' ' && buf[tlen] != ':') {
+        tag[tlen] = buf[tlen];
+        tlen++;
+    }
+    tag[tlen] = '\0';
+    int tagCap = (strcmp(tag, "sysctlbyname") == 0) ? 10 : 40;
+
+    bool allow = false;
+    os_unfair_lock_lock(&g_probe_lock);
+    if (g_probe_n < 800) {
+        int idx = -1;
+        for (int i = 0; i < g_probe_bucket_n; i++) {
+            if (strcmp(g_probe_buckets[i].tag, tag) == 0) { idx = i; break; }
+        }
+        if (idx < 0 && g_probe_bucket_n < 32) {
+            idx = g_probe_bucket_n++;
+            strlcpy(g_probe_buckets[idx].tag, tag, sizeof(g_probe_buckets[idx].tag));
+            g_probe_buckets[idx].count = 0;
+        }
+        if (idx >= 0) {
+            if (g_probe_buckets[idx].count < tagCap) {
+                g_probe_buckets[idx].count++;
+                g_probe_n++;
+                allow = true;
+            }
+        } else {
+            g_probe_n++;
+            allow = true;
+        }
+    }
+    os_unfair_lock_unlock(&g_probe_lock);
+    if (!allow) return;
     bob_log::logf("[AC-BYPASS] probe: %s", buf);
 }
 
-// 安全版开关：下面三项风险最高（写代码页 / 全局重绑 runtime 函数 / 改 getifaddrs 内存），先关掉定位闪退
+// 安全版开关：ENABLE_EXPORT_PATCH / ENABLE_IMP_HOOK 保持 0（避免写代码页与全局 runtime 重绑崩溃）
 #define ENABLE_EXPORT_PATCH   0   // _IsJailBroken/_IsPirated inline patch (vm_protect+写 __TEXT)
 #define ENABLE_IMP_HOOK       0   // class_getMethodImplementation 全局 rebind
-#define ENABLE_IFADDRS_HOOK   0   // getifaddrs utun -> lo0 原地改名
+#define ENABLE_IFADDRS_HOOK   1   // getifaddrs utun -> lo0 原地改名
 
 // ---- 二分定位用分组开关（bisect）----
-#define ADD_ON_REBINDS   0   // sysctlbyname/getenv/readlink/statfs/readdir/dlopen/CFNetwork 代理
+#define ADD_ON_REBINDS   1   // sysctlbyname/getenv/readlink/statfs/dlopen/CFNetwork 代理
 
-// ---- L1 环境 hook 细分组（2026-12-30 晚：易盾 swizzle 已撤，892 仍在时下一刀砍这里）----
-// ENABLE_L1_ENV_GUARDS=0 -> 一个 libc 符号都不重绑（MD5 基线与 balls_shadow 仍照做，不是 hook）
+// ---- L1 环境 hook 细分组 ----
 #define ENABLE_L1_ENV_GUARDS 1
-#define L1_G_DYLD  1         // _dyld_* / _dyld_register_func_for_add_image / task_info / dladdr
+#define L1_G_DYLD  1         // _dyld_* / _dyld_register_func_for_add_image / task_info / dladdr / vm_region_*
 #define L1_G_PROC  1         // sysctl / isatty / getppid / ioctl
-#define L1_G_FILE  1         // stat / lstat / access / fopen / opendir / readdir / open / openat / read / pread / lseek / fstat / mmap / close
+#define L1_G_FILE  1         // stat / lstat / access / fopen / opendir / readdir / open / openat / read / pread / lseek / fstat / fcntl / mmap / close
 #define ENABLE_MAIN_HEADER_COMPAT 1 // _dyld_get_image_header(0)/slide(0)/dladdr 与 kOrigBallsBin 保持一致
-#define ENABLE_WINDOW_HIDE 1        // 从 UIApplication/UIWindowScene/UIWindow 窗口树隐藏第 3 个悬浮窗
+#define ENABLE_WINDOW_HIDE 1        // 从 UIApplication/UIWindowScene/UIWindow 窗口树隐藏第 3 个悬浮窗（含 KVC）
+#define ENABLE_VM_REGION_HOOK 1     // vm_region_64 / vm_region_recurse_64 / mach_vm_region* 过滤本插件段
+#define ENABLE_SIG_ENT_COMPAT 1     // SecTask* / csops / csops_audittoken 签名与 Entitlements 读取一致化
 #define ADD_ON_NSBUNDLE  1   // NSBundle pathForResource/URLForResource -> 隐藏 mobileprovision
-#define ADD_ON_SWZ_BOTH  0   // 6 个调试/模拟器布尔位 swizzle
-#define ADD_ON_SHUMEI    0   // SmAppCollector getExecuteFilePath + fopen 主二进制 -> shadow
+#define ADD_ON_SWZ_BOTH  1   // 6 个调试/模拟器布尔位 swizzle
+#define ADD_ON_SHUMEI    1   // SmAppCollector getExecuteFilePath + fopen 主二进制 -> shadow
 #define ADD_ON_DYLD_FIX  0   // 保持 0：Mach-O strtab 为 __dyld_*，fishhook 跳过 1 个 '_' 后匹配 "_dyld_*"
 #define ENABLE_NTES_SWIZZLE 0 // 是否 swizzle 易盾 NTESRiskUniPerception / AntiCheatResult 方法
                               // 0 = 完全不碰易盾（IMP 不指向 libbob_plugin.dylib），只留 L1 环境 hook。
@@ -81,17 +124,34 @@ static void ac_probe_log(const char* fmt, ...) {
                               // 但仍进对局 ~3-45s 出 892；剩下唯一能碰易盾的就是这层 swizzle（易盾若自检
                               // IMP 是否落在本镜像内/是否被 hook，就会把结果写进 token → 服务端 892）。
 
+struct ReentryGuard {
+    int& depth;
+    bool first;
+    explicit ReentryGuard(int& d) : depth(d), first(d == 0) {
+        ++depth;
+    }
+    ~ReentryGuard() {
+        --depth;
+    }
+};
+
 static IMP g_orig_bundleIdentifier = nullptr;
 static IMP g_orig_infoDictionary   = nullptr;
 static IMP g_orig_objectForInfoKey = nullptr;
+static IMP g_orig_canOpenURL       = nullptr;
 static IMP g_orig_openURLOptions   = nullptr;
 static IMP g_orig_fileExists       = nullptr;
 static char g_self_image_base[128] = {0};
 
+// 注：ugcframework.framework 经核验为原版 App Store 官方一方框架（balls / UnityFramework 均 LC_LOAD_DYLIB
+// 链接且带 FairPlay SC_Info 与 CodeResources 条目），严禁加入隐藏名单。
 static BOOL is_hidden_bundle_item(const char* name) {
     if (!name || !name[0]) return NO;
     if (strcasestr(name, "libbob_plugin") != nullptr) return YES;
     if (strcasestr(name, "mobileprovision") != nullptr) return YES;
+    if (strcasestr(name, "balls_shadow.bin") != nullptr) return YES;
+    if (strcasestr(name, ".com.apple.balls.info.cache") != nullptr) return YES;
+    if (strcasestr(name, ".com.apple.balls.cr.cache") != nullptr) return YES;
     if (g_self_image_base[0] && strcasestr(name, g_self_image_base) != nullptr) return YES;
     return NO;
 }
@@ -222,8 +282,51 @@ static CFDictionaryRef hooked_CFBundleGetInfoDictionary(CFBundleRef bundle) {
     return res ? res : orig;
 }
 
+static BOOL is_blocked_jb_url(NSURL* url) {
+    if (!url) return NO;
+    NSString* scheme = url.scheme.lowercaseString;
+    if (scheme.length > 0) {
+        static NSSet<NSString*>* s_jbSchemes = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            s_jbSchemes = [NSSet setWithObjects:
+                @"cydia", @"sileo", @"zbra", @"zebra", @"filza", @"undecimus",
+                @"activator", @"icleaner", @"trollstore", @"apt", @"afc2",
+                @"dopamine", @"palera1n", @"checkra1n", @"taurine", @"odyssey",
+                @"chimera", @"electra", @"unc0ver", nil];
+        });
+        if ([s_jbSchemes containsObject:scheme]) {
+            return YES;
+        }
+    }
+    NSString* abs = url.absoluteString.lowercaseString;
+    if (abs.length > 0 && is_jb_cpath(abs.UTF8String)) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL hooked_canOpenURL(id self, SEL _cmd, NSURL* url) {
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    if (!guard.first) {
+        return g_orig_canOpenURL ? ((BOOL (*)(id, SEL, NSURL*))g_orig_canOpenURL)(self, _cmd, url) : NO;
+    }
+    if (is_blocked_jb_url(url)) {
+        ac_probe_log("canOpenURL block %s", url.absoluteString ? url.absoluteString.UTF8String : "?");
+        return NO;
+    }
+    return g_orig_canOpenURL ? ((BOOL (*)(id, SEL, NSURL*))g_orig_canOpenURL)(self, _cmd, url) : NO;
+}
+
 static void hooked_openURLOptions(id self, SEL _cmd, NSURL* url, NSDictionary* options, void (^completion)(BOOL)) {
-    if (g_block_update && url) {
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    if (guard.first && is_blocked_jb_url(url)) {
+        if (completion) completion(NO);
+        return;
+    }
+    if (guard.first && g_block_update && url) {
         NSString* s = url.absoluteString.lowercaseString;
         if ([s containsString:@"itunes.apple.com"] ||
             [s containsString:@"apps.apple.com"] ||
@@ -233,7 +336,11 @@ static void hooked_openURLOptions(id self, SEL _cmd, NSURL* url, NSDictionary* o
             return;
         }
     }
-    ((void (*)(id, SEL, NSURL*, NSDictionary*, void (^)(BOOL)))g_orig_openURLOptions)(self, _cmd, url, options, completion);
+    if (g_orig_openURLOptions) {
+        ((void (*)(id, SEL, NSURL*, NSDictionary*, void (^)(BOOL)))g_orig_openURLOptions)(self, _cmd, url, options, completion);
+    } else if (completion) {
+        completion(NO);
+    }
 }
 
 static BOOL hooked_fileExists(id self, SEL _cmd, NSString* path) {
@@ -343,11 +450,36 @@ static id hooked_urlForResourceSubdir(id self, SEL _cmd, NSString* name, NSStrin
 
 namespace compat_guard {
 
-void set_block_update(bool enabled) { g_block_update = enabled ? YES : NO; }
+static void rebuild_sanitized_info_plist_cache(void);
+
+void set_block_update(bool enabled) {
+    BOOL next = enabled ? YES : NO;
+    bool changed = false;
+    os_unfair_lock_lock(&g_info_cache_lock);
+    if (g_block_update != next) {
+        g_block_update = next;
+        changed = true;
+    }
+    os_unfair_lock_unlock(&g_info_cache_lock);
+    if (changed) {
+        rebuild_sanitized_info_plist_cache();
+    }
+}
 
 void set_spoof_version(const char* version_str) {
     if (version_str && version_str[0]) {
-        g_spoof_version = [NSString stringWithUTF8String:version_str];
+        NSString* next = [NSString stringWithUTF8String:version_str];
+        if (!next.length) return;
+        bool changed = false;
+        os_unfair_lock_lock(&g_info_cache_lock);
+        if (!g_spoof_version || ![g_spoof_version isEqualToString:next]) {
+            g_spoof_version = next;
+            changed = true;
+        }
+        os_unfair_lock_unlock(&g_info_cache_lock);
+        if (changed) {
+            rebuild_sanitized_info_plist_cache();
+        }
     }
 }
 
@@ -364,8 +496,86 @@ static int (*orig_dladdr)(const void*, Dl_info*) = nullptr;
 
 static const struct mach_header* g_self_mh = nullptr;
 static const struct mach_header* g_real_main_mh = nullptr;
+static uintptr_t g_real_main_text_end = 0;
+static uintptr_t g_real_main_img_end = 0;
 static const struct mach_header* g_orig_balls_mh = nullptr;
 static intptr_t g_orig_balls_slide = 0;
+
+struct SelfVmSeg {
+    uintptr_t start;
+    uintptr_t end;
+};
+static SelfVmSeg g_self_vm_segs[8] = {};
+static int g_self_vm_seg_count = 0;
+
+static void inspect_image_segments(const struct mach_header* mh,
+                                   SelfVmSeg* outSegs, int maxSegs, int* outCount,
+                                   uintptr_t* outTextEnd) {
+    if (outCount) *outCount = 0;
+    if (outTextEnd) *outTextEnd = 0;
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    auto* hdr = reinterpret_cast<const struct mach_header_64*>(mh);
+    uintptr_t cur = reinterpret_cast<uintptr_t>(hdr) + sizeof(struct mach_header_64);
+    uintptr_t end = cur + hdr->sizeofcmds;
+    uint64_t textVmAddr = 0;
+    bool foundText = false;
+    for (uint32_t i = 0; i < hdr->ncmds && cur + sizeof(struct load_command) <= end; i++) {
+        auto* lc = reinterpret_cast<const struct load_command*>(cur);
+        if (lc->cmdsize == 0 || cur + lc->cmdsize > end) break;
+        if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+            auto* seg = reinterpret_cast<const struct segment_command_64*>(cur);
+            if (strcmp(seg->segname, SEG_TEXT) == 0) {
+                textVmAddr = seg->vmaddr;
+                foundText = true;
+                if (outTextEnd) {
+                    *outTextEnd = reinterpret_cast<uintptr_t>(mh) + static_cast<uintptr_t>(seg->vmsize);
+                }
+                break;
+            }
+        }
+        cur += lc->cmdsize;
+    }
+    if (!foundText || !outSegs || !outCount || maxSegs <= 0) return;
+    uintptr_t slide = reinterpret_cast<uintptr_t>(mh) - static_cast<uintptr_t>(textVmAddr);
+    cur = reinterpret_cast<uintptr_t>(hdr) + sizeof(struct mach_header_64);
+    int n = 0;
+    for (uint32_t i = 0; i < hdr->ncmds && cur + sizeof(struct load_command) <= end; i++) {
+        auto* lc = reinterpret_cast<const struct load_command*>(cur);
+        if (lc->cmdsize == 0 || cur + lc->cmdsize > end) break;
+        if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+            auto* seg = reinterpret_cast<const struct segment_command_64*>(cur);
+            if (seg->vmsize > 0 && strcmp(seg->segname, "__PAGEZERO") != 0 && n < maxSegs) {
+                uintptr_t s = static_cast<uintptr_t>(seg->vmaddr) + slide;
+                uintptr_t e = s + static_cast<uintptr_t>(seg->vmsize);
+                if (e > s) {
+                    outSegs[n++] = {s, e};
+                }
+            }
+        }
+        cur += lc->cmdsize;
+    }
+    *outCount = n;
+}
+
+static bool range_overlaps_self_vm(uint64_t addr, uint64_t size, uint64_t* outNextAddr) {
+    if (g_self_vm_seg_count <= 0 || size == 0) return false;
+    uint64_t regEnd = addr + size;
+    if (regEnd < addr) regEnd = UINT64_MAX;
+    uint64_t maxEnd = 0;
+    bool hit = false;
+    for (int i = 0; i < g_self_vm_seg_count; i++) {
+        uint64_t s = g_self_vm_segs[i].start;
+        uint64_t e = g_self_vm_segs[i].end;
+        if (addr < e && regEnd > s) {
+            hit = true;
+            if (e > maxEnd) maxEnd = e;
+        }
+    }
+    if (hit && outNextAddr) {
+        *outNextAddr = maxEnd;
+    }
+    return hit;
+}
 
 // ---- ObjC swizzle 记录表：供 class_getMethodImplementation 与 dladdr 一致性查询 ----
 typedef struct { const char* clsname; SEL sel; IMP imp; IMP newImp; } ac_swz_rec_t;
@@ -479,15 +689,38 @@ static intptr_t hooked_dyld_get_image_vmaddr_slide(uint32_t idx) {
 
 typedef void (*dyld_add_image_cb_t)(const struct mach_header*, intptr_t);
 static os_unfair_lock g_add_img_lock = OS_UNFAIR_LOCK_INIT;
-static dyld_add_image_cb_t g_ext_add_funcs[16] = {nullptr};
+static constexpr uint32_t kMaxDirectAddSlots = 64;
+static constexpr uint32_t kMaxOverflowAddFuncs = 192;
+static dyld_add_image_cb_t g_ext_add_funcs[kMaxDirectAddSlots] = {nullptr};
 static uint32_t g_ext_add_count = 0;
+static dyld_add_image_cb_t g_ext_overflow_funcs[kMaxOverflowAddFuncs] = {nullptr};
+static uint32_t g_ext_overflow_count = 0;
+static bool g_overflow_trampoline_reg = false;
 
 static void dispatch_ext_add_image(uint32_t slot, const struct mach_header* mh, intptr_t slide) {
-    if (slot >= 16) return;
+    if (slot >= kMaxDirectAddSlots) return;
+    os_unfair_lock_lock(&g_add_img_lock);
     dyld_add_image_cb_t cb = g_ext_add_funcs[slot];
+    os_unfair_lock_unlock(&g_add_img_lock);
     if (!cb) return;
     if (is_plugin_mh(mh)) return;
     cb(mh, slide);
+}
+
+static void ext_add_img_overflow_trampoline(const struct mach_header* mh, intptr_t slide) {
+    if (is_plugin_mh(mh)) return;
+    dyld_add_image_cb_t localCbs[kMaxOverflowAddFuncs];
+    uint32_t n = 0;
+    os_unfair_lock_lock(&g_add_img_lock);
+    n = g_ext_overflow_count;
+    if (n > kMaxOverflowAddFuncs) n = kMaxOverflowAddFuncs;
+    for (uint32_t i = 0; i < n; i++) {
+        localCbs[i] = g_ext_overflow_funcs[i];
+    }
+    os_unfair_lock_unlock(&g_add_img_lock);
+    for (uint32_t i = 0; i < n; i++) {
+        if (localCbs[i]) localCbs[i](mh, slide);
+    }
 }
 
 #define DEF_ADD_IMG_SLOT(N) \
@@ -498,28 +731,74 @@ DEF_ADD_IMG_SLOT(0)  DEF_ADD_IMG_SLOT(1)  DEF_ADD_IMG_SLOT(2)  DEF_ADD_IMG_SLOT(
 DEF_ADD_IMG_SLOT(4)  DEF_ADD_IMG_SLOT(5)  DEF_ADD_IMG_SLOT(6)  DEF_ADD_IMG_SLOT(7)
 DEF_ADD_IMG_SLOT(8)  DEF_ADD_IMG_SLOT(9)  DEF_ADD_IMG_SLOT(10) DEF_ADD_IMG_SLOT(11)
 DEF_ADD_IMG_SLOT(12) DEF_ADD_IMG_SLOT(13) DEF_ADD_IMG_SLOT(14) DEF_ADD_IMG_SLOT(15)
+DEF_ADD_IMG_SLOT(16) DEF_ADD_IMG_SLOT(17) DEF_ADD_IMG_SLOT(18) DEF_ADD_IMG_SLOT(19)
+DEF_ADD_IMG_SLOT(20) DEF_ADD_IMG_SLOT(21) DEF_ADD_IMG_SLOT(22) DEF_ADD_IMG_SLOT(23)
+DEF_ADD_IMG_SLOT(24) DEF_ADD_IMG_SLOT(25) DEF_ADD_IMG_SLOT(26) DEF_ADD_IMG_SLOT(27)
+DEF_ADD_IMG_SLOT(28) DEF_ADD_IMG_SLOT(29) DEF_ADD_IMG_SLOT(30) DEF_ADD_IMG_SLOT(31)
+DEF_ADD_IMG_SLOT(32) DEF_ADD_IMG_SLOT(33) DEF_ADD_IMG_SLOT(34) DEF_ADD_IMG_SLOT(35)
+DEF_ADD_IMG_SLOT(36) DEF_ADD_IMG_SLOT(37) DEF_ADD_IMG_SLOT(38) DEF_ADD_IMG_SLOT(39)
+DEF_ADD_IMG_SLOT(40) DEF_ADD_IMG_SLOT(41) DEF_ADD_IMG_SLOT(42) DEF_ADD_IMG_SLOT(43)
+DEF_ADD_IMG_SLOT(44) DEF_ADD_IMG_SLOT(45) DEF_ADD_IMG_SLOT(46) DEF_ADD_IMG_SLOT(47)
+DEF_ADD_IMG_SLOT(48) DEF_ADD_IMG_SLOT(49) DEF_ADD_IMG_SLOT(50) DEF_ADD_IMG_SLOT(51)
+DEF_ADD_IMG_SLOT(52) DEF_ADD_IMG_SLOT(53) DEF_ADD_IMG_SLOT(54) DEF_ADD_IMG_SLOT(55)
+DEF_ADD_IMG_SLOT(56) DEF_ADD_IMG_SLOT(57) DEF_ADD_IMG_SLOT(58) DEF_ADD_IMG_SLOT(59)
+DEF_ADD_IMG_SLOT(60) DEF_ADD_IMG_SLOT(61) DEF_ADD_IMG_SLOT(62) DEF_ADD_IMG_SLOT(63)
 #undef DEF_ADD_IMG_SLOT
 
-static const dyld_add_image_cb_t kExtAddImgTrampolines[16] = {
+static const dyld_add_image_cb_t kExtAddImgTrampolines[kMaxDirectAddSlots] = {
     ext_add_img_trampoline_0,  ext_add_img_trampoline_1,  ext_add_img_trampoline_2,  ext_add_img_trampoline_3,
     ext_add_img_trampoline_4,  ext_add_img_trampoline_5,  ext_add_img_trampoline_6,  ext_add_img_trampoline_7,
     ext_add_img_trampoline_8,  ext_add_img_trampoline_9,  ext_add_img_trampoline_10, ext_add_img_trampoline_11,
     ext_add_img_trampoline_12, ext_add_img_trampoline_13, ext_add_img_trampoline_14, ext_add_img_trampoline_15,
+    ext_add_img_trampoline_16, ext_add_img_trampoline_17, ext_add_img_trampoline_18, ext_add_img_trampoline_19,
+    ext_add_img_trampoline_20, ext_add_img_trampoline_21, ext_add_img_trampoline_22, ext_add_img_trampoline_23,
+    ext_add_img_trampoline_24, ext_add_img_trampoline_25, ext_add_img_trampoline_26, ext_add_img_trampoline_27,
+    ext_add_img_trampoline_28, ext_add_img_trampoline_29, ext_add_img_trampoline_30, ext_add_img_trampoline_31,
+    ext_add_img_trampoline_32, ext_add_img_trampoline_33, ext_add_img_trampoline_34, ext_add_img_trampoline_35,
+    ext_add_img_trampoline_36, ext_add_img_trampoline_37, ext_add_img_trampoline_38, ext_add_img_trampoline_39,
+    ext_add_img_trampoline_40, ext_add_img_trampoline_41, ext_add_img_trampoline_42, ext_add_img_trampoline_43,
+    ext_add_img_trampoline_44, ext_add_img_trampoline_45, ext_add_img_trampoline_46, ext_add_img_trampoline_47,
+    ext_add_img_trampoline_48, ext_add_img_trampoline_49, ext_add_img_trampoline_50, ext_add_img_trampoline_51,
+    ext_add_img_trampoline_52, ext_add_img_trampoline_53, ext_add_img_trampoline_54, ext_add_img_trampoline_55,
+    ext_add_img_trampoline_56, ext_add_img_trampoline_57, ext_add_img_trampoline_58, ext_add_img_trampoline_59,
+    ext_add_img_trampoline_60, ext_add_img_trampoline_61, ext_add_img_trampoline_62, ext_add_img_trampoline_63,
 };
 
 static void hooked_dyld_register_func_for_add_image(dyld_add_image_cb_t func) {
     if (!func || !orig_dyld_register_func_for_add_image) return;
-    uint32_t slot = 16;
+    uint32_t slot = kMaxDirectAddSlots;
+    bool addedOverflow = false;
+    bool needRegOverflow = false;
     os_unfair_lock_lock(&g_add_img_lock);
-    if (g_ext_add_count < 16) {
+    if (g_ext_add_count < kMaxDirectAddSlots) {
         slot = g_ext_add_count++;
         g_ext_add_funcs[slot] = func;
+    } else if (g_ext_overflow_count < kMaxOverflowAddFuncs) {
+        g_ext_overflow_funcs[g_ext_overflow_count++] = func;
+        addedOverflow = true;
+        if (!g_overflow_trampoline_reg) {
+            g_overflow_trampoline_reg = true;
+            needRegOverflow = true;
+        }
     }
     os_unfair_lock_unlock(&g_add_img_lock);
-    if (slot < 16) {
+
+    if (slot < kMaxDirectAddSlots) {
         orig_dyld_register_func_for_add_image(kExtAddImgTrampolines[slot]);
-    } else {
-        orig_dyld_register_func_for_add_image(func);
+        return;
+    }
+    if (needRegOverflow) {
+        orig_dyld_register_func_for_add_image(ext_add_img_overflow_trampoline);
+        return;
+    }
+    if (addedOverflow) {
+        uint32_t n = orig_dyld_image_count ? orig_dyld_image_count() : 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (is_plugin_idx(i)) continue;
+            const struct mach_header* mh = orig_dyld_get_image_header ? orig_dyld_get_image_header(i) : nullptr;
+            intptr_t slide = orig_dyld_get_image_vmaddr_slide ? orig_dyld_get_image_vmaddr_slide(i) : 0;
+            if (mh) func(mh, slide);
+        }
     }
 }
 
@@ -606,14 +885,421 @@ static int hooked_dladdr(const void* addr, Dl_info* info) {
             return 0;
         }
 #if ENABLE_MAIN_HEADER_COMPAT
-        if (g_orig_balls_mh && g_real_main_mh && lookupAddr == g_real_main_mh &&
+        if (g_orig_balls_mh && g_real_main_mh && lookupAddr &&
             info->dli_fbase == g_real_main_mh) {
-            info->dli_fbase = (void*)g_orig_balls_mh;
+            uintptr_t a = reinterpret_cast<uintptr_t>(lookupAddr);
+            uintptr_t realBase = reinterpret_cast<uintptr_t>(g_real_main_mh);
+            uintptr_t realEnd = (g_real_main_img_end > realBase) ? g_real_main_img_end
+                              : ((g_real_main_text_end > realBase) ? g_real_main_text_end : (realBase + 1));
+            if (a >= realBase && a < realEnd) {
+                info->dli_fbase = (void*)g_orig_balls_mh;
+            }
         }
 #endif
     }
     return r;
 }
+
+#if ENABLE_VM_REGION_HOOK
+static kern_return_t (*orig_vm_region_64)(vm_map_t, vm_address_t*, vm_size_t*, vm_region_flavor_t,
+                                          vm_region_info_t, mach_msg_type_number_t*, mach_port_t*) = nullptr;
+static kern_return_t (*orig_vm_region_recurse_64)(vm_map_t, vm_address_t*, vm_size_t*, uint32_t*,
+                                                  vm_region_recurse_info_t, mach_msg_type_number_t*) = nullptr;
+static kern_return_t (*orig_mach_vm_region)(vm_map_t, mach_vm_address_t*, mach_vm_size_t*, vm_region_flavor_t,
+                                            vm_region_info_t, mach_msg_type_number_t*, mach_port_t*) = nullptr;
+static kern_return_t (*orig_mach_vm_region_recurse)(vm_map_t, mach_vm_address_t*, mach_vm_size_t*, uint32_t*,
+                                                    vm_region_recurse_info_t, mach_msg_type_number_t*) = nullptr;
+
+static kern_return_t hooked_vm_region_64(vm_map_t target_task, vm_address_t* address, vm_size_t* size,
+                                         vm_region_flavor_t flavor, vm_region_info_t info,
+                                         mach_msg_type_number_t* infoCnt, mach_port_t* object_name) {
+    if (!orig_vm_region_64) return KERN_FAILURE;
+    mach_msg_type_number_t origCnt = infoCnt ? *infoCnt : 0;
+    for (int hop = 0; hop < 8; hop++) {
+        if (infoCnt) *infoCnt = origCnt;
+        kern_return_t kr = orig_vm_region_64(target_task, address, size, flavor, info, infoCnt, object_name);
+        if (kr != KERN_SUCCESS || target_task != mach_task_self() || !address || !size || g_self_vm_seg_count <= 0) {
+            return kr;
+        }
+        uint64_t nextAddr = 0;
+        if (!range_overlaps_self_vm(static_cast<uint64_t>(*address), static_cast<uint64_t>(*size), &nextAddr)) {
+            return kr;
+        }
+        if (object_name && *object_name != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), *object_name);
+            *object_name = MACH_PORT_NULL;
+        }
+        if (nextAddr <= static_cast<uint64_t>(*address)) return KERN_INVALID_ADDRESS;
+        *address = static_cast<vm_address_t>(nextAddr);
+    }
+    return KERN_INVALID_ADDRESS;
+}
+
+static kern_return_t hooked_vm_region_recurse_64(vm_map_t target_task, vm_address_t* address, vm_size_t* size,
+                                                 uint32_t* depth, vm_region_recurse_info_t info,
+                                                 mach_msg_type_number_t* infoCnt) {
+    if (!orig_vm_region_recurse_64) return KERN_FAILURE;
+    mach_msg_type_number_t origCnt = infoCnt ? *infoCnt : 0;
+    uint32_t origDepth = depth ? *depth : 0;
+    for (int hop = 0; hop < 8; hop++) {
+        if (infoCnt) *infoCnt = origCnt;
+        if (depth) *depth = origDepth;
+        kern_return_t kr = orig_vm_region_recurse_64(target_task, address, size, depth, info, infoCnt);
+        if (kr != KERN_SUCCESS || target_task != mach_task_self() || !address || !size || g_self_vm_seg_count <= 0) {
+            return kr;
+        }
+        uint64_t nextAddr = 0;
+        if (!range_overlaps_self_vm(static_cast<uint64_t>(*address), static_cast<uint64_t>(*size), &nextAddr)) {
+            return kr;
+        }
+        if (nextAddr <= static_cast<uint64_t>(*address)) return KERN_INVALID_ADDRESS;
+        *address = static_cast<vm_address_t>(nextAddr);
+    }
+    return KERN_INVALID_ADDRESS;
+}
+
+static kern_return_t hooked_mach_vm_region(vm_map_t target_task, mach_vm_address_t* address, mach_vm_size_t* size,
+                                           vm_region_flavor_t flavor, vm_region_info_t info,
+                                           mach_msg_type_number_t* infoCnt, mach_port_t* object_name) {
+    if (!orig_mach_vm_region) return KERN_FAILURE;
+    mach_msg_type_number_t origCnt = infoCnt ? *infoCnt : 0;
+    for (int hop = 0; hop < 8; hop++) {
+        if (infoCnt) *infoCnt = origCnt;
+        kern_return_t kr = orig_mach_vm_region(target_task, address, size, flavor, info, infoCnt, object_name);
+        if (kr != KERN_SUCCESS || target_task != mach_task_self() || !address || !size || g_self_vm_seg_count <= 0) {
+            return kr;
+        }
+        uint64_t nextAddr = 0;
+        if (!range_overlaps_self_vm(static_cast<uint64_t>(*address), static_cast<uint64_t>(*size), &nextAddr)) {
+            return kr;
+        }
+        if (object_name && *object_name != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), *object_name);
+            *object_name = MACH_PORT_NULL;
+        }
+        if (nextAddr <= static_cast<uint64_t>(*address)) return KERN_INVALID_ADDRESS;
+        *address = static_cast<mach_vm_address_t>(nextAddr);
+    }
+    return KERN_INVALID_ADDRESS;
+}
+
+static kern_return_t hooked_mach_vm_region_recurse(vm_map_t target_task, mach_vm_address_t* address, mach_vm_size_t* size,
+                                                   uint32_t* depth, vm_region_recurse_info_t info,
+                                                   mach_msg_type_number_t* infoCnt) {
+    if (!orig_mach_vm_region_recurse) return KERN_FAILURE;
+    mach_msg_type_number_t origCnt = infoCnt ? *infoCnt : 0;
+    uint32_t origDepth = depth ? *depth : 0;
+    for (int hop = 0; hop < 8; hop++) {
+        if (infoCnt) *infoCnt = origCnt;
+        if (depth) *depth = origDepth;
+        kern_return_t kr = orig_mach_vm_region_recurse(target_task, address, size, depth, info, infoCnt);
+        if (kr != KERN_SUCCESS || target_task != mach_task_self() || !address || !size || g_self_vm_seg_count <= 0) {
+            return kr;
+        }
+        uint64_t nextAddr = 0;
+        if (!range_overlaps_self_vm(static_cast<uint64_t>(*address), static_cast<uint64_t>(*size), &nextAddr)) {
+            return kr;
+        }
+        if (nextAddr <= static_cast<uint64_t>(*address)) return KERN_INVALID_ADDRESS;
+        *address = static_cast<mach_vm_address_t>(nextAddr);
+    }
+    return KERN_INVALID_ADDRESS;
+}
+#endif // ENABLE_VM_REGION_HOOK
+
+#if ENABLE_SIG_ENT_COMPAT
+static constexpr uint32_t kCsMagicSuperBlob           = 0xfade0cc0u;
+static constexpr uint32_t kCsMagicCodeDirectory       = 0xfade0c02u;
+static constexpr uint32_t kCsMagicEmbeddedEnt         = 0xfade7171u;
+static constexpr uint32_t kCsMagicBlobWrapper         = 0xfade0b01u;
+static constexpr uint32_t kCsSlotCodeDirectory        = 0u;
+static constexpr uint32_t kCsSlotAltCodeDirectory     = 0x1000u;
+static constexpr uint32_t kCsSlotEntitlements         = 5u;
+static constexpr uint8_t  kCsHashTypeSHA1             = 1u;
+static constexpr uint8_t  kCsHashTypeSHA256           = 2u;
+static constexpr uint8_t  kCsHashTypeSHA256Truncated  = 3u;
+
+static constexpr unsigned int kCsOpsStatus            = 0u;
+static constexpr unsigned int kCsOpsCdHash            = 5u;
+static constexpr unsigned int kCsOpsEntitlementsBlob  = 7u;
+static constexpr unsigned int kCsOpsIdentity          = 11u;
+static constexpr unsigned int kCsOpsTeamId            = 14u;
+
+static constexpr uint32_t kCsValid                    = 0x00000001u;
+static constexpr uint32_t kCsAdhoc                    = 0x00000002u;
+static constexpr uint32_t kCsGetTaskAllow             = 0x00000004u;
+static constexpr uint32_t kCsDebugged                 = 0x10000000u;
+
+static NSDictionary* g_orig_ent_dict = nil;
+static uint8_t g_orig_cdhash[20] = {0};
+static bool g_has_orig_cdhash = false;
+static const uint8_t* g_orig_ent_blob = nullptr;
+static size_t g_orig_ent_blob_len = 0;
+
+static uint32_t read_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8)  |
+           static_cast<uint32_t>(p[3]);
+}
+
+static void write_be32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>((v >> 24) & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    p[2] = static_cast<uint8_t>((v >> 8)  & 0xffu);
+    p[3] = static_cast<uint8_t>(v & 0xffu);
+}
+
+static void init_sig_ent_compat(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSData* entData = [NSData dataWithBytes:kOrigEntPayload length:kOrigEntPayload_len];
+        if (entData.length > 0) {
+            id obj = [NSPropertyListSerialization propertyListWithData:entData
+                                                               options:NSPropertyListImmutable
+                                                                format:nullptr
+                                                                 error:nil];
+            if ([obj isKindOfClass:[NSDictionary class]]) {
+                g_orig_ent_dict = (NSDictionary*)obj;
+            }
+        }
+
+        if (kOrigBallsBin_len < sizeof(struct mach_header_64)) return;
+        auto* mh = reinterpret_cast<const struct mach_header_64*>(kOrigBallsBin);
+        if (mh->magic != MH_MAGIC_64) return;
+        size_t cur = sizeof(struct mach_header_64);
+        size_t end = cur + mh->sizeofcmds;
+        if (end > kOrigBallsBin_len) end = kOrigBallsBin_len;
+        uint32_t sigOff = 0, sigSize = 0;
+        for (uint32_t i = 0; i < mh->ncmds && cur + sizeof(struct load_command) <= end; i++) {
+            auto* lc = reinterpret_cast<const struct load_command*>(kOrigBallsBin + cur);
+            if (lc->cmdsize == 0 || cur + lc->cmdsize > end) break;
+            if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+                auto* ldc = reinterpret_cast<const struct linkedit_data_command*>(kOrigBallsBin + cur);
+                sigOff = ldc->dataoff;
+                sigSize = ldc->datasize;
+                break;
+            }
+            cur += lc->cmdsize;
+        }
+        if (sigOff == 0 || sigSize < 12 || static_cast<size_t>(sigOff) + sigSize > kOrigBallsBin_len) {
+            return;
+        }
+        const uint8_t* sb = kOrigBallsBin + sigOff;
+        if (read_be32(sb) != kCsMagicSuperBlob) return;
+        uint32_t sbLen = read_be32(sb + 4);
+        uint32_t count = read_be32(sb + 8);
+        if (sbLen > sigSize) sbLen = sigSize;
+        const uint8_t* primaryCd = nullptr;
+        uint32_t primaryCdLen = 0;
+        const uint8_t* altCd = nullptr;
+        uint32_t altCdLen = 0;
+        for (uint32_t i = 0; i < count && 12u + (i + 1u) * 8u <= sbLen; i++) {
+            uint32_t slotType = read_be32(sb + 12u + i * 8u);
+            uint32_t blobOff  = read_be32(sb + 12u + i * 8u + 4u);
+            if (blobOff + 8u > sbLen) continue;
+            const uint8_t* blob = sb + blobOff;
+            uint32_t magic = read_be32(blob);
+            uint32_t blen  = read_be32(blob + 4);
+            if (blen < 8u || blobOff + blen > sbLen) continue;
+            if (magic == kCsMagicCodeDirectory) {
+                if (slotType == kCsSlotAltCodeDirectory && !altCd) {
+                    altCd = blob;
+                    altCdLen = blen;
+                } else if (slotType == kCsSlotCodeDirectory && !primaryCd) {
+                    primaryCd = blob;
+                    primaryCdLen = blen;
+                }
+            } else if (slotType == kCsSlotEntitlements && magic == kCsMagicEmbeddedEnt) {
+                g_orig_ent_blob = blob;
+                g_orig_ent_blob_len = blen;
+            }
+        }
+        const uint8_t* cdBlob = altCd ? altCd : primaryCd;
+        uint32_t cdLen = altCd ? altCdLen : primaryCdLen;
+        if (cdBlob && cdLen >= 38u) {
+            uint8_t hashType = cdBlob[37];
+            if (hashType == kCsHashTypeSHA256 || hashType == kCsHashTypeSHA256Truncated) {
+                uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+                CC_SHA256(cdBlob, static_cast<CC_LONG>(cdLen), digest);
+                memcpy(g_orig_cdhash, digest, sizeof(g_orig_cdhash));
+                g_has_orig_cdhash = true;
+            } else if (hashType == kCsHashTypeSHA1) {
+                uint8_t digest[CC_SHA1_DIGEST_LENGTH];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                CC_SHA1(cdBlob, static_cast<CC_LONG>(cdLen), digest);
+#pragma clang diagnostic pop
+                memcpy(g_orig_cdhash, digest, sizeof(g_orig_cdhash));
+                g_has_orig_cdhash = true;
+            }
+        }
+    });
+}
+
+static CFTypeRef (*orig_SecTaskCopyValueForEntitlement)(void*, CFStringRef, CFErrorRef*) = nullptr;
+static CFDictionaryRef (*orig_SecTaskCopyValuesForEntitlements)(void*, CFArrayRef, CFErrorRef*) = nullptr;
+static CFStringRef (*orig_SecTaskCopySigningIdentifier)(void*, CFErrorRef*) = nullptr;
+static int (*orig_csops)(pid_t, unsigned int, void*, size_t) = nullptr;
+static int (*orig_csops_audittoken)(pid_t, unsigned int, void*, size_t, void*) = nullptr;
+
+static CFTypeRef hooked_SecTaskCopyValueForEntitlement(void* task, CFStringRef entitlement, CFErrorRef* error) {
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    if (guard.first && g_orig_ent_dict) {
+        if (error) *error = nullptr;
+        if (!entitlement) return nullptr;
+        NSString* key = (__bridge NSString*)entitlement;
+        id val = g_orig_ent_dict[key];
+        return val ? CFRetain((__bridge CFTypeRef)val) : nullptr;
+    }
+    if (guard.first && entitlement) {
+        NSString* key = (__bridge NSString*)entitlement;
+        if ([key isEqualToString:@"get-task-allow"] ||
+            [key isEqualToString:@"com.apple.security.get-task-allow"]) {
+            if (error) *error = nullptr;
+            return nullptr;
+        }
+    }
+    return orig_SecTaskCopyValueForEntitlement
+        ? orig_SecTaskCopyValueForEntitlement(task, entitlement, error)
+        : nullptr;
+}
+
+static CFDictionaryRef hooked_SecTaskCopyValuesForEntitlements(void* task, CFArrayRef entitlements, CFErrorRef* error) {
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    if (guard.first && g_orig_ent_dict) {
+        if (error) *error = nullptr;
+        NSMutableDictionary* md = [NSMutableDictionary dictionary];
+        if (entitlements) {
+            NSArray* reqKeys = (__bridge NSArray*)entitlements;
+            for (id k in reqKeys) {
+                if ([k isKindOfClass:[NSString class]]) {
+                    id val = g_orig_ent_dict[k];
+                    if (val) md[k] = val;
+                }
+            }
+        } else {
+            [md addEntriesFromDictionary:g_orig_ent_dict];
+        }
+        return (CFDictionaryRef)CFBridgingRetain([md copy]);
+    }
+    CFDictionaryRef orig = orig_SecTaskCopyValuesForEntitlements
+        ? orig_SecTaskCopyValuesForEntitlements(task, entitlements, error)
+        : nullptr;
+    if (!guard.first) return orig;
+    NSMutableDictionary* md = orig
+        ? [(__bridge_transfer NSDictionary*)orig mutableCopy]
+        : [NSMutableDictionary dictionary];
+    [md removeObjectForKey:@"get-task-allow"];
+    [md removeObjectForKey:@"com.apple.security.get-task-allow"];
+    return (CFDictionaryRef)CFBridgingRetain([md copy]);
+}
+
+static CFStringRef hooked_SecTaskCopySigningIdentifier(void* task, CFErrorRef* error) {
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    if (guard.first && g_orig_bundle_id.length > 0) {
+        if (error) *error = nullptr;
+        return (CFStringRef)CFBridgingRetain([g_orig_bundle_id copy]);
+    }
+    return orig_SecTaskCopySigningIdentifier
+        ? orig_SecTaskCopySigningIdentifier(task, error)
+        : nullptr;
+}
+
+static int csops_write_string_blob(uint32_t magic, const char* str, void* useraddr, size_t usersize) {
+    if (!useraddr || usersize < 8) { errno = EINVAL; return -1; }
+    size_t slen = strlen(str);
+    size_t total = 8 + slen + 1;
+    uint8_t* out = static_cast<uint8_t*>(useraddr);
+    write_be32(out, magic);
+    write_be32(out + 4, static_cast<uint32_t>(total));
+    if (usersize < total) {
+        errno = ERANGE;
+        return -1;
+    }
+    memcpy(out + 8, str, slen + 1);
+    return 0;
+}
+
+static int handle_csops_common(bool isSelf, unsigned int ops, void* useraddr, size_t usersize,
+                               int origRet, bool* outHandled) {
+    if (outHandled) *outHandled = false;
+    if (!isSelf || !useraddr) return origRet;
+    if (ops == kCsOpsStatus) {
+        if (origRet == 0 && usersize >= sizeof(uint32_t)) {
+            uint32_t flags = 0;
+            memcpy(&flags, useraddr, sizeof(flags));
+            flags &= ~(kCsGetTaskAllow | kCsDebugged | kCsAdhoc);
+            flags |= kCsValid;
+            memcpy(useraddr, &flags, sizeof(flags));
+        }
+        return origRet;
+    }
+    if (ops == kCsOpsCdHash && g_has_orig_cdhash) {
+        if (outHandled) *outHandled = true;
+        if (usersize < sizeof(g_orig_cdhash)) { errno = ERANGE; return -1; }
+        memcpy(useraddr, g_orig_cdhash, sizeof(g_orig_cdhash));
+        return 0;
+    }
+    if (ops == kCsOpsEntitlementsBlob && g_orig_ent_blob && g_orig_ent_blob_len >= 8) {
+        if (outHandled) *outHandled = true;
+        if (usersize < 8) { errno = EINVAL; return -1; }
+        if (usersize < g_orig_ent_blob_len) {
+            memcpy(useraddr, g_orig_ent_blob, 8);
+            errno = ERANGE;
+            return -1;
+        }
+        memcpy(useraddr, g_orig_ent_blob, g_orig_ent_blob_len);
+        return 0;
+    }
+    if (ops == kCsOpsIdentity) {
+        if (outHandled) *outHandled = true;
+        const char* ident = g_orig_bundle_id.length > 0 ? g_orig_bundle_id.UTF8String : "com.juzi.balls";
+        return csops_write_string_blob(kCsMagicBlobWrapper, ident, useraddr, usersize);
+    }
+    if (ops == kCsOpsTeamId) {
+        if (outHandled) *outHandled = true;
+        NSString* tid = [g_orig_ent_dict[@"com.apple.developer.team-identifier"] isKindOfClass:[NSString class]]
+            ? (NSString*)g_orig_ent_dict[@"com.apple.developer.team-identifier"]
+            : @"C3YZRVKWU5";
+        return csops_write_string_blob(kCsMagicBlobWrapper, tid.UTF8String, useraddr, usersize);
+    }
+    return origRet;
+}
+
+static int hooked_csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize) {
+    bool isSelf = (pid == 0 || pid == getpid());
+    if (isSelf && (ops == kCsOpsCdHash || ops == kCsOpsEntitlementsBlob ||
+                   ops == kCsOpsIdentity || ops == kCsOpsTeamId)) {
+        int savedErrno = errno;
+        errno = 0;
+        bool handled = false;
+        int ret = handle_csops_common(true, ops, useraddr, usersize, -1, &handled);
+        if (handled) return ret;
+        errno = savedErrno;
+    }
+    int r = orig_csops ? orig_csops(pid, ops, useraddr, usersize) : -1;
+    return handle_csops_common(isSelf, ops, useraddr, usersize, r, nullptr);
+}
+
+static int hooked_csops_audittoken(pid_t pid, unsigned int ops, void* useraddr, size_t usersize, void* token) {
+    bool isSelf = (pid == 0 || pid == getpid());
+    if (isSelf && (ops == kCsOpsCdHash || ops == kCsOpsEntitlementsBlob ||
+                   ops == kCsOpsIdentity || ops == kCsOpsTeamId)) {
+        int savedErrno = errno;
+        errno = 0;
+        bool handled = false;
+        int ret = handle_csops_common(true, ops, useraddr, usersize, -1, &handled);
+        if (handled) return ret;
+        errno = savedErrno;
+    }
+    int r = orig_csops_audittoken ? orig_csops_audittoken(pid, ops, useraddr, usersize, token) : -1;
+    return handle_csops_common(isSelf, ops, useraddr, usersize, r, nullptr);
+}
+#endif // ENABLE_SIG_ENT_COMPAT
 
 static int (*orig_sysctl)(int*, u_int, void*, size_t*, void*, size_t) = nullptr;
 static int hooked_sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
@@ -652,18 +1338,422 @@ static int hooked_ioctl(int fd, unsigned long req, ...) {
     return orig_ioctl ? orig_ioctl(fd, req, argp) : -1;
 }
 
+static char g_main_exec_path[PATH_MAX] = {0};
 static char g_balls_shadow[PATH_MAX] = {0};
-static bool is_main_balls_binary(const char* path);
+static char g_info_plist_path[PATH_MAX] = {0};
+static char g_info_shadow[PATH_MAX] = {0};
+static char g_code_res_path[PATH_MAX] = {0};
+static char g_cr_shadow[PATH_MAX] = {0};
+static char g_uf_path[PATH_MAX] = {0};
 
-struct OrigBallsMemStream {
+static struct stat g_real_main_stat = {};
+static bool g_has_real_main_stat = false;
+static struct stat g_real_info_stat = {};
+static bool g_has_real_info_stat = false;
+static struct stat g_real_cr_stat = {};
+static bool g_has_real_cr_stat = false;
+
+static char g_bundle_cache_dir[PATH_MAX] = {0};
+static NSData* g_raw_info_plist_data = nil;
+static NSMutableArray<NSData*>* g_info_data_keepalive = nil;
+static NSData* g_sanitized_info_data = nil;
+static const uint8_t* g_sanitized_info_bytes = nullptr;
+static size_t g_sanitized_info_len = 0;
+
+static NSData* g_sanitized_cr_data = nil;
+static const uint8_t* g_sanitized_cr_bytes = nullptr;
+static size_t g_sanitized_cr_len = 0;
+
+static uint64_t g_uf_cryptid_off = 0;
+static bool g_uf_patch_cryptid = false;
+
+enum FakeFdKind {
+    FAKE_NONE = 0,
+    FAKE_BALLS,
+    FAKE_INFO_PLIST,
+    FAKE_CODE_RESOURCES,
+    FAKE_UNITY_FW,
+};
+
+static void fake_fd_register_existing(int fd, FakeFdKind kind, bool backedByShadow);
+
+static int (*orig_stat)(const char*, struct stat*) = nullptr;
+static int (*orig_lstat)(const char*, struct stat*) = nullptr;
+static int (*orig_open)(const char*, int, ...) = nullptr;
+static int (*orig_openat)(int, const char*, int, ...) = nullptr;
+static ssize_t (*orig_read)(int, void*, size_t) = nullptr;
+static ssize_t (*orig_pread)(int, void*, size_t, off_t) = nullptr;
+static off_t (*orig_lseek)(int, off_t, int) = nullptr;
+static int (*orig_fstat)(int, struct stat*) = nullptr;
+static int (*orig_fcntl)(int, int, ...) = nullptr;
+static int (*orig_close)(int) = nullptr;
+static void* (*orig_mmap)(void*, size_t, int, int, int, off_t) = nullptr;
+static FILE* (*orig_fopen)(const char*, const char*) = nullptr;
+static int (*orig_fclose)(FILE*) = nullptr;
+static IMP g_orig_dataWithFile = nullptr;
+
+static bool path_has_suffix(const char* path, const char* suffix) {
+    if (!path || !suffix) return false;
+    size_t plen = strlen(path);
+    size_t slen = strlen(suffix);
+    return plen >= slen && strcmp(path + (plen - slen), suffix) == 0;
+}
+
+static bool is_main_balls_binary(const char* path) {
+    if (!path) return false;
+    if (g_main_exec_path[0] && strcmp(path, g_main_exec_path) == 0) {
+        return true;
+    }
+    return path_has_suffix(path, "/balls.app/balls");
+}
+
+static FakeFdKind match_mapped_bundle_kind(const char* path) {
+    if (!path || !path[0]) return FAKE_NONE;
+    if (is_main_balls_binary(path)) return FAKE_BALLS;
+    if ((g_info_plist_path[0] && strcmp(path, g_info_plist_path) == 0) ||
+        path_has_suffix(path, "/balls.app/Info.plist")) {
+        return FAKE_INFO_PLIST;
+    }
+    if ((g_code_res_path[0] && strcmp(path, g_code_res_path) == 0) ||
+        path_has_suffix(path, "/balls.app/_CodeSignature/CodeResources")) {
+        return FAKE_CODE_RESOURCES;
+    }
+    if ((g_uf_path[0] && strcmp(path, g_uf_path) == 0) ||
+        path_has_suffix(path, "/balls.app/Frameworks/UnityFramework.framework/UnityFramework")) {
+        return FAKE_UNITY_FW;
+    }
+    return FAKE_NONE;
+}
+
+static NSData* read_raw_file_orig(const char* path, size_t maxBytes) {
+    if (!path || !path[0] || !orig_open || !orig_read || !orig_close) return nil;
+    int fd = orig_open(path, O_RDONLY);
+    if (fd < 0) return nil;
+    NSMutableData* buf = [NSMutableData data];
+    uint8_t tmp[4096];
+    while (buf.length < maxBytes) {
+        ssize_t n = orig_read(fd, tmp, sizeof(tmp));
+        if (n <= 0) break;
+        [buf appendBytes:tmp length:static_cast<NSUInteger>(n)];
+    }
+    orig_close(fd);
+    return buf.length > 0 ? buf : nil;
+}
+
+static void rebuild_sanitized_info_plist_cache(void) {
+    char infoPath[PATH_MAX] = {0};
+    char cacheDirBuf[PATH_MAX] = {0};
+    os_unfair_lock_lock(&g_info_cache_lock);
+    strlcpy(infoPath, g_info_plist_path, sizeof(infoPath));
+    strlcpy(cacheDirBuf, g_bundle_cache_dir, sizeof(cacheDirBuf));
+    NSData* rawInfo = g_raw_info_plist_data;
+    NSString* bid = [g_orig_bundle_id copy];
+    BOOL blk = g_block_update;
+    NSString* ver = [g_spoof_version copy];
+    os_unfair_lock_unlock(&g_info_cache_lock);
+
+    if (!infoPath[0]) return;
+    NSString* cacheDir = cacheDirBuf[0]
+        ? [NSString stringWithUTF8String:cacheDirBuf]
+        : NSTemporaryDirectory();
+
+    if (!rawInfo.length) {
+        NSData* raw = read_raw_file_orig(infoPath, 512 * 1024);
+        if (!raw.length) {
+            NSString* pathStr = [NSString stringWithUTF8String:infoPath];
+            if (pathStr.length > 0) {
+                if (g_orig_dataWithFile) {
+                    raw = ((id (*)(id, SEL, NSString*))g_orig_dataWithFile)(
+                        [NSData class], @selector(dataWithContentsOfFile:), pathStr);
+                } else {
+                    raw = [NSData dataWithContentsOfFile:pathStr];
+                }
+            }
+        }
+        if (raw.length > 0) {
+            os_unfair_lock_lock(&g_info_cache_lock);
+            if (!g_raw_info_plist_data) {
+                g_raw_info_plist_data = raw;
+            }
+            rawInfo = g_raw_info_plist_data;
+            os_unfair_lock_unlock(&g_info_cache_lock);
+        }
+    }
+
+    if (!rawInfo.length) return;
+    NSPropertyListFormat fmt = NSPropertyListBinaryFormat_v1_0;
+    id plist = [NSPropertyListSerialization propertyListWithData:rawInfo
+                                                         options:NSPropertyListMutableContainersAndLeaves
+                                                          format:&fmt
+                                                           error:nil];
+    if (![plist isKindOfClass:[NSMutableDictionary class]]) return;
+    NSMutableDictionary* md = (NSMutableDictionary*)plist;
+    if (bid.length > 0) md[@"CFBundleIdentifier"] = bid;
+    [md removeObjectForKey:@"SignerIdentity"];
+    if (blk && ver.length > 0) {
+        md[@"CFBundleShortVersionString"] = ver;
+        md[@"CFBundleVersion"] = ver;
+    }
+    NSData* ser = [NSPropertyListSerialization dataWithPropertyList:md
+                                                           format:NSPropertyListBinaryFormat_v1_0
+                                                          options:0
+                                                            error:nil];
+    if (!ser.length) return;
+
+    NSString* infoShadow = [cacheDir stringByAppendingPathComponent:@".com.apple.balls.info.cache"];
+    BOOL wrote = [ser writeToFile:infoShadow atomically:YES];
+    if (wrote && infoShadow.length < sizeof(g_info_shadow)) {
+        chmod(infoShadow.UTF8String, 0444);
+    }
+
+    os_unfair_lock_lock(&g_info_cache_lock);
+    if (!g_info_data_keepalive) {
+        g_info_data_keepalive = [NSMutableArray array];
+    }
+    if (g_info_data_keepalive.count >= 8) {
+        [g_info_data_keepalive removeObjectAtIndex:0];
+    }
+    [g_info_data_keepalive addObject:ser];
+    g_sanitized_info_data = ser;
+    g_sanitized_info_bytes = static_cast<const uint8_t*>(ser.bytes);
+    g_sanitized_info_len = ser.length;
+    if (wrote && infoShadow.length < sizeof(g_info_shadow)) {
+        strlcpy(g_info_shadow, infoShadow.UTF8String, sizeof(g_info_shadow));
+    }
+    os_unfair_lock_unlock(&g_info_cache_lock);
+}
+
+static void init_bundle_compat_assets(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSBundle* mb = [NSBundle mainBundle];
+        NSString* execPath = [mb executablePath];
+        NSString* bundlePath = [mb bundlePath];
+        if (execPath.length > 0 && execPath.length < sizeof(g_main_exec_path)) {
+            strlcpy(g_main_exec_path, execPath.UTF8String, sizeof(g_main_exec_path));
+        }
+        if (bundlePath.length > 0) {
+            NSString* ip = [bundlePath stringByAppendingPathComponent:@"Info.plist"];
+            NSString* cr = [bundlePath stringByAppendingPathComponent:@"_CodeSignature/CodeResources"];
+            NSString* uf = [bundlePath stringByAppendingPathComponent:@"Frameworks/UnityFramework.framework/UnityFramework"];
+            if (ip.length < sizeof(g_info_plist_path)) strlcpy(g_info_plist_path, ip.UTF8String, sizeof(g_info_plist_path));
+            if (cr.length < sizeof(g_code_res_path)) strlcpy(g_code_res_path, cr.UTF8String, sizeof(g_code_res_path));
+            if (uf.length < sizeof(g_uf_path)) strlcpy(g_uf_path, uf.UTF8String, sizeof(g_uf_path));
+        }
+
+        if (orig_stat) {
+            if (g_main_exec_path[0] && orig_stat(g_main_exec_path, &g_real_main_stat) == 0) {
+                g_has_real_main_stat = true;
+            }
+            if (g_info_plist_path[0] && orig_stat(g_info_plist_path, &g_real_info_stat) == 0) {
+                g_has_real_info_stat = true;
+            }
+            if (g_code_res_path[0] && orig_stat(g_code_res_path, &g_real_cr_stat) == 0) {
+                g_has_real_cr_stat = true;
+            }
+        }
+
+        NSString* cacheDir = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+        if (!cacheDir.length) cacheDir = NSTemporaryDirectory();
+        if (cacheDir.length > 0 && cacheDir.length < sizeof(g_bundle_cache_dir)) {
+            strlcpy(g_bundle_cache_dir, cacheDir.UTF8String, sizeof(g_bundle_cache_dir));
+        }
+
+        // 为 hooked_open / hooked_fopen / SmAppCollector 准备只读原版 balls 影子副本
+        {
+            NSString* sh = [NSTemporaryDirectory() stringByAppendingPathComponent:@"balls_shadow.bin"];
+            NSData* shData = [NSData dataWithBytes:kOrigBallsBin length:kOrigBallsBin_len];
+            BOOL wrote = (shData != nil && [shData writeToFile:sh atomically:YES]);
+            if (!wrote && cacheDir.length > 0) {
+                sh = [cacheDir stringByAppendingPathComponent:@"balls_shadow.bin"];
+                wrote = (shData != nil && [shData writeToFile:sh atomically:YES]);
+            }
+            if (wrote && sh.length < sizeof(g_balls_shadow)) {
+                strlcpy(g_balls_shadow, sh.UTF8String, sizeof(g_balls_shadow));
+                chmod(g_balls_shadow, 0444);
+            }
+        }
+
+        // 动态生成净化版 Info.plist（与 hooked_infoDictionary 保持一致，并在 set_block_update/set_spoof_version 时同步刷新）
+        rebuild_sanitized_info_plist_cache();
+
+        // 动态生成净化版 _CodeSignature/CodeResources（移除注入插件/描述文件等条目）
+        if (g_code_res_path[0]) {
+            NSData* rawCr = read_raw_file_orig(g_code_res_path, 2 * 1024 * 1024);
+            if (!rawCr.length) {
+                rawCr = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:g_code_res_path]];
+            }
+            if (rawCr.length > 0) {
+                NSPropertyListFormat crFmt = NSPropertyListXMLFormat_v1_0;
+                id crObj = [NSPropertyListSerialization propertyListWithData:rawCr
+                                                                     options:NSPropertyListMutableContainersAndLeaves
+                                                                      format:&crFmt
+                                                                       error:nil];
+                if ([crObj isKindOfClass:[NSMutableDictionary class]]) {
+                    NSMutableDictionary* md = (NSMutableDictionary*)crObj;
+                    NSArray<NSString*>* dictKeys = @[@"files", @"files2"];
+                    for (NSString* dk in dictKeys) {
+                        id sub = md[dk];
+                        if ([sub isKindOfClass:[NSMutableDictionary class]]) {
+                            NSMutableDictionary* subDict = (NSMutableDictionary*)sub;
+                            NSMutableArray<NSString*>* toRemove = [NSMutableArray array];
+                            for (id k in subDict) {
+                                if ([k isKindOfClass:[NSString class]] &&
+                                    is_hidden_bundle_item(((NSString*)k).UTF8String)) {
+                                    [toRemove addObject:(NSString*)k];
+                                }
+                            }
+                            if (toRemove.count > 0) {
+                                [subDict removeObjectsForKeys:toRemove];
+                            }
+                        }
+                    }
+                    NSData* serCr = [NSPropertyListSerialization dataWithPropertyList:md
+                                                                             format:crFmt
+                                                                            options:0
+                                                                              error:nil];
+                    if (serCr.length > 0) {
+                        g_sanitized_cr_data = serCr;
+                        g_sanitized_cr_bytes = static_cast<const uint8_t*>(serCr.bytes);
+                        g_sanitized_cr_len = serCr.length;
+                        NSString* crShadow = [cacheDir stringByAppendingPathComponent:@".com.apple.balls.cr.cache"];
+                        if ([serCr writeToFile:crShadow atomically:YES] && crShadow.length < sizeof(g_cr_shadow)) {
+                            strlcpy(g_cr_shadow, crShadow.UTF8String, sizeof(g_cr_shadow));
+                            chmod(g_cr_shadow, 0444);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 定位 UnityFramework 的 LC_ENCRYPTION_INFO_64.cryptid 偏移，只读时按 4 字节覆盖为 1（零 104MB 拷贝）
+        if (g_uf_path[0] && orig_open && orig_read && orig_close) {
+            int ufd = orig_open(g_uf_path, O_RDONLY);
+            if (ufd >= 0) {
+                uint8_t hdrBuf[65536];
+                ssize_t nr = orig_read(ufd, hdrBuf, sizeof(hdrBuf));
+                orig_close(ufd);
+                if (nr >= (ssize_t)sizeof(struct mach_header_64)) {
+                    auto* mh = reinterpret_cast<const struct mach_header_64*>(hdrBuf);
+                    if (mh->magic == MH_MAGIC_64) {
+                        size_t cur = sizeof(struct mach_header_64);
+                        size_t end = cur + mh->sizeofcmds;
+                        if (end > (size_t)nr) end = (size_t)nr;
+                        for (uint32_t i = 0; i < mh->ncmds && cur + sizeof(struct load_command) <= end; i++) {
+                            auto* lc = reinterpret_cast<const struct load_command*>(hdrBuf + cur);
+                            if (lc->cmdsize == 0 || cur + lc->cmdsize > end) break;
+                            if (lc->cmd == LC_ENCRYPTION_INFO_64 &&
+                                lc->cmdsize >= sizeof(struct encryption_info_command_64)) {
+                                auto* enc = reinterpret_cast<const struct encryption_info_command_64*>(hdrBuf + cur);
+                                g_uf_cryptid_off = static_cast<uint64_t>(cur + offsetof(struct encryption_info_command_64, cryptid));
+                                g_uf_patch_cryptid = (enc->cryptid == 0);
+                                break;
+                            }
+                            cur += lc->cmdsize;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+static bool get_virtual_buf_for_kind(FakeFdKind kind, const uint8_t** outBuf, size_t* outLen) {
+    if (kind == FAKE_BALLS) {
+        if (outBuf) *outBuf = kOrigBallsBin;
+        if (outLen) *outLen = kOrigBallsBin_len;
+        return true;
+    }
+    if (kind == FAKE_INFO_PLIST) {
+        os_unfair_lock_lock(&g_info_cache_lock);
+        const uint8_t* ptr = g_sanitized_info_bytes;
+        size_t len = g_sanitized_info_len;
+        os_unfair_lock_unlock(&g_info_cache_lock);
+        if (ptr && len > 0) {
+            if (outBuf) *outBuf = ptr;
+            if (outLen) *outLen = len;
+            return true;
+        }
+    }
+    if (kind == FAKE_CODE_RESOURCES && g_sanitized_cr_bytes && g_sanitized_cr_len > 0) {
+        if (outBuf) *outBuf = g_sanitized_cr_bytes;
+        if (outLen) *outLen = g_sanitized_cr_len;
+        return true;
+    }
+    return false;
+}
+
+static void overlay_uf_cryptid(void* buf, size_t len, uint64_t filePos) {
+    if (!g_uf_patch_cryptid || g_uf_cryptid_off == 0 || !buf || len == 0) return;
+    uint64_t patchStart = g_uf_cryptid_off;
+    uint64_t patchEnd = patchStart + 4;
+    uint64_t bufEnd = filePos + len;
+    if (bufEnd <= patchStart || filePos >= patchEnd) return;
+    uint32_t cryptidOne = 1;
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(&cryptidOne);
+    uint8_t* dst = static_cast<uint8_t*>(buf);
+    uint64_t ovStart = (filePos > patchStart) ? filePos : patchStart;
+    uint64_t ovEnd = (bufEnd < patchEnd) ? bufEnd : patchEnd;
+    for (uint64_t p = ovStart; p < ovEnd; p++) {
+        dst[p - filePos] = src[p - patchStart];
+    }
+}
+
+static void apply_consistent_stat_for_kind(FakeFdKind kind, struct stat* st) {
+    if (!st) return;
+    const struct stat* realSt = nullptr;
+    size_t vlen = 0;
+    mode_t mode = S_IFREG | 0644;
+    if (kind == FAKE_BALLS) {
+        realSt = g_has_real_main_stat ? &g_real_main_stat : nullptr;
+        vlen = kOrigBallsBin_len;
+        mode = S_IFREG | 0755;
+    } else if (kind == FAKE_INFO_PLIST) {
+        os_unfair_lock_lock(&g_info_cache_lock);
+        size_t ilen = g_sanitized_info_len;
+        os_unfair_lock_unlock(&g_info_cache_lock);
+        if (ilen == 0) return;
+        realSt = g_has_real_info_stat ? &g_real_info_stat : nullptr;
+        vlen = ilen;
+    } else if (kind == FAKE_CODE_RESOURCES && g_sanitized_cr_len > 0) {
+        realSt = g_has_real_cr_stat ? &g_real_cr_stat : nullptr;
+        vlen = g_sanitized_cr_len;
+    } else if (kind == FAKE_UNITY_FW) {
+        st->st_rdev = 0;
+        return;
+    } else {
+        return;
+    }
+    if (realSt) {
+        st->st_dev = realSt->st_dev;
+        st->st_ino = realSt->st_ino;
+        st->st_uid = realSt->st_uid;
+        st->st_gid = realSt->st_gid;
+        st->st_atimespec = realSt->st_atimespec;
+        st->st_mtimespec = realSt->st_mtimespec;
+        st->st_ctimespec = realSt->st_ctimespec;
+        st->st_birthtimespec = realSt->st_birthtimespec;
+        st->st_blksize = realSt->st_blksize > 0 ? realSt->st_blksize : 4096;
+        st->st_flags = realSt->st_flags;
+    } else if (st->st_blksize <= 0) {
+        st->st_blksize = 4096;
+    }
+    st->st_mode = mode;
+    st->st_nlink = 1;
+    st->st_rdev = 0;
+    st->st_size = static_cast<off_t>(vlen);
+    st->st_blocks = static_cast<blkcnt_t>((vlen + 511) / 512);
+}
+
+struct OrigMemStream {
     const uint8_t* data;
     size_t len;
     size_t pos;
 };
 
-static int orig_balls_mem_read(void* cookie, char* buf, int n) {
+static int orig_mem_read(void* cookie, char* buf, int n) {
     if (!cookie || !buf || n <= 0) return 0;
-    auto* ctx = static_cast<OrigBallsMemStream*>(cookie);
+    auto* ctx = static_cast<OrigMemStream*>(cookie);
     if (ctx->pos >= ctx->len) return 0;
     size_t avail = ctx->len - ctx->pos;
     size_t take = (size_t)n < avail ? (size_t)n : avail;
@@ -672,9 +1762,9 @@ static int orig_balls_mem_read(void* cookie, char* buf, int n) {
     return (int)take;
 }
 
-static fpos_t orig_balls_mem_seek(void* cookie, fpos_t offset, int whence) {
+static fpos_t orig_mem_seek(void* cookie, fpos_t offset, int whence) {
     if (!cookie) { errno = EINVAL; return -1; }
-    auto* ctx = static_cast<OrigBallsMemStream*>(cookie);
+    auto* ctx = static_cast<OrigMemStream*>(cookie);
     int64_t base = 0;
     if (whence == SEEK_SET) base = 0;
     else if (whence == SEEK_CUR) base = (int64_t)ctx->pos;
@@ -687,18 +1777,19 @@ static fpos_t orig_balls_mem_seek(void* cookie, fpos_t offset, int whence) {
     return (fpos_t)ctx->pos;
 }
 
-static int orig_balls_mem_close(void* cookie) {
+static int orig_mem_close(void* cookie) {
     free(cookie);
     return 0;
 }
 
-static FILE* open_orig_balls_memfile(void) {
-    auto* ctx = static_cast<OrigBallsMemStream*>(malloc(sizeof(OrigBallsMemStream)));
+static FILE* open_memfile_buf(const uint8_t* data, size_t len) {
+    if (!data) return nullptr;
+    auto* ctx = static_cast<OrigMemStream*>(malloc(sizeof(OrigMemStream)));
     if (!ctx) return nullptr;
-    ctx->data = kOrigBallsBin;
-    ctx->len  = kOrigBallsBin_len;
+    ctx->data = data;
+    ctx->len  = len;
     ctx->pos  = 0;
-    FILE* fp = funopen(ctx, orig_balls_mem_read, nullptr, orig_balls_mem_seek, orig_balls_mem_close);
+    FILE* fp = funopen(ctx, orig_mem_read, nullptr, orig_mem_seek, orig_mem_close);
     if (!fp) {
         free(ctx);
         return nullptr;
@@ -706,22 +1797,56 @@ static FILE* open_orig_balls_memfile(void) {
     return fp;
 }
 
-static int (*orig_stat)(const char*, struct stat*) = nullptr;
+struct UfProxyStream {
+    FILE* realFp;
+};
+
+static int uf_proxy_read(void* cookie, char* buf, int n) {
+    if (!cookie || !buf || n <= 0) return 0;
+    auto* ctx = static_cast<UfProxyStream*>(cookie);
+    off_t curPos = ftello(ctx->realFp);
+    size_t got = fread(buf, 1, static_cast<size_t>(n), ctx->realFp);
+    if (got > 0 && curPos >= 0) {
+        overlay_uf_cryptid(buf, got, static_cast<uint64_t>(curPos));
+    }
+    return static_cast<int>(got);
+}
+
+static fpos_t uf_proxy_seek(void* cookie, fpos_t offset, int whence) {
+    if (!cookie) { errno = EINVAL; return -1; }
+    auto* ctx = static_cast<UfProxyStream*>(cookie);
+    if (fseeko(ctx->realFp, static_cast<off_t>(offset), whence) != 0) return -1;
+    return static_cast<fpos_t>(ftello(ctx->realFp));
+}
+
+static int uf_proxy_close(void* cookie) {
+    if (!cookie) return 0;
+    auto* ctx = static_cast<UfProxyStream*>(cookie);
+    int r = ctx->realFp ? (orig_fclose ? orig_fclose(ctx->realFp) : fclose(ctx->realFp)) : 0;
+    free(ctx);
+    return r;
+}
+
 static int hooked_stat(const char* p, struct stat* st) {
     if (is_jb_cpath(p)) { errno = ENOENT; return -1; }
     int r = orig_stat ? orig_stat(p, st) : -1;
-    if (r == 0 && st && is_main_balls_binary(p)) {
-        st->st_size = (off_t)kOrigBallsBin_len;
+    if (r == 0 && st) {
+        FakeFdKind kind = match_mapped_bundle_kind(p);
+        if (kind != FAKE_NONE) {
+            apply_consistent_stat_for_kind(kind, st);
+        }
     }
     return r;
 }
 
-static int (*orig_lstat)(const char*, struct stat*) = nullptr;
 static int hooked_lstat(const char* p, struct stat* st) {
     if (is_jb_cpath(p)) { errno = ENOENT; return -1; }
     int r = orig_lstat ? orig_lstat(p, st) : -1;
-    if (r == 0 && st && is_main_balls_binary(p)) {
-        st->st_size = (off_t)kOrigBallsBin_len;
+    if (r == 0 && st) {
+        FakeFdKind kind = match_mapped_bundle_kind(p);
+        if (kind != FAKE_NONE) {
+            apply_consistent_stat_for_kind(kind, st);
+        }
     }
     return r;
 }
@@ -732,18 +1857,64 @@ static int hooked_access(const char* p, int mode) {
     return orig_access ? orig_access(p, mode) : -1;
 }
 
-static FILE* (*orig_fopen)(const char*, const char*) = nullptr;
 static FILE* hooked_fopen(const char* p, const char* mode) {
     if (is_jb_cpath(p)) { errno = ENOENT; return nullptr; }
-    if (is_main_balls_binary(p) && mode && mode[0] == 'r') {
+    FakeFdKind kind = (mode && mode[0] == 'r') ? match_mapped_bundle_kind(p) : FAKE_NONE;
+    if (kind == FAKE_BALLS) {
         ac_probe_log("fopen main-balls -> orig_balls");
-#if ADD_ON_SHUMEI
-        if (g_balls_shadow[0]) {
-            return orig_fopen ? orig_fopen(g_balls_shadow, mode) : nullptr;
+        if (g_balls_shadow[0] && orig_fopen) {
+            FILE* fp = orig_fopen(g_balls_shadow, mode);
+            if (fp) {
+                fake_fd_register_existing(fileno(fp), FAKE_BALLS, true);
+                return fp;
+            }
         }
-#endif
-        FILE* mfp = open_orig_balls_memfile();
+        FILE* mfp = open_memfile_buf(kOrigBallsBin, kOrigBallsBin_len);
         if (mfp) return mfp;
+    } else if (kind == FAKE_INFO_PLIST) {
+        char infoShadowPath[PATH_MAX] = {0};
+        os_unfair_lock_lock(&g_info_cache_lock);
+        if (g_info_shadow[0]) {
+            strlcpy(infoShadowPath, g_info_shadow, sizeof(infoShadowPath));
+        }
+        os_unfair_lock_unlock(&g_info_cache_lock);
+        if (infoShadowPath[0] && orig_fopen) {
+            FILE* fp = orig_fopen(infoShadowPath, mode);
+            if (fp) {
+                fake_fd_register_existing(fileno(fp), FAKE_INFO_PLIST, true);
+                return fp;
+            }
+        }
+        const uint8_t* vbuf = nullptr;
+        size_t vlen = 0;
+        if (get_virtual_buf_for_kind(FAKE_INFO_PLIST, &vbuf, &vlen)) {
+            FILE* mfp = open_memfile_buf(vbuf, vlen);
+            if (mfp) return mfp;
+        }
+    } else if (kind == FAKE_CODE_RESOURCES) {
+        if (g_cr_shadow[0] && orig_fopen) {
+            FILE* fp = orig_fopen(g_cr_shadow, mode);
+            if (fp) {
+                fake_fd_register_existing(fileno(fp), FAKE_CODE_RESOURCES, true);
+                return fp;
+            }
+        }
+        if (g_sanitized_cr_bytes && g_sanitized_cr_len > 0) {
+            FILE* mfp = open_memfile_buf(g_sanitized_cr_bytes, g_sanitized_cr_len);
+            if (mfp) return mfp;
+        }
+    } else if (kind == FAKE_UNITY_FW && g_uf_patch_cryptid && orig_fopen) {
+        FILE* rfp = orig_fopen(p, mode);
+        if (rfp) {
+            auto* ctx = static_cast<UfProxyStream*>(malloc(sizeof(UfProxyStream)));
+            if (ctx) {
+                ctx->realFp = rfp;
+                FILE* pfp = funopen(ctx, uf_proxy_read, nullptr, uf_proxy_seek, uf_proxy_close);
+                if (pfp) return pfp;
+                free(ctx);
+            }
+            return rfp;
+        }
     }
     return orig_fopen ? orig_fopen(p, mode) : nullptr;
 }
@@ -768,7 +1939,9 @@ static int hooked_sysctlbyname(const char* name, void* oldp, size_t* oldlenp, vo
 
 static char* (*orig_getenv)(const char*) = nullptr;
 static char* hooked_getenv(const char* name) {
-    if (name) {
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    if (guard.first && name) {
         if (strncmp(name, "DYLD_", 5) == 0) { ac_probe_log("getenv block %s", name); return nullptr; }
         static const char* bad[] = {"FRIDA", "CYCRIPT", "SUBSTRATE", "SSLKILL", "TweakInject", nullptr};
         for (int i = 0; bad[i]; i++) if (strcasestr(name, bad[i])) { ac_probe_log("getenv block %s", name); return nullptr; }
@@ -823,8 +1996,13 @@ static int hooked_getifaddrs(struct ifaddrs** ifap) {
 
 static CFDictionaryRef (*orig_copyProxySettings)(void) = nullptr;
 static CFDictionaryRef hooked_copyProxySettings(void) {
-    ac_probe_log("copyProxySettings -> {}");
-    return (CFDictionaryRef)CFBridgingRetain(@{});   // 假装没有代理/VPN 配置
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    if (guard.first) {
+        ac_probe_log("copyProxySettings -> {}");
+    }
+    return CFDictionaryCreate(kCFAllocatorDefault, nullptr, nullptr, 0,
+                              &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 }
 
 static IMP (*orig_class_getMethodImplementation)(Class, SEL) = nullptr;
@@ -847,42 +2025,39 @@ static IMP hooked_class_getMethodImplementation(Class cls, SEL sel) {
     return orig_class_getMethodImplementation ? orig_class_getMethodImplementation(cls, sel) : nullptr;
 }
 
-// 通过 open / openat -> read / pread / lseek / fstat / mmap 读取主二进制 balls，
-// 拦截该链并返回原版纯净 + cryptid=1 镜像，使解析出来的 CryptID/LoadDylibs/CMS/Entitlement 与基线完全一致。
-static char g_main_exec_path[PATH_MAX] = {0};
+// 通过 open / openat -> read / pread / lseek / fstat / fcntl(F_GETPATH) / mmap 读取
+// 主二进制 balls、Info.plist、_CodeSignature/CodeResources、UnityFramework：
+// - balls / Info.plist / CodeResources 返回只读 shadow 副本 fd（无 shadow 时兜底 /dev/null），
+//   fstat 补全 st_dev/st_ino/st_rdev=0/st_blocks/时间戳，fcntl(F_GETPATH) 返回真实 bundle 路径；
+// - UnityFramework 保持真实 fd，仅在读/mmap 覆盖 LC_ENCRYPTION_INFO_64.cryptid 时按 4 字节叠加为 1。
 static os_unfair_lock g_fake_fd_lock = OS_UNFAIR_LOCK_INIT;
-struct FakeBallsFd {
+struct FakeFdEntry {
     int fd;
+    FakeFdKind kind;
     size_t pos;
+    bool backedByShadow;
+    dev_t dev;
+    ino_t ino;
+    bool hasDevIno;
 };
-static FakeBallsFd g_fake_balls_fds[64] = {};
+static FakeFdEntry g_fake_fds[64] = {};
 static int g_fake_fd_count = 0;
 static std::atomic<int> g_fake_fd_active{0};
-static dev_t g_devnull_rdev = 0;
-static std::atomic<bool> g_has_devnull_rdev{false};
 
-static void fake_fd_add(int fd) {
-    os_unfair_lock_lock(&g_fake_fd_lock);
-    for (int i = 0; i < g_fake_fd_count; i++) {
-        if (g_fake_balls_fds[i].fd == fd) {
-            g_fake_balls_fds[i].pos = 0;
-            os_unfair_lock_unlock(&g_fake_fd_lock);
-            return;
-        }
-    }
-    if (g_fake_fd_count < 64) {
-        g_fake_balls_fds[g_fake_fd_count++] = {fd, 0};
-        g_fake_fd_active.store(g_fake_fd_count, std::memory_order_release);
-    }
-    os_unfair_lock_unlock(&g_fake_fd_lock);
+static const char* real_bundle_path_for_kind(FakeFdKind kind) {
+    if (kind == FAKE_BALLS && g_main_exec_path[0]) return g_main_exec_path;
+    if (kind == FAKE_INFO_PLIST && g_info_plist_path[0]) return g_info_plist_path;
+    if (kind == FAKE_CODE_RESOURCES && g_code_res_path[0]) return g_code_res_path;
+    if (kind == FAKE_UNITY_FW && g_uf_path[0]) return g_uf_path;
+    return nullptr;
 }
 
 static void fake_fd_remove(int fd) {
     if (fd < 0 || g_fake_fd_active.load(std::memory_order_acquire) == 0) return;
     os_unfair_lock_lock(&g_fake_fd_lock);
     for (int i = 0; i < g_fake_fd_count; i++) {
-        if (g_fake_balls_fds[i].fd == fd) {
-            g_fake_balls_fds[i] = g_fake_balls_fds[--g_fake_fd_count];
+        if (g_fake_fds[i].fd == fd) {
+            g_fake_fds[i] = g_fake_fds[--g_fake_fd_count];
             g_fake_fd_active.store(g_fake_fd_count, std::memory_order_release);
             break;
         }
@@ -890,66 +2065,149 @@ static void fake_fd_remove(int fd) {
     os_unfair_lock_unlock(&g_fake_fd_lock);
 }
 
-static int (*orig_fstat)(int, struct stat*) = nullptr;
+static void fake_fd_prune_stale(void) {
+    if (!orig_fstat) return;
+    FakeFdEntry snap[64];
+    os_unfair_lock_lock(&g_fake_fd_lock);
+    int n = g_fake_fd_count < 64 ? g_fake_fd_count : 64;
+    for (int i = 0; i < n; i++) snap[i] = g_fake_fds[i];
+    os_unfair_lock_unlock(&g_fake_fd_lock);
 
-static bool fake_fd_is_devnull(int fd) {
-    if (!orig_fstat) return true;
-    struct stat st{};
-    if (orig_fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
-        fake_fd_remove(fd);
-        return false;
+    for (int i = 0; i < n; i++) {
+        struct stat st{};
+        bool alive = (orig_fstat(snap[i].fd, &st) == 0);
+        if (alive && snap[i].hasDevIno &&
+            (st.st_dev != snap[i].dev || st.st_ino != snap[i].ino)) {
+            alive = false;
+        }
+        if (!alive) fake_fd_remove(snap[i].fd);
     }
-    if (g_has_devnull_rdev.load(std::memory_order_acquire) && st.st_rdev != g_devnull_rdev) {
-        fake_fd_remove(fd);
-        return false;
+}
+
+static void fake_fd_register_existing(int fd, FakeFdKind kind, bool backedByShadow) {
+    if (fd < 0 || kind == FAKE_NONE) return;
+    if (g_fake_fd_active.load(std::memory_order_acquire) >= 64) {
+        fake_fd_prune_stale();
     }
+    dev_t dev = 0;
+    ino_t ino = 0;
+    bool hasDevIno = false;
+    if (orig_fstat) {
+        struct stat st{};
+        if (orig_fstat(fd, &st) == 0) {
+            dev = st.st_dev;
+            ino = st.st_ino;
+            hasDevIno = true;
+        }
+    }
+    os_unfair_lock_lock(&g_fake_fd_lock);
+    for (int i = 0; i < g_fake_fd_count; i++) {
+        if (g_fake_fds[i].fd == fd) {
+            g_fake_fds[i] = {fd, kind, 0, backedByShadow, dev, ino, hasDevIno};
+            os_unfair_lock_unlock(&g_fake_fd_lock);
+            return;
+        }
+    }
+    if (g_fake_fd_count < 64) {
+        g_fake_fds[g_fake_fd_count++] = {fd, kind, 0, backedByShadow, dev, ino, hasDevIno};
+        g_fake_fd_active.store(g_fake_fd_count, std::memory_order_release);
+    }
+    os_unfair_lock_unlock(&g_fake_fd_lock);
+}
+
+static bool fake_fd_lookup(int fd, FakeFdEntry* outEntry) {
+    if (fd < 0 || g_fake_fd_active.load(std::memory_order_acquire) == 0) return false;
+    FakeFdEntry local{};
+    bool found = false;
+    os_unfair_lock_lock(&g_fake_fd_lock);
+    for (int i = 0; i < g_fake_fd_count; i++) {
+        if (g_fake_fds[i].fd == fd) {
+            local = g_fake_fds[i];
+            found = true;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_fake_fd_lock);
+    if (!found) return false;
+
+    // 校验底层 (st_dev, st_ino)：若外部绕过 hooked_close 关闭并复用了同一 fd 号，立刻摘除防误截
+    if (local.hasDevIno && orig_fstat) {
+        struct stat st{};
+        if (orig_fstat(fd, &st) != 0 || st.st_dev != local.dev || st.st_ino != local.ino) {
+            fake_fd_remove(fd);
+            return false;
+        }
+    }
+    if (outEntry) *outEntry = local;
     return true;
 }
 
-static bool fake_fd_has(int fd) {
-    if (fd < 0 || g_fake_fd_active.load(std::memory_order_acquire) == 0) return false;
-    os_unfair_lock_lock(&g_fake_fd_lock);
-    bool found = false;
-    for (int i = 0; i < g_fake_fd_count; i++) {
-        if (g_fake_balls_fds[i].fd == fd) { found = true; break; }
-    }
-    os_unfair_lock_unlock(&g_fake_fd_lock);
-    return found && fake_fd_is_devnull(fd);
-}
-
-static bool is_main_balls_binary(const char* path) {
-    if (!path) return false;
-    if (g_main_exec_path[0] && strcmp(path, g_main_exec_path) == 0) {
-        return true;
-    }
-    const char* suffix = "/balls.app/balls";
-    size_t plen = strlen(path);
-    size_t slen = strlen(suffix);
-    return plen >= slen && strcmp(path + (plen - slen), suffix) == 0;
-}
-
-static int (*orig_open)(const char*, int, ...) = nullptr;
-static int (*orig_openat)(int, const char*, int, ...) = nullptr;
-static ssize_t (*orig_read)(int, void*, size_t) = nullptr;
-static ssize_t (*orig_pread)(int, void*, size_t, off_t) = nullptr;
-static off_t (*orig_lseek)(int, off_t, int) = nullptr;
-static int (*orig_close)(int) = nullptr;
-static void* (*orig_mmap)(void*, size_t, int, int, int, off_t) = nullptr;
-
-static int open_fake_balls_fd(void) {
-    if (!orig_open) return -1;
-    int fd = orig_open("/dev/null", O_RDONLY);
-    if (fd >= 0) {
-        if (!g_has_devnull_rdev.load(std::memory_order_acquire) && orig_fstat) {
-            struct stat st{};
-            if (orig_fstat(fd, &st) == 0 && S_ISCHR(st.st_mode)) {
-                g_devnull_rdev = st.st_rdev;
-                g_has_devnull_rdev.store(true, std::memory_order_release);
-            }
+static int open_mapped_bundle_fd(FakeFdKind kind, const char* origPath, int oflag) {
+    if (!orig_open || kind == FAKE_NONE) return -1;
+    int roFlags = O_RDONLY | (oflag & O_CLOEXEC);
+    if (kind == FAKE_BALLS) {
+        int fd = -1;
+        bool shadow = false;
+        if (g_balls_shadow[0]) {
+            fd = orig_open(g_balls_shadow, roFlags);
+            if (fd >= 0) shadow = true;
         }
-        fake_fd_add(fd);
+        if (fd < 0) {
+            fd = orig_open("/dev/null", roFlags);
+        }
+        if (fd >= 0) {
+            fake_fd_register_existing(fd, FAKE_BALLS, shadow);
+        }
+        return fd;
     }
-    return fd;
+    if (kind == FAKE_INFO_PLIST) {
+        const uint8_t* vbuf = nullptr;
+        size_t vlen = 0;
+        if (get_virtual_buf_for_kind(FAKE_INFO_PLIST, &vbuf, &vlen) && vlen > 0) {
+            char infoShadowPath[PATH_MAX] = {0};
+            os_unfair_lock_lock(&g_info_cache_lock);
+            if (g_info_shadow[0]) {
+                strlcpy(infoShadowPath, g_info_shadow, sizeof(infoShadowPath));
+            }
+            os_unfair_lock_unlock(&g_info_cache_lock);
+            int fd = -1;
+            bool shadow = false;
+            if (infoShadowPath[0]) {
+                fd = orig_open(infoShadowPath, roFlags);
+                if (fd >= 0) shadow = true;
+            }
+            if (fd < 0) {
+                fd = orig_open("/dev/null", roFlags);
+            }
+            if (fd >= 0) {
+                fake_fd_register_existing(fd, FAKE_INFO_PLIST, shadow);
+            }
+            return fd;
+        }
+    }
+    if (kind == FAKE_CODE_RESOURCES && g_sanitized_cr_len > 0) {
+        int fd = -1;
+        bool shadow = false;
+        if (g_cr_shadow[0]) {
+            fd = orig_open(g_cr_shadow, roFlags);
+            if (fd >= 0) shadow = true;
+        }
+        if (fd < 0) {
+            fd = orig_open("/dev/null", roFlags);
+        }
+        if (fd >= 0) {
+            fake_fd_register_existing(fd, FAKE_CODE_RESOURCES, shadow);
+        }
+        return fd;
+    }
+    if (kind == FAKE_UNITY_FW && g_uf_patch_cryptid && origPath && origPath[0]) {
+        int fd = orig_open(origPath, oflag);
+        if (fd >= 0) {
+            fake_fd_register_existing(fd, FAKE_UNITY_FW, true);
+        }
+        return fd;
+    }
+    return -1;
 }
 
 static int hooked_open(const char* path, int oflag, ...) {
@@ -966,9 +2224,12 @@ static int hooked_open(const char* path, int oflag, ...) {
         return -1;
     }
 
-    if (is_main_balls_binary(path) && (oflag & O_ACCMODE) == O_RDONLY && orig_open) {
-        int fd = open_fake_balls_fd();
-        if (fd >= 0) return fd;
+    if ((oflag & O_ACCMODE) == O_RDONLY && orig_open) {
+        FakeFdKind kind = match_mapped_bundle_kind(path);
+        if (kind != FAKE_NONE) {
+            int fd = open_mapped_bundle_fd(kind, path, oflag);
+            if (fd >= 0) return fd;
+        }
     }
 
     if (!orig_open) { errno = ENOSYS; return -1; }
@@ -990,10 +2251,13 @@ static int hooked_openat(int dirfd, const char* path, int oflag, ...) {
 
     char resolved[PATH_MAX];
     const char* checkPath = path;
-    if (path && path[0] != '/' && dirfd != AT_FDCWD && fcntl(dirfd, F_GETPATH, resolved) == 0) {
-        strlcat(resolved, "/", sizeof(resolved));
-        strlcat(resolved, path, sizeof(resolved));
-        checkPath = resolved;
+    if (path && path[0] != '/' && dirfd != AT_FDCWD) {
+        int gr = orig_fcntl ? orig_fcntl(dirfd, F_GETPATH, resolved) : fcntl(dirfd, F_GETPATH, resolved);
+        if (gr == 0) {
+            strlcat(resolved, "/", sizeof(resolved));
+            strlcat(resolved, path, sizeof(resolved));
+            checkPath = resolved;
+        }
     }
 
     if (is_jb_cpath(checkPath)) {
@@ -1001,9 +2265,12 @@ static int hooked_openat(int dirfd, const char* path, int oflag, ...) {
         return -1;
     }
 
-    if (is_main_balls_binary(checkPath) && (oflag & O_ACCMODE) == O_RDONLY && orig_open) {
-        int fd = open_fake_balls_fd();
-        if (fd >= 0) return fd;
+    if ((oflag & O_ACCMODE) == O_RDONLY && orig_open) {
+        FakeFdKind kind = match_mapped_bundle_kind(checkPath);
+        if (kind != FAKE_NONE) {
+            int fd = open_mapped_bundle_fd(kind, checkPath, oflag);
+            if (fd >= 0) return fd;
+        }
     }
 
     if (!orig_openat) { errno = ENOSYS; return -1; }
@@ -1015,105 +2282,249 @@ static int hooked_openat(int dirfd, const char* path, int oflag, ...) {
 }
 
 static ssize_t hooked_read(int fd, void* buf, size_t nbyte) {
-    if (fd >= 0 && g_fake_fd_active.load(std::memory_order_acquire) > 0 && fake_fd_has(fd)) {
-        bool found = false;
-        size_t startPos = 0;
-        size_t take = 0;
-        os_unfair_lock_lock(&g_fake_fd_lock);
-        for (int i = 0; i < g_fake_fd_count; i++) {
-            if (g_fake_balls_fds[i].fd == fd) {
-                found = true;
-                startPos = g_fake_balls_fds[i].pos;
-                size_t avail = (startPos < kOrigBallsBin_len) ? (kOrigBallsBin_len - startPos) : 0;
-                take = nbyte < avail ? nbyte : avail;
-                g_fake_balls_fds[i].pos = startPos + take;
-                break;
+    FakeFdEntry entry{};
+    if (fake_fd_lookup(fd, &entry)) {
+        if (entry.kind == FAKE_UNITY_FW) {
+            off_t curPos = orig_lseek ? orig_lseek(fd, 0, SEEK_CUR) : -1;
+            ssize_t got = orig_read ? orig_read(fd, buf, nbyte) : -1;
+            if (got > 0 && curPos >= 0) {
+                overlay_uf_cryptid(buf, static_cast<size_t>(got), static_cast<uint64_t>(curPos));
             }
+            return got;
         }
-        os_unfair_lock_unlock(&g_fake_fd_lock);
-        if (found) {
-            if (!buf && nbyte > 0) { errno = EFAULT; return -1; }
-            if (take > 0) memcpy(buf, kOrigBallsBin + startPos, take);
-            return static_cast<ssize_t>(take);
+        if (entry.backedByShadow) {
+            return orig_read ? orig_read(fd, buf, nbyte) : -1;
+        }
+        const uint8_t* vbuf = nullptr;
+        size_t vlen = 0;
+        if (get_virtual_buf_for_kind(entry.kind, &vbuf, &vlen)) {
+            bool found = false;
+            size_t startPos = 0;
+            size_t take = 0;
+            os_unfair_lock_lock(&g_fake_fd_lock);
+            for (int i = 0; i < g_fake_fd_count; i++) {
+                if (g_fake_fds[i].fd == fd) {
+                    found = true;
+                    startPos = g_fake_fds[i].pos;
+                    size_t avail = (startPos < vlen) ? (vlen - startPos) : 0;
+                    take = nbyte < avail ? nbyte : avail;
+                    g_fake_fds[i].pos = startPos + take;
+                    break;
+                }
+            }
+            os_unfair_lock_unlock(&g_fake_fd_lock);
+            if (found) {
+                if (!buf && nbyte > 0) { errno = EFAULT; return -1; }
+                if (take > 0) memcpy(buf, vbuf + startPos, take);
+                return static_cast<ssize_t>(take);
+            }
         }
     }
     return orig_read ? orig_read(fd, buf, nbyte) : -1;
 }
 
 static ssize_t hooked_pread(int fd, void* buf, size_t nbyte, off_t offset) {
-    if (fake_fd_has(fd)) {
-        if (offset < 0) { errno = EINVAL; return -1; }
-        if (!buf && nbyte > 0) { errno = EFAULT; return -1; }
-        if (static_cast<size_t>(offset) >= kOrigBallsBin_len) return 0;
-        size_t avail = kOrigBallsBin_len - static_cast<size_t>(offset);
-        size_t take = nbyte < avail ? nbyte : avail;
-        if (take > 0) memcpy(buf, kOrigBallsBin + static_cast<size_t>(offset), take);
-        return static_cast<ssize_t>(take);
+    FakeFdEntry entry{};
+    if (fake_fd_lookup(fd, &entry)) {
+        if (entry.kind == FAKE_UNITY_FW) {
+            ssize_t got = orig_pread ? orig_pread(fd, buf, nbyte, offset) : -1;
+            if (got > 0 && offset >= 0) {
+                overlay_uf_cryptid(buf, static_cast<size_t>(got), static_cast<uint64_t>(offset));
+            }
+            return got;
+        }
+        if (entry.backedByShadow) {
+            return orig_pread ? orig_pread(fd, buf, nbyte, offset) : -1;
+        }
+        const uint8_t* vbuf = nullptr;
+        size_t vlen = 0;
+        if (get_virtual_buf_for_kind(entry.kind, &vbuf, &vlen)) {
+            if (offset < 0) { errno = EINVAL; return -1; }
+            if (!buf && nbyte > 0) { errno = EFAULT; return -1; }
+            if (static_cast<size_t>(offset) >= vlen) return 0;
+            size_t avail = vlen - static_cast<size_t>(offset);
+            size_t take = nbyte < avail ? nbyte : avail;
+            if (take > 0) memcpy(buf, vbuf + static_cast<size_t>(offset), take);
+            return static_cast<ssize_t>(take);
+        }
     }
     return orig_pread ? orig_pread(fd, buf, nbyte, offset) : -1;
 }
 
 static off_t hooked_lseek(int fd, off_t offset, int whence) {
-    if (fd >= 0 && g_fake_fd_active.load(std::memory_order_acquire) > 0 && fake_fd_has(fd)) {
-        bool found = false;
-        int err = 0;
-        off_t nextPos = -1;
-        os_unfair_lock_lock(&g_fake_fd_lock);
-        for (int i = 0; i < g_fake_fd_count; i++) {
-            if (g_fake_balls_fds[i].fd == fd) {
-                found = true;
-                int64_t base = 0;
-                if (whence == SEEK_SET) base = 0;
-                else if (whence == SEEK_CUR) base = static_cast<int64_t>(g_fake_balls_fds[i].pos);
-                else if (whence == SEEK_END) base = static_cast<int64_t>(kOrigBallsBin_len);
-                else err = EINVAL;
-                if (err == 0) {
-                    int64_t next = base + static_cast<int64_t>(offset);
-                    if (next < 0) {
-                        err = EINVAL;
-                    } else {
-                        g_fake_balls_fds[i].pos = static_cast<size_t>(next);
-                        nextPos = static_cast<off_t>(next);
-                    }
-                }
-                break;
-            }
+    FakeFdEntry entry{};
+    if (fake_fd_lookup(fd, &entry)) {
+        if (entry.kind == FAKE_UNITY_FW || entry.backedByShadow) {
+            return orig_lseek ? orig_lseek(fd, offset, whence) : -1;
         }
-        os_unfair_lock_unlock(&g_fake_fd_lock);
-        if (found) {
-            if (err != 0) { errno = err; return -1; }
-            return nextPos;
+        const uint8_t* vbuf = nullptr;
+        size_t vlen = 0;
+        if (get_virtual_buf_for_kind(entry.kind, &vbuf, &vlen)) {
+            bool found = false;
+            int err = 0;
+            off_t nextPos = -1;
+            os_unfair_lock_lock(&g_fake_fd_lock);
+            for (int i = 0; i < g_fake_fd_count; i++) {
+                if (g_fake_fds[i].fd == fd) {
+                    found = true;
+                    int64_t base = 0;
+                    if (whence == SEEK_SET) base = 0;
+                    else if (whence == SEEK_CUR) base = static_cast<int64_t>(g_fake_fds[i].pos);
+                    else if (whence == SEEK_END) base = static_cast<int64_t>(vlen);
+                    else err = EINVAL;
+                    if (err == 0) {
+                        int64_t next = base + static_cast<int64_t>(offset);
+                        if (next < 0) {
+                            err = EINVAL;
+                        } else {
+                            g_fake_fds[i].pos = static_cast<size_t>(next);
+                            nextPos = static_cast<off_t>(next);
+                        }
+                    }
+                    break;
+                }
+            }
+            os_unfair_lock_unlock(&g_fake_fd_lock);
+            if (found) {
+                if (err != 0) { errno = err; return -1; }
+                return nextPos;
+            }
         }
     }
     return orig_lseek ? orig_lseek(fd, offset, whence) : -1;
 }
 
 static int hooked_fstat(int fd, struct stat* st) {
-    if (fake_fd_has(fd) && st) {
+    FakeFdEntry entry{};
+    if (st && fake_fd_lookup(fd, &entry)) {
         int r = orig_fstat ? orig_fstat(fd, st) : 0;
         if (r == 0) {
-            st->st_mode = S_IFREG | 0755;
-            st->st_size = (off_t)kOrigBallsBin_len;
+            apply_consistent_stat_for_kind(entry.kind, st);
         }
         return r;
     }
     return orig_fstat ? orig_fstat(fd, st) : -1;
 }
 
-static void* hooked_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
-    if (fake_fd_has(fd) && orig_mmap) {
-        void* mem = orig_mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (mem != MAP_FAILED) {
-            if (offset >= 0 && (size_t)offset < kOrigBallsBin_len) {
-                size_t avail = kOrigBallsBin_len - (size_t)offset;
-                size_t to_copy = len < avail ? len : avail;
-                memcpy(mem, kOrigBallsBin + (size_t)offset, to_copy);
-            }
-            if ((prot & PROT_WRITE) == 0) {
-                mprotect(mem, len, prot);
+static int hooked_fcntl(int fd, int cmd, ...) {
+    if (!orig_fcntl) { errno = ENOSYS; return -1; }
+
+    if (cmd == F_GETPATH
+#ifdef F_GETPATH_NOFIRMLINK
+        || cmd == F_GETPATH_NOFIRMLINK
+#endif
+    ) {
+        va_list ap;
+        va_start(ap, cmd);
+        char* outPath = va_arg(ap, char*);
+        va_end(ap);
+
+        FakeFdEntry entry{};
+        if (outPath && fake_fd_lookup(fd, &entry)) {
+            const char* realPath = real_bundle_path_for_kind(entry.kind);
+            if (realPath) {
+                strlcpy(outPath, realPath, MAXPATHLEN);
+                return 0;
             }
         }
-        return mem;
+        return orig_fcntl(fd, cmd, outPath);
+    }
+
+    if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) {
+        va_list ap;
+        va_start(ap, cmd);
+        int minFd = va_arg(ap, int);
+        va_end(ap);
+
+        int newFd = orig_fcntl(fd, cmd, minFd);
+        if (newFd >= 0) {
+            FakeFdEntry entry{};
+            if (fake_fd_lookup(fd, &entry)) {
+                fake_fd_register_existing(newFd, entry.kind, entry.backedByShadow);
+            } else if (g_fake_fd_active.load(std::memory_order_acquire) > 0) {
+                fake_fd_remove(newFd);
+            }
+        }
+        return newFd;
+    }
+
+    switch (cmd) {
+        case F_GETFD:
+        case F_GETFL:
+        case F_GETOWN:
+#ifdef F_FULLFSYNC
+        case F_FULLFSYNC:
+#endif
+#ifdef F_BARRIERFSYNC
+        case F_BARRIERFSYNC:
+#endif
+#ifdef F_GETPROTECTIONCLASS
+        case F_GETPROTECTIONCLASS:
+#endif
+#ifdef F_GETCONFINED
+        case F_GETCONFINED:
+#endif
+            return orig_fcntl(fd, cmd);
+        default: {
+            va_list ap;
+            va_start(ap, cmd);
+            void* arg = va_arg(ap, void*);
+            va_end(ap);
+            return orig_fcntl(fd, cmd, arg);
+        }
+    }
+}
+
+static void* hooked_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
+    FakeFdEntry entry{};
+    if (orig_mmap && fake_fd_lookup(fd, &entry)) {
+        if (entry.kind == FAKE_UNITY_FW) {
+            bool wantOverlay = g_uf_patch_cryptid && g_uf_cryptid_off > 0 &&
+                               offset >= 0 && (prot & PROT_EXEC) == 0 && len > 0 &&
+                               static_cast<uint64_t>(offset) < g_uf_cryptid_off + 4 &&
+                               static_cast<uint64_t>(offset) + static_cast<uint64_t>(len) > g_uf_cryptid_off;
+            int effFlags = flags;
+            if (wantOverlay && (flags & MAP_SHARED) && (prot & PROT_WRITE) == 0) {
+                effFlags = (flags & ~MAP_SHARED) | MAP_PRIVATE;
+            }
+            void* mem = orig_mmap(addr, len, prot, effFlags, fd, offset);
+            if (mem == MAP_FAILED && effFlags != flags) {
+                mem = orig_mmap(addr, len, prot, flags, fd, offset);
+                effFlags = flags;
+            }
+            if (mem != MAP_FAILED && wantOverlay && (effFlags & MAP_PRIVATE)) {
+                uint64_t mapStart = static_cast<uint64_t>(offset);
+                uint64_t relOff = (g_uf_cryptid_off > mapStart) ? (g_uf_cryptid_off - mapStart) : 0;
+                uintptr_t targetAddr = reinterpret_cast<uintptr_t>(mem) + static_cast<uintptr_t>(relOff);
+                uintptr_t page = targetAddr & ~static_cast<uintptr_t>(0x3FFF);
+                uintptr_t pageEnd = ((targetAddr + 3u) & ~static_cast<uintptr_t>(0x3FFF)) + 0x4000u;
+                size_t pageLen = static_cast<size_t>(pageEnd - page);
+                if (mprotect(reinterpret_cast<void*>(page), pageLen, PROT_READ | PROT_WRITE) == 0) {
+                    overlay_uf_cryptid(mem, len, mapStart);
+                    mprotect(reinterpret_cast<void*>(page), pageLen, prot);
+                }
+            }
+            return mem;
+        }
+        if (entry.backedByShadow) {
+            return orig_mmap(addr, len, prot, flags, fd, offset);
+        }
+        const uint8_t* vbuf = nullptr;
+        size_t vlen = 0;
+        if (get_virtual_buf_for_kind(entry.kind, &vbuf, &vlen)) {
+            void* mem = orig_mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (mem != MAP_FAILED) {
+                if (offset >= 0 && static_cast<size_t>(offset) < vlen) {
+                    size_t avail = vlen - static_cast<size_t>(offset);
+                    size_t to_copy = len < avail ? len : avail;
+                    memcpy(mem, vbuf + static_cast<size_t>(offset), to_copy);
+                }
+                if ((prot & PROT_WRITE) == 0) {
+                    mprotect(mem, len, prot);
+                }
+            }
+            return mem;
+        }
     }
     return orig_mmap ? orig_mmap(addr, len, prot, flags, fd, offset) : MAP_FAILED;
 }
@@ -1123,18 +2534,42 @@ static int hooked_close(int fd) {
     return orig_close ? orig_close(fd) : -1;
 }
 
-static IMP g_orig_dataWithFile = nullptr;
+static int hooked_fclose(FILE* fp) {
+    if (fp && g_fake_fd_active.load(std::memory_order_acquire) > 0) {
+        int fd = fileno(fp);
+        if (fd >= 0) {
+            fake_fd_remove(fd);
+        }
+    }
+    return orig_fclose ? orig_fclose(fp) : EOF;
+}
+
+static id make_compat_nsdata_for_path(id self, const char* p) {
+    FakeFdKind kind = match_mapped_bundle_kind(p);
+    const uint8_t* vbuf = nullptr;
+    size_t vlen = 0;
+    if (get_virtual_buf_for_kind(kind, &vbuf, &vlen)) {
+        return [self isSubclassOfClass:[NSMutableData class]]
+            ? [NSMutableData dataWithBytes:vbuf length:vlen]
+            : [NSData dataWithBytes:vbuf length:vlen];
+    }
+    return nil;
+}
+
 static id hooked_dataWithFile(id self, SEL _cmd, NSString* path) {
     if (path) {
         const char* p = path.UTF8String;
         if (is_jb_cpath(p)) return nil;
-        if (is_main_balls_binary(p)) {
-            return [self isSubclassOfClass:[NSMutableData class]]
-                ? [NSMutableData dataWithBytes:kOrigBallsBin length:kOrigBallsBin_len]
-                : [NSData dataWithBytes:kOrigBallsBin length:kOrigBallsBin_len];
-        }
+        if (id mapped = make_compat_nsdata_for_path(self, p)) return mapped;
     }
-    return g_orig_dataWithFile ? ((id (*)(id, SEL, NSString*))g_orig_dataWithFile)(self, _cmd, path) : nil;
+    id res = g_orig_dataWithFile ? ((id (*)(id, SEL, NSString*))g_orig_dataWithFile)(self, _cmd, path) : nil;
+    if (res && path && g_uf_patch_cryptid && match_mapped_bundle_kind(path.UTF8String) == FAKE_UNITY_FW &&
+        [res isKindOfClass:[NSData class]] && ((NSData*)res).length >= g_uf_cryptid_off + 4) {
+        NSMutableData* md = [((NSData*)res) mutableCopy];
+        overlay_uf_cryptid(md.mutableBytes, md.length, 0);
+        return [self isSubclassOfClass:[NSMutableData class]] ? md : [md copy];
+    }
+    return res;
 }
 
 static IMP g_orig_dataWithFileOptsErr = nullptr;
@@ -1145,15 +2580,18 @@ static id hooked_dataWithFileOptsErr(id self, SEL _cmd, NSString* path, NSDataRe
             if (err) *err = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
             return nil;
         }
-        if (is_main_balls_binary(p)) {
-            return [self isSubclassOfClass:[NSMutableData class]]
-                ? [NSMutableData dataWithBytes:kOrigBallsBin length:kOrigBallsBin_len]
-                : [NSData dataWithBytes:kOrigBallsBin length:kOrigBallsBin_len];
-        }
+        if (id mapped = make_compat_nsdata_for_path(self, p)) return mapped;
     }
-    return g_orig_dataWithFileOptsErr
+    id res = g_orig_dataWithFileOptsErr
         ? ((id (*)(id, SEL, NSString*, NSDataReadingOptions, NSError**))g_orig_dataWithFileOptsErr)(self, _cmd, path, opts, err)
         : nil;
+    if (res && path && g_uf_patch_cryptid && match_mapped_bundle_kind(path.UTF8String) == FAKE_UNITY_FW &&
+        [res isKindOfClass:[NSData class]] && ((NSData*)res).length >= g_uf_cryptid_off + 4) {
+        NSMutableData* md = [((NSData*)res) mutableCopy];
+        overlay_uf_cryptid(md.mutableBytes, md.length, 0);
+        return [self isSubclassOfClass:[NSMutableData class]] ? md : [md copy];
+    }
+    return res;
 }
 
 static IMP g_orig_dataWithURL = nullptr;
@@ -1161,13 +2599,17 @@ static id hooked_dataWithURL(id self, SEL _cmd, NSURL* url) {
     if (url && url.isFileURL) {
         const char* p = url.path.UTF8String;
         if (is_jb_cpath(p)) return nil;
-        if (is_main_balls_binary(p)) {
-            return [self isSubclassOfClass:[NSMutableData class]]
-                ? [NSMutableData dataWithBytes:kOrigBallsBin length:kOrigBallsBin_len]
-                : [NSData dataWithBytes:kOrigBallsBin length:kOrigBallsBin_len];
-        }
+        if (id mapped = make_compat_nsdata_for_path(self, p)) return mapped;
     }
-    return g_orig_dataWithURL ? ((id (*)(id, SEL, NSURL*))g_orig_dataWithURL)(self, _cmd, url) : nil;
+    id res = g_orig_dataWithURL ? ((id (*)(id, SEL, NSURL*))g_orig_dataWithURL)(self, _cmd, url) : nil;
+    if (res && url && url.isFileURL && g_uf_patch_cryptid &&
+        match_mapped_bundle_kind(url.path.UTF8String) == FAKE_UNITY_FW &&
+        [res isKindOfClass:[NSData class]] && ((NSData*)res).length >= g_uf_cryptid_off + 4) {
+        NSMutableData* md = [((NSData*)res) mutableCopy];
+        overlay_uf_cryptid(md.mutableBytes, md.length, 0);
+        return [self isSubclassOfClass:[NSMutableData class]] ? md : [md copy];
+    }
+    return res;
 }
 
 static IMP g_orig_dataWithURLOptsErr = nullptr;
@@ -1178,22 +2620,35 @@ static id hooked_dataWithURLOptsErr(id self, SEL _cmd, NSURL* url, NSDataReading
             if (err) *err = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
             return nil;
         }
-        if (is_main_balls_binary(p)) {
-            return [self isSubclassOfClass:[NSMutableData class]]
-                ? [NSMutableData dataWithBytes:kOrigBallsBin length:kOrigBallsBin_len]
-                : [NSData dataWithBytes:kOrigBallsBin length:kOrigBallsBin_len];
-        }
+        if (id mapped = make_compat_nsdata_for_path(self, p)) return mapped;
     }
-    return g_orig_dataWithURLOptsErr
+    id res = g_orig_dataWithURLOptsErr
         ? ((id (*)(id, SEL, NSURL*, NSDataReadingOptions, NSError**))g_orig_dataWithURLOptsErr)(self, _cmd, url, opts, err)
         : nil;
+    if (res && url && url.isFileURL && g_uf_patch_cryptid &&
+        match_mapped_bundle_kind(url.path.UTF8String) == FAKE_UNITY_FW &&
+        [res isKindOfClass:[NSData class]] && ((NSData*)res).length >= g_uf_cryptid_off + 4) {
+        NSMutableData* md = [((NSData*)res) mutableCopy];
+        overlay_uf_cryptid(md.mutableBytes, md.length, 0);
+        return [self isSubclassOfClass:[NSMutableData class]] ? md : [md copy];
+    }
+    return res;
 }
 
 static IMP g_orig_stringWithFileEncErr = nullptr;
 static id hooked_stringWithFileEncErr(id self, SEL _cmd, NSString* path, NSStringEncoding enc, NSError** err) {
-    if (path && is_jb_cpath(path.UTF8String)) {
-        if (err) *err = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-        return nil;
+    if (path) {
+        const char* p = path.UTF8String;
+        if (is_jb_cpath(p)) {
+            if (err) *err = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
+            return nil;
+        }
+        if (match_mapped_bundle_kind(p) == FAKE_CODE_RESOURCES && g_sanitized_cr_bytes && g_sanitized_cr_len > 0) {
+            NSString* s = [[NSString alloc] initWithBytes:g_sanitized_cr_bytes length:g_sanitized_cr_len encoding:enc];
+            if (s) {
+                return [self isSubclassOfClass:[NSMutableString class]] ? [s mutableCopy] : s;
+            }
+        }
     }
     return g_orig_stringWithFileEncErr
         ? ((id (*)(id, SEL, NSString*, NSStringEncoding, NSError**))g_orig_stringWithFileEncErr)(self, _cmd, path, enc, err)
@@ -1278,8 +2733,22 @@ static bool caller_is_uikit(const void* retAddr) {
     Dl_info info{};
     int ok = orig_dladdr ? orig_dladdr(retAddr, &info) : dladdr(retAddr, &info);
     if (ok != 0 && info.dli_fname) {
-        if (strncmp(info.dli_fname, "/System/", 8) == 0 ||
-            strncmp(info.dli_fname, "/usr/lib/", 9) == 0) {
+        // 排除 Foundation(KVC) / CoreFoundation(__invoking___/NSInvocation) / libobjc(performSelector:)
+        if (strstr(info.dli_fname, "Foundation.framework") != nullptr ||
+            strstr(info.dli_fname, "CoreFoundation.framework") != nullptr ||
+            strstr(info.dli_fname, "libobjc.") != nullptr) {
+            return false;
+        }
+        // 仅放行真实 UIKit/窗口合成系统框架
+        if (strstr(info.dli_fname, "UIKitCore") != nullptr ||
+            strstr(info.dli_fname, "UIKit.framework") != nullptr ||
+            strstr(info.dli_fname, "UIKitServices") != nullptr ||
+            strstr(info.dli_fname, "QuartzCore") != nullptr ||
+            strstr(info.dli_fname, "FrontBoardServices") != nullptr ||
+            strstr(info.dli_fname, "BoardServices") != nullptr ||
+            strstr(info.dli_fname, "BackBoardServices") != nullptr ||
+            strstr(info.dli_fname, "SpringBoardServices") != nullptr ||
+            strstr(info.dli_fname, "TextInputUI") != nullptr) {
             return true;
         }
     }
@@ -1289,17 +2758,52 @@ static bool caller_is_uikit(const void* retAddr) {
 static NSArray<UIWindow*>* filter_hidden_windows(NSArray<UIWindow*>* wins) {
     if (!wins || wins.count == 0) return wins;
     bool hasHidden = false;
-    for (UIWindow* w in wins) {
-        if (is_hidden_window(w)) { hasHidden = true; break; }
+    for (id w in wins) {
+        if ([w isKindOfClass:[UIWindow class]] && is_hidden_window(w)) { hasHidden = true; break; }
     }
     if (!hasHidden) return wins;
     NSMutableArray<UIWindow*>* res = [NSMutableArray arrayWithCapacity:wins.count];
-    for (UIWindow* w in wins) {
-        if (!is_hidden_window(w)) {
+    for (id w in wins) {
+        if (!([w isKindOfClass:[UIWindow class]] && is_hidden_window(w))) {
             [res addObject:w];
         }
     }
     return res;
+}
+
+static id filter_hidden_windows_recursive(id val, int depth) {
+    if (!val || depth > 3) return val;
+    if ([val isKindOfClass:[NSArray class]]) {
+        NSArray* arr = (NSArray*)val;
+        bool changed = false;
+        NSMutableArray* out = [NSMutableArray arrayWithCapacity:arr.count];
+        for (id item in arr) {
+            if ([item isKindOfClass:[UIWindow class]] && is_hidden_window(item)) {
+                changed = true;
+                continue;
+            }
+            id sub = filter_hidden_windows_recursive(item, depth + 1);
+            if (sub != item) changed = true;
+            if (sub) [out addObject:sub];
+        }
+        return changed ? out : val;
+    }
+    if ([val isKindOfClass:[NSSet class]]) {
+        NSSet* set = (NSSet*)val;
+        bool changed = false;
+        NSMutableSet* out = [NSMutableSet setWithCapacity:set.count];
+        for (id item in set) {
+            if ([item isKindOfClass:[UIWindow class]] && is_hidden_window(item)) {
+                changed = true;
+                continue;
+            }
+            id sub = filter_hidden_windows_recursive(item, depth + 1);
+            if (sub != item) changed = true;
+            if (sub) [out addObject:sub];
+        }
+        return changed ? out : val;
+    }
+    return val;
 }
 
 static IMP g_orig_app_windows = nullptr;
@@ -1358,6 +2862,72 @@ static UIWindow* hooked_scene_keyWindow(id self, SEL _cmd) {
         : nil;
     return pick_visible_non_hidden_window(wins);
 }
+
+static id filter_kvc_window_result(id self, NSString* key, id res, bool isScene) {
+    if (!res || !key || g_hidden_win_active.load(std::memory_order_acquire) == 0) return res;
+    if ([key isEqualToString:@"windows"] || [key containsString:@"windows"]) {
+        return filter_hidden_windows_recursive(res, 0);
+    }
+    if (([key isEqualToString:@"keyWindow"] || [key hasSuffix:@".keyWindow"]) &&
+        [res isKindOfClass:[UIWindow class]] && is_hidden_window(res)) {
+        NSArray<UIWindow*>* wins = nullptr;
+        if (isScene) {
+            wins = g_orig_scene_windows
+                ? ((NSArray<UIWindow*>* (*)(id, SEL))g_orig_scene_windows)(self, @selector(windows))
+                : nil;
+        } else {
+            wins = g_orig_app_windows
+                ? ((NSArray<UIWindow*>* (*)(id, SEL))g_orig_app_windows)(self, @selector(windows))
+                : nil;
+        }
+        return pick_visible_non_hidden_window(wins);
+    }
+    return res;
+}
+
+static IMP g_orig_app_valueForKey = nullptr;
+static id hooked_app_valueForKey(id self, SEL _cmd, NSString* key) {
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    id res = g_orig_app_valueForKey
+        ? ((id (*)(id, SEL, NSString*))g_orig_app_valueForKey)(self, _cmd, key)
+        : nil;
+    if (!guard.first || caller_is_uikit(__builtin_return_address(0))) return res;
+    return filter_kvc_window_result(self, key, res, false);
+}
+
+static IMP g_orig_app_valueForKeyPath = nullptr;
+static id hooked_app_valueForKeyPath(id self, SEL _cmd, NSString* keyPath) {
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    id res = g_orig_app_valueForKeyPath
+        ? ((id (*)(id, SEL, NSString*))g_orig_app_valueForKeyPath)(self, _cmd, keyPath)
+        : nil;
+    if (!guard.first || caller_is_uikit(__builtin_return_address(0))) return res;
+    return filter_kvc_window_result(self, keyPath, res, false);
+}
+
+static IMP g_orig_scene_valueForKey = nullptr;
+static id hooked_scene_valueForKey(id self, SEL _cmd, NSString* key) {
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    id res = g_orig_scene_valueForKey
+        ? ((id (*)(id, SEL, NSString*))g_orig_scene_valueForKey)(self, _cmd, key)
+        : nil;
+    if (!guard.first || caller_is_uikit(__builtin_return_address(0))) return res;
+    return filter_kvc_window_result(self, key, res, true);
+}
+
+static IMP g_orig_scene_valueForKeyPath = nullptr;
+static id hooked_scene_valueForKeyPath(id self, SEL _cmd, NSString* keyPath) {
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    id res = g_orig_scene_valueForKeyPath
+        ? ((id (*)(id, SEL, NSString*))g_orig_scene_valueForKeyPath)(self, _cmd, keyPath)
+        : nil;
+    if (!guard.first || caller_is_uikit(__builtin_return_address(0))) return res;
+    return filter_kvc_window_result(self, keyPath, res, true);
+}
 #endif // ENABLE_WINDOW_HIDE
 
 static NSString* upper_md5_hex(const void* data, CC_LONG len) {
@@ -1373,12 +2943,38 @@ static NSString* upper_md5_hex(const void* data, CC_LONG len) {
     return s;
 }
 
+static dispatch_semaphore_t get_sdk_wake_sem(void) {
+    static dispatch_semaphore_t s_sem = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s_sem = dispatch_semaphore_create(0);
+    });
+    return s_sem;
+}
+
+static void signal_sdk_guard_watcher(void) {
+    dispatch_semaphore_signal(get_sdk_wake_sem());
+}
+
+static std::atomic<bool> g_sdk_watcher_running{false};
+static std::atomic<bool> g_sdk_async_pending{false};
+
 static void on_dyld_image_added(const struct mach_header* mh, intptr_t slide) {
+    (void)mh;
     (void)slide;
-    Dl_info info{};
-    int ok = orig_dladdr ? orig_dladdr(mh, &info) : dladdr(mh, &info);
-    if (ok != 0 && info.dli_fname && strstr(info.dli_fname, "UnityFramework") != nullptr) {
-        install_sdk_guards();
+    if (is_sdk_guards_installed()) return;
+    // 严禁在 dyld 回调持锁期间同步调用 install_sdk_guards()/dladdr()，避免 AB-BA 死锁
+    signal_sdk_guard_watcher();
+    if (!g_sdk_watcher_running.load(std::memory_order_acquire)) {
+        bool expected = false;
+        if (g_sdk_async_pending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+                g_sdk_async_pending.store(false, std::memory_order_release);
+                if (!is_sdk_guards_installed()) {
+                    install_sdk_guards();
+                }
+            });
+        }
     }
 }
 
@@ -1435,6 +3031,9 @@ void install_l1_env_guards() {
                 strlcpy(g_self_image_base, bname, sizeof(g_self_image_base));
             }
         }
+        if (g_self_mh) {
+            inspect_image_segments(g_self_mh, g_self_vm_segs, 8, &g_self_vm_seg_count, nullptr);
+        }
 
         // +load 阶段立即对齐原版签名 MD5 基线（不依赖 UnityFramework）
         NSString* cmsMd5 = upper_md5_hex(kOrigCmsPayload, sizeof(kOrigCmsPayload));
@@ -1446,24 +3045,6 @@ void install_l1_env_guards() {
         [ud setObject:entMd5 forKey:@"HistoricEntitlementBlobMD5"];
         [ud synchronize];
 
-        NSString* execPath = [[NSBundle mainBundle] executablePath];
-        if (execPath.length > 0 && execPath.length < sizeof(g_main_exec_path)) {
-            strlcpy(g_main_exec_path, execPath.UTF8String, sizeof(g_main_exec_path));
-        }
-        // v3.8 Pro 补：数美 SmAppCollector 用 fopen/fread 读主二进制 → 原版(cryptid=1)影子文件
-        // 只有 ADD_ON_SHUMEI=1 才需要这个文件；=0 时不再写 tmp/balls_shadow.bin（沙盒残留指纹）
-#if ADD_ON_SHUMEI
-        {
-            NSString* sh = [NSTemporaryDirectory() stringByAppendingPathComponent:@"balls_shadow.bin"];
-            NSData* shData = [NSData dataWithBytes:kOrigBallsBin length:kOrigBallsBin_len];
-            if (shData && [shData writeToFile:sh atomically:YES] && sh.length < sizeof(g_balls_shadow)) {
-                strlcpy(g_balls_shadow, sh.UTF8String, sizeof(g_balls_shadow));
-            }
-        }
-#endif
-        bob_log::logf("[AC-BYPASS] L1 env guards active; build=bisect0 shadow=%s", g_balls_shadow);
-        bob_log::logf("[AC-BYPASS] L1 switches: ENV=%d G_DYLD=%d G_PROC=%d G_FILE=%d REBINDS=%d NTES_SWZ=%d",
-                      ENABLE_L1_ENV_GUARDS, L1_G_DYLD, L1_G_PROC, L1_G_FILE, ADD_ON_REBINDS, ENABLE_NTES_SWIZZLE);
         // 预先通过 dlsym 解析真实系统地址，防止 orig_* 指向某镜像的 stub_helper 触发 dyld_stub_binder 覆写回原地址
         orig_dyld_image_count = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "_dyld_image_count");
         orig_dyld_get_image_name = (const char* (*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
@@ -1472,6 +3053,16 @@ void install_l1_env_guards() {
         orig_dyld_register_func_for_add_image = (void (*)(void (*)(const struct mach_header*, intptr_t)))dlsym(RTLD_DEFAULT, "_dyld_register_func_for_add_image");
         orig_task_info = (kern_return_t (*)(task_name_t, task_flavor_t, task_info_t, mach_msg_type_number_t*))dlsym(RTLD_DEFAULT, "task_info");
         orig_dladdr = (int (*)(const void*, Dl_info*))dlsym(RTLD_DEFAULT, "dladdr");
+#if ENABLE_VM_REGION_HOOK
+        orig_vm_region_64 = (kern_return_t (*)(vm_map_t, vm_address_t*, vm_size_t*, vm_region_flavor_t,
+                                              vm_region_info_t, mach_msg_type_number_t*, mach_port_t*))dlsym(RTLD_DEFAULT, "vm_region_64");
+        orig_vm_region_recurse_64 = (kern_return_t (*)(vm_map_t, vm_address_t*, vm_size_t*, uint32_t*,
+                                                      vm_region_recurse_info_t, mach_msg_type_number_t*))dlsym(RTLD_DEFAULT, "vm_region_recurse_64");
+        orig_mach_vm_region = (kern_return_t (*)(vm_map_t, mach_vm_address_t*, mach_vm_size_t*, vm_region_flavor_t,
+                                                vm_region_info_t, mach_msg_type_number_t*, mach_port_t*))dlsym(RTLD_DEFAULT, "mach_vm_region");
+        orig_mach_vm_region_recurse = (kern_return_t (*)(vm_map_t, mach_vm_address_t*, mach_vm_size_t*, uint32_t*,
+                                                        vm_region_recurse_info_t, mach_msg_type_number_t*))dlsym(RTLD_DEFAULT, "mach_vm_region_recurse");
+#endif
         orig_sysctl = (int (*)(int*, u_int, void*, size_t*, void*, size_t))dlsym(RTLD_DEFAULT, "sysctl");
         orig_isatty = (int (*)(int))dlsym(RTLD_DEFAULT, "isatty");
         orig_getppid = (pid_t (*)(void))dlsym(RTLD_DEFAULT, "getppid");
@@ -1480,6 +3071,7 @@ void install_l1_env_guards() {
         orig_lstat = (int (*)(const char*, struct stat*))dlsym(RTLD_DEFAULT, "lstat");
         orig_access = (int (*)(const char*, int))dlsym(RTLD_DEFAULT, "access");
         orig_fopen = (FILE* (*)(const char*, const char*))dlsym(RTLD_DEFAULT, "fopen");
+        orig_fclose = (int (*)(FILE*))dlsym(RTLD_DEFAULT, "fclose");
         orig_opendir = (DIR* (*)(const char*))dlsym(RTLD_DEFAULT, "opendir");
         orig_open = (int (*)(const char*, int, ...))dlsym(RTLD_DEFAULT, "open");
         orig_openat = (int (*)(int, const char*, int, ...))dlsym(RTLD_DEFAULT, "openat");
@@ -1487,6 +3079,7 @@ void install_l1_env_guards() {
         orig_pread = (ssize_t (*)(int, void*, size_t, off_t))dlsym(RTLD_DEFAULT, "pread");
         orig_lseek = (off_t (*)(int, off_t, int))dlsym(RTLD_DEFAULT, "lseek");
         orig_fstat = (int (*)(int, struct stat*))dlsym(RTLD_DEFAULT, "fstat");
+        orig_fcntl = (int (*)(int, int, ...))dlsym(RTLD_DEFAULT, "fcntl");
         orig_mmap = (void* (*)(void*, size_t, int, int, int, off_t))dlsym(RTLD_DEFAULT, "mmap");
         orig_close = (int (*)(int))dlsym(RTLD_DEFAULT, "close");
         orig_sysctlbyname = (int (*)(const char*, void*, size_t*, void*, size_t))dlsym(RTLD_DEFAULT, "sysctlbyname");
@@ -1498,76 +3091,125 @@ void install_l1_env_guards() {
         orig_getifaddrs = (int (*)(struct ifaddrs**))dlsym(RTLD_DEFAULT, "getifaddrs");
         orig_copyProxySettings = (CFDictionaryRef (*)(void))dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
         orig_CFBundleGetInfoDictionary = (CFDictionaryRef (*)(CFBundleRef))dlsym(RTLD_DEFAULT, "CFBundleGetInfoDictionary");
+#if ENABLE_SIG_ENT_COMPAT
+        orig_SecTaskCopyValueForEntitlement = (CFTypeRef (*)(void*, CFStringRef, CFErrorRef*))dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+        orig_SecTaskCopyValuesForEntitlements = (CFDictionaryRef (*)(void*, CFArrayRef, CFErrorRef*))dlsym(RTLD_DEFAULT, "SecTaskCopyValuesForEntitlements");
+        orig_SecTaskCopySigningIdentifier = (CFStringRef (*)(void*, CFErrorRef*))dlsym(RTLD_DEFAULT, "SecTaskCopySigningIdentifier");
+        orig_csops = (int (*)(pid_t, unsigned int, void*, size_t))dlsym(RTLD_DEFAULT, "csops");
+        orig_csops_audittoken = (int (*)(pid_t, unsigned int, void*, size_t, void*))dlsym(RTLD_DEFAULT, "csops_audittoken");
+#endif
 #if ENABLE_IMP_HOOK
         orig_class_getMethodImplementation = (IMP (*)(Class, SEL))dlsym(RTLD_DEFAULT, "class_getMethodImplementation");
 #endif
+
+        init_bundle_compat_assets();
+#if ENABLE_SIG_ENT_COMPAT
+        init_sig_ent_compat();
+#endif
 #if ENABLE_MAIN_HEADER_COMPAT
         init_orig_balls_compat_image();
+        if (g_real_main_mh) {
+            SelfVmSeg mainSegs[8] = {};
+            int mainSegN = 0;
+            inspect_image_segments(g_real_main_mh, mainSegs, 8, &mainSegN, &g_real_main_text_end);
+            uintptr_t maxEnd = g_real_main_text_end;
+            for (int i = 0; i < mainSegN; i++) {
+                if (mainSegs[i].end > maxEnd) maxEnd = mainSegs[i].end;
+            }
+            g_real_main_img_end = maxEnd;
+        }
 #endif
 
+        bob_log::logf("[AC-BYPASS] L1 env guards active; shadow=%s info=%s cr=%s uf_crypt=%d",
+                      g_balls_shadow, g_info_shadow, g_cr_shadow, g_uf_patch_cryptid ? 1 : 0);
+        bob_log::logf("[AC-BYPASS] L1 switches: ENV=%d G_DYLD=%d G_PROC=%d G_FILE=%d REBINDS=%d IFADDRS=%d SHUMEI=%d SWZ_BOTH=%d VM_REG=%d SIG_ENT=%d",
+                      ENABLE_L1_ENV_GUARDS, L1_G_DYLD, L1_G_PROC, L1_G_FILE, ADD_ON_REBINDS,
+                      ENABLE_IFADDRS_HOOK, ADD_ON_SHUMEI, ADD_ON_SWZ_BOTH, ENABLE_VM_REGION_HOOK, ENABLE_SIG_ENT_COMPAT);
+
 #if ENABLE_L1_ENV_GUARDS
-        struct rebinding rebinds[] = {
+        struct rebinding rebinds[64];
+        size_t nRebinds = 0;
+        auto pushRebind = [&](const char* name, void* hook, void** origPtr) {
+            if (nRebinds < sizeof(rebinds) / sizeof(rebinds[0])) {
+                rebinds[nRebinds++] = {name, hook, origPtr};
+            }
+        };
 #if L1_G_DYLD
 #if ADD_ON_DYLD_FIX
-            {"dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count},
-            {"dyld_get_image_name", (void*)hooked_dyld_get_image_name, (void**)&orig_dyld_get_image_name},
-            {"dyld_get_image_header", (void*)hooked_dyld_get_image_header, (void**)&orig_dyld_get_image_header},
-            {"dyld_get_image_vmaddr_slide", (void*)hooked_dyld_get_image_vmaddr_slide, (void**)&orig_dyld_get_image_vmaddr_slide},
+        pushRebind("dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count);
+        pushRebind("dyld_get_image_name", (void*)hooked_dyld_get_image_name, (void**)&orig_dyld_get_image_name);
+        pushRebind("dyld_get_image_header", (void*)hooked_dyld_get_image_header, (void**)&orig_dyld_get_image_header);
+        pushRebind("dyld_get_image_vmaddr_slide", (void*)hooked_dyld_get_image_vmaddr_slide, (void**)&orig_dyld_get_image_vmaddr_slide);
 #else
-            {"_dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count},
-            {"_dyld_get_image_name", (void*)hooked_dyld_get_image_name, (void**)&orig_dyld_get_image_name},
-            {"_dyld_get_image_header", (void*)hooked_dyld_get_image_header, (void**)&orig_dyld_get_image_header},
-            {"_dyld_get_image_vmaddr_slide", (void*)hooked_dyld_get_image_vmaddr_slide, (void**)&orig_dyld_get_image_vmaddr_slide},
+        pushRebind("_dyld_image_count", (void*)hooked_dyld_image_count, (void**)&orig_dyld_image_count);
+        pushRebind("_dyld_get_image_name", (void*)hooked_dyld_get_image_name, (void**)&orig_dyld_get_image_name);
+        pushRebind("_dyld_get_image_header", (void*)hooked_dyld_get_image_header, (void**)&orig_dyld_get_image_header);
+        pushRebind("_dyld_get_image_vmaddr_slide", (void*)hooked_dyld_get_image_vmaddr_slide, (void**)&orig_dyld_get_image_vmaddr_slide);
 #endif
-            {"_dyld_register_func_for_add_image", (void*)hooked_dyld_register_func_for_add_image, (void**)&orig_dyld_register_func_for_add_image},
-            {"task_info", (void*)hooked_task_info, (void**)&orig_task_info},
-            {"dladdr", (void*)hooked_dladdr, (void**)&orig_dladdr},
+        pushRebind("_dyld_register_func_for_add_image", (void*)hooked_dyld_register_func_for_add_image, (void**)&orig_dyld_register_func_for_add_image);
+        pushRebind("task_info", (void*)hooked_task_info, (void**)&orig_task_info);
+        pushRebind("dladdr", (void*)hooked_dladdr, (void**)&orig_dladdr);
+#if ENABLE_VM_REGION_HOOK
+        if (orig_vm_region_64) pushRebind("vm_region_64", (void*)hooked_vm_region_64, (void**)&orig_vm_region_64);
+        if (orig_vm_region_recurse_64) pushRebind("vm_region_recurse_64", (void*)hooked_vm_region_recurse_64, (void**)&orig_vm_region_recurse_64);
+        if (orig_mach_vm_region) pushRebind("mach_vm_region", (void*)hooked_mach_vm_region, (void**)&orig_mach_vm_region);
+        if (orig_mach_vm_region_recurse) pushRebind("mach_vm_region_recurse", (void*)hooked_mach_vm_region_recurse, (void**)&orig_mach_vm_region_recurse);
+#endif
 #endif // L1_G_DYLD
 #if L1_G_PROC
-            {"sysctl", (void*)hooked_sysctl, (void**)&orig_sysctl},
-            {"isatty", (void*)hooked_isatty, (void**)&orig_isatty},
-            {"getppid", (void*)hooked_getppid, (void**)&orig_getppid},
-            {"ioctl", (void*)hooked_ioctl, (void**)&orig_ioctl},
+        pushRebind("sysctl", (void*)hooked_sysctl, (void**)&orig_sysctl);
+        pushRebind("isatty", (void*)hooked_isatty, (void**)&orig_isatty);
+        pushRebind("getppid", (void*)hooked_getppid, (void**)&orig_getppid);
+        pushRebind("ioctl", (void*)hooked_ioctl, (void**)&orig_ioctl);
 #endif // L1_G_PROC
 #if L1_G_FILE
-            {"stat", (void*)hooked_stat, (void**)&orig_stat},
-            {"lstat", (void*)hooked_lstat, (void**)&orig_lstat},
-            {"access", (void*)hooked_access, (void**)&orig_access},
-            {"fopen", (void*)hooked_fopen, (void**)&orig_fopen},
-            {"opendir", (void*)hooked_opendir, (void**)&orig_opendir},
-            {"readdir", (void*)hooked_readdir, (void**)&orig_readdir},
-            {"open", (void*)hooked_open, (void**)&orig_open},
-            {"openat", (void*)hooked_openat, (void**)&orig_openat},
-            {"read", (void*)hooked_read, (void**)&orig_read},
-            {"pread", (void*)hooked_pread, (void**)&orig_pread},
-            {"lseek", (void*)hooked_lseek, (void**)&orig_lseek},
-            {"fstat", (void*)hooked_fstat, (void**)&orig_fstat},
-            {"mmap", (void*)hooked_mmap, (void**)&orig_mmap},
-            {"close", (void*)hooked_close, (void**)&orig_close},
+        pushRebind("stat", (void*)hooked_stat, (void**)&orig_stat);
+        pushRebind("lstat", (void*)hooked_lstat, (void**)&orig_lstat);
+        pushRebind("access", (void*)hooked_access, (void**)&orig_access);
+        pushRebind("fopen", (void*)hooked_fopen, (void**)&orig_fopen);
+        pushRebind("fclose", (void*)hooked_fclose, (void**)&orig_fclose);
+        pushRebind("opendir", (void*)hooked_opendir, (void**)&orig_opendir);
+        pushRebind("readdir", (void*)hooked_readdir, (void**)&orig_readdir);
+        pushRebind("open", (void*)hooked_open, (void**)&orig_open);
+        pushRebind("openat", (void*)hooked_openat, (void**)&orig_openat);
+        pushRebind("read", (void*)hooked_read, (void**)&orig_read);
+        pushRebind("pread", (void*)hooked_pread, (void**)&orig_pread);
+        pushRebind("lseek", (void*)hooked_lseek, (void**)&orig_lseek);
+        pushRebind("fstat", (void*)hooked_fstat, (void**)&orig_fstat);
+        pushRebind("fcntl", (void*)hooked_fcntl, (void**)&orig_fcntl);
+        pushRebind("mmap", (void*)hooked_mmap, (void**)&orig_mmap);
+        pushRebind("close", (void*)hooked_close, (void**)&orig_close);
 #endif // L1_G_FILE
 #if ADD_ON_NSBUNDLE
-            {"CFBundleGetInfoDictionary", (void*)hooked_CFBundleGetInfoDictionary, (void**)&orig_CFBundleGetInfoDictionary},
+        pushRebind("CFBundleGetInfoDictionary", (void*)hooked_CFBundleGetInfoDictionary, (void**)&orig_CFBundleGetInfoDictionary);
+#endif
+#if ENABLE_SIG_ENT_COMPAT
+        if (orig_SecTaskCopyValueForEntitlement) pushRebind("SecTaskCopyValueForEntitlement", (void*)hooked_SecTaskCopyValueForEntitlement, (void**)&orig_SecTaskCopyValueForEntitlement);
+        if (orig_SecTaskCopyValuesForEntitlements) pushRebind("SecTaskCopyValuesForEntitlements", (void*)hooked_SecTaskCopyValuesForEntitlements, (void**)&orig_SecTaskCopyValuesForEntitlements);
+        if (orig_SecTaskCopySigningIdentifier) pushRebind("SecTaskCopySigningIdentifier", (void*)hooked_SecTaskCopySigningIdentifier, (void**)&orig_SecTaskCopySigningIdentifier);
+        if (orig_csops) pushRebind("csops", (void*)hooked_csops, (void**)&orig_csops);
+        if (orig_csops_audittoken) pushRebind("csops_audittoken", (void*)hooked_csops_audittoken, (void**)&orig_csops_audittoken);
 #endif
 #if ADD_ON_REBINDS
-            {"sysctlbyname", (void*)hooked_sysctlbyname, (void**)&orig_sysctlbyname},
-            {"getenv", (void*)hooked_getenv, (void**)&orig_getenv},
-            {"readlink", (void*)hooked_readlink, (void**)&orig_readlink},
-            {"statfs", (void*)hooked_statfs, (void**)&orig_statfs},
-            {"dlopen", (void*)hooked_dlopen, (void**)&orig_dlopen},
-            {"CFNetworkCopySystemProxySettings", (void*)hooked_copyProxySettings, (void**)&orig_copyProxySettings},
+        pushRebind("sysctlbyname", (void*)hooked_sysctlbyname, (void**)&orig_sysctlbyname);
+        pushRebind("getenv", (void*)hooked_getenv, (void**)&orig_getenv);
+        pushRebind("readlink", (void*)hooked_readlink, (void**)&orig_readlink);
+        pushRebind("statfs", (void*)hooked_statfs, (void**)&orig_statfs);
+        pushRebind("dlopen", (void*)hooked_dlopen, (void**)&orig_dlopen);
+        pushRebind("CFNetworkCopySystemProxySettings", (void*)hooked_copyProxySettings, (void**)&orig_copyProxySettings);
 #endif
 #if ENABLE_IFADDRS_HOOK
-            {"getifaddrs", (void*)hooked_getifaddrs, (void**)&orig_getifaddrs},
+        pushRebind("getifaddrs", (void*)hooked_getifaddrs, (void**)&orig_getifaddrs);
 #endif
 #if ENABLE_IMP_HOOK
-            {"class_getMethodImplementation", (void*)hooked_class_getMethodImplementation, (void**)&orig_class_getMethodImplementation},
+        pushRebind("class_getMethodImplementation", (void*)hooked_class_getMethodImplementation, (void**)&orig_class_getMethodImplementation);
 #endif
-        };
-        rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
+        rebind_symbols(rebinds, nRebinds);
 #endif // ENABLE_L1_ENV_GUARDS
     });
 
-    // 在 l1Once 块外注册 dyld 回调：若 UnityFramework 已加载，同步回调触发 install_sdk_guards 不会重入死锁 l1Once
+    // 预初始化唤醒信号量，避免 dyld 回调内首次触发 dispatch_once；回调只发信号/异步派发，不持 dyld 锁重入
+    (void)get_sdk_wake_sem();
     static dispatch_once_t addImgOnce;
     dispatch_once(&addImgOnce, ^{
         if (orig_dyld_register_func_for_add_image) {
@@ -1641,19 +3283,22 @@ static void patch_ret_zero_export(const char* name) {
                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
     if (kr != KERN_SUCCESS) {
         bob_log::logf("[AC-BYPASS] vm_protect %s fail kr=%d", name, (int)kr);
+        return;
     }
     uint32_t* ins = (uint32_t*)p;
     ins[0] = 0x52800000u;   // mov w0, #0
     ins[1] = 0xd65f03c0u;   // ret
     sys_icache_invalidate(p, 8);   // iOS SDK 无 ___clear_cache，用 libkern 的
+    (void)vm_protect(mach_task_self(), (vm_address_t)page, 0x4000, FALSE,
+                     VM_PROT_READ | VM_PROT_EXECUTE);
     bob_log::logf("[AC-BYPASS] patched %s at %p (kr=%d)", name, p, (int)kr);
 }
 
-// 数美 SmAppCollector getExecuteFilePath → 影子副本（原版 balls + cryptid=1）
+// 数美 SmAppCollector getExecuteFilePath → 返回真实 .app 内主程序路径（底层 open/fopen/stat/fcntl 已透明映射原版 balls）
 static IMP g_orig_sm_exec_path = nullptr;
 static NSString* hooked_sm_exec_path(id self, SEL _cmd) {
     ac_probe_log("sm getExecuteFilePath");
-    if (g_balls_shadow[0]) return [NSString stringWithUTF8String:g_balls_shadow];
+    if (g_main_exec_path[0]) return [NSString stringWithUTF8String:g_main_exec_path];
     return g_orig_sm_exec_path ? ((id (*)(id, SEL))g_orig_sm_exec_path)(self, _cmd) : nil;
 }
 
@@ -1790,20 +3435,46 @@ static void swizzle_inst_method(const char* clsName, const char* selName, IMP ne
     ac_swz_record(clsName, s, old ? old : prev, newImp);
 }
 
-// 类方法/实例方法都试（不知道某个布尔位是 + 还是 -）
-static void swizzle_both(const char* clsName, const char* selName, IMP newImp) {
+static void swizzle_own_inst_method(const char* clsName, const char* selName, IMP newImp, IMP* outOrig = nullptr) {
     Class c = objc_getClass(clsName);
     if (!c) return;
     SEL s = sel_registerName(selName);
+    Method m = class_getInstanceMethod(c, s);
+    if (!m) return;
+    IMP prev = method_getImplementation(m);
+    if (prev == newImp) return;
+    const char* types = method_getTypeEncoding(m);
+    if (class_addMethod(c, s, newImp, types)) {
+        if (outOrig) *outOrig = prev;
+        ac_swz_record(clsName, s, prev, newImp);
+    } else {
+        if (outOrig) *outOrig = prev;
+        IMP old = method_setImplementation(m, newImp);
+        if (outOrig && old) *outOrig = old;
+        ac_swz_record(clsName, s, old ? old : prev, newImp);
+    }
+}
+
+// 类方法/实例方法都试（不知道某个布尔位是 + 还是 -）
+static void swizzle_both(const char* clsName, const char* selName, IMP newImp) {
+    Class c = objc_getClass(clsName);
+    if (!c || c == [NSObject class]) return;
+    SEL s = sel_registerName(selName);
     Method mc = class_getClassMethod(c, s);
-    if (mc && method_getImplementation(mc) != newImp) {
-        IMP old = method_setImplementation(mc, newImp);
-        ac_swz_record(clsName, s, old, newImp);
+    if (mc) {
+        IMP prev = method_getImplementation(mc);
+        if (prev != newImp) {
+            IMP old = method_setImplementation(mc, newImp);
+            ac_swz_record(clsName, s, old ? old : prev, newImp);
+        }
     }
     Method mi = class_getInstanceMethod(c, s);
-    if (mi && method_getImplementation(mi) != newImp) {
-        IMP old = method_setImplementation(mi, newImp);
-        ac_swz_record(clsName, s, old, newImp);
+    if (mi) {
+        IMP prev = method_getImplementation(mi);
+        if (prev != newImp) {
+            IMP old = method_setImplementation(mi, newImp);
+            ac_swz_record(clsName, s, old ? old : prev, newImp);
+        }
     }
 }
 
@@ -1903,20 +3574,46 @@ void start_early_sdk_guard_poll() {
     if (is_sdk_guards_installed()) return;
     static dispatch_once_t pollOnce;
     dispatch_once(&pollOnce, ^{
-        static dispatch_source_t s_poll = nullptr;
-        static std::atomic<int> s_ticks{0};
-        dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
-        s_poll = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-        dispatch_source_set_timer(s_poll, dispatch_time(DISPATCH_TIME_NOW, 0),
-                                  2 * NSEC_PER_MSEC, 1 * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(s_poll, ^{
-            if (is_sdk_guards_installed() || s_ticks.fetch_add(1, std::memory_order_relaxed) >= 15000) {
-                dispatch_source_cancel(s_poll);
-                return;
+        dispatch_semaphore_t sem = get_sdk_wake_sem();
+
+        NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+        id bundleObs = [nc addObserverForName:NSBundleDidLoadNotification
+                                       object:nil
+                                        queue:nil
+                                   usingBlock:^(NSNotification* note) {
+            (void)note;
+            if (!is_sdk_guards_installed()) {
+                install_sdk_guards();
             }
-            install_sdk_guards();
+            dispatch_semaphore_signal(sem);
+        }];
+        id launchObs = [nc addObserverForName:UIApplicationDidFinishLaunchingNotification
+                                       object:nil
+                                        queue:nil
+                                   usingBlock:^(NSNotification* note) {
+            (void)note;
+            if (!is_sdk_guards_installed()) {
+                install_sdk_guards();
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+
+        dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
+        g_sdk_watcher_running.store(true, std::memory_order_release);
+        dispatch_async(q, ^{
+            @autoreleasepool {
+                for (int round = 0; round < 150; round++) {
+                    if (is_sdk_guards_installed()) break;
+                    install_sdk_guards();
+                    if (is_sdk_guards_installed()) break;
+                    // 由 on_dyld_image_added / NSBundleDidLoadNotification 立即唤醒，200ms 兜底检查（最多 30s）
+                    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC));
+                }
+                g_sdk_watcher_running.store(false, std::memory_order_release);
+                [nc removeObserver:bundleObs];
+                [nc removeObserver:launchObs];
+            }
         });
-        dispatch_resume(s_poll);
     });
 }
 
@@ -1940,6 +3637,7 @@ void install_guards(const char* orig_bundle_id) {
         swizzle_inst_method("NSBundle", "infoDictionary", (IMP)hooked_infoDictionary, &g_orig_infoDictionary);
         swizzle_inst_method("NSBundle", "objectForInfoDictionaryKey:", (IMP)hooked_objectForInfoKey, &g_orig_objectForInfoKey);
 
+        swizzle_inst_method("UIApplication", "canOpenURL:", (IMP)hooked_canOpenURL, &g_orig_canOpenURL);
         swizzle_inst_method("UIApplication", "openURL:options:completionHandler:", (IMP)hooked_openURLOptions, &g_orig_openURLOptions);
 
         swizzle_inst_method("NSFileManager", "fileExistsAtPath:", (IMP)hooked_fileExists, &g_orig_fileExists);
@@ -1965,8 +3663,12 @@ void install_guards(const char* orig_bundle_id) {
         init_uikit_text_range();
         swizzle_inst_method("UIApplication", "windows", (IMP)hooked_app_windows, &g_orig_app_windows);
         swizzle_inst_method("UIApplication", "keyWindow", (IMP)hooked_app_keyWindow, &g_orig_app_keyWindow);
+        swizzle_own_inst_method("UIApplication", "valueForKey:", (IMP)hooked_app_valueForKey, &g_orig_app_valueForKey);
+        swizzle_own_inst_method("UIApplication", "valueForKeyPath:", (IMP)hooked_app_valueForKeyPath, &g_orig_app_valueForKeyPath);
         swizzle_inst_method("UIWindowScene", "windows", (IMP)hooked_scene_windows, &g_orig_scene_windows);
         swizzle_inst_method("UIWindowScene", "keyWindow", (IMP)hooked_scene_keyWindow, &g_orig_scene_keyWindow);
+        swizzle_own_inst_method("UIWindowScene", "valueForKey:", (IMP)hooked_scene_valueForKey, &g_orig_scene_valueForKey);
+        swizzle_own_inst_method("UIWindowScene", "valueForKeyPath:", (IMP)hooked_scene_valueForKeyPath, &g_orig_scene_valueForKeyPath);
 #endif
 
         install_sdk_guards();
