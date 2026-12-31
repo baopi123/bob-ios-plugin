@@ -145,11 +145,15 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
     if (dladdr(header, &info) == 0) return;
 
     // Skip our own plugin image and system shared cache images to avoid recursion or unnecessary faults.
+    int is_unity_fw = 0;
     if (info.dli_fname) {
         if (strstr(info.dli_fname, "libbob_plugin") != NULL) return;
         if (strncmp(info.dli_fname, "/System/", 8) == 0 ||
             strncmp(info.dli_fname, "/usr/lib/", 9) == 0) {
             return;
+        }
+        if (strstr(info.dli_fname, "UnityFramework") != NULL) {
+            is_unity_fw = 1;
         }
     }
 
@@ -187,7 +191,10 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
             for (uint32_t j = 0; j < cur_seg_cmd->nsects; j++) {
                 section_t *sect = (section_t *)(cur + sizeof(segment_command_t)) + j;
                 uint8_t type = sect->flags & SECTION_TYPE;
-                if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS) {
+                // UnityFramework 的 2054 个 __TEXT,__stubs 全部经由 __DATA,__la_symbol_ptr 调用；
+                // 其 __DATA,__got 槽位仅被运行时完整性模块按指针数据读取（a992c/a4348），保持原系统地址视图一致。
+                if (type == S_LAZY_SYMBOL_POINTERS ||
+                    (!is_unity_fw && type == S_NON_LAZY_SYMBOL_POINTERS)) {
                     perform_rebinding_with_section(rebindings, sect, slide, symtab, strtab, indirect_symtab);
                 }
             }
