@@ -382,6 +382,14 @@ static inline bool sdk_diag_should_sample(std::atomic<uint32_t>& ctr, uint32_t* 
     if (outHit) *outHit = n;
     return (n <= 5u) || (n == 10u) || (n == 25u) || (n == 50u) || (n == 100u) || (n == 500u) || (n == 2000u);
 }
+static inline bool sdk_diag_should_sample_5_50(std::atomic<uint32_t>& ctr, uint32_t* outHit = nullptr) {
+    uint32_t n = ctr.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if (outHit) *outHit = n;
+    return (n <= 5u) || ((n % 50u) == 0u);
+}
+static void sdk_diag_append_raw(char* dst, size_t cap, size_t* pos, const char* text);
+static void sdk_diag_copy_nsstring_utf8(NSString* s, size_t maxChars, char* out, size_t outSize);
+static void sdk_diag_format_compact_val(id val, char* out, size_t outSize);
 static inline const char* sdk_diag_basename(const char* p) {
     if (!p || !p[0]) return "(null)";
     const char* s = strrchr(p, '/');
@@ -1590,24 +1598,42 @@ static int (*orig_csops_audittoken)(pid_t, unsigned int, void*, size_t, void*) =
 static CFTypeRef hooked_SecTaskCopyValueForEntitlement(void* task, CFStringRef entitlement, CFErrorRef* error) {
     static thread_local int t_depth = 0;
     ReentryGuard guard(t_depth);
+#if ENABLE_SDK_DIAG
+    static std::atomic<uint32_t> s_st_val_hits{0};
+    auto logSecTaskVal = [&](const char* mode, int found, id retObj) {
+        uint32_t h = 0;
+        if (!compat_guard::sdk_diag_should_sample_5_50(s_st_val_hits, &h)) return;
+        int se = errno;
+        char kbuf[96] = {0};
+        char vbuf[96] = {0};
+        if (entitlement) {
+            NSString* ks = (__bridge NSString*)entitlement;
+            if ([ks isKindOfClass:[NSString class]]) {
+                compat_guard::sdk_diag_copy_nsstring_utf8(ks, 80, kbuf, sizeof(kbuf));
+            } else {
+                strlcpy(kbuf, "(non-str)", sizeof(kbuf));
+            }
+        } else {
+            strlcpy(kbuf, "(null)", sizeof(kbuf));
+        }
+        compat_guard::sdk_diag_format_compact_val(retObj, vbuf, sizeof(vbuf));
+        compat_guard::sdk_diag_logf("hook_sectask_val", "hit=%u mode=%s key=%s found=%d ret=%s",
+                                     h, mode, kbuf[0] ? kbuf : "?", found, vbuf[0] ? vbuf : "nil");
+        errno = se;
+    };
+#endif
     if (guard.first && g_orig_ent_dict) {
         if (error) *error = nullptr;
-        if (!entitlement) return nullptr;
+        if (!entitlement) {
+#if ENABLE_SDK_DIAG
+            logSecTaskVal("whitelist_null", 0, nil);
+#endif
+            return nullptr;
+        }
         NSString* key = (__bridge NSString*)entitlement;
         id val = g_orig_ent_dict[key];
 #if ENABLE_SDK_DIAG
-        static std::atomic<uint32_t> s_st_val{0};
-        uint32_t h = 0;
-        if (compat_guard::sdk_diag_should_sample(s_st_val, &h)) {
-            int se = errno;
-            char kbuf[64] = {0};
-            if ([key isKindOfClass:[NSString class]]) {
-                (void)[key getCString:kbuf maxLength:sizeof(kbuf) encoding:NSUTF8StringEncoding];
-            }
-            compat_guard::sdk_diag_logf("hook_sectask_val", "hit=%u mode=whitelist key=%s found=%d",
-                                         h, kbuf[0] ? kbuf : "?", val ? 1 : 0);
-            errno = se;
-        }
+        logSecTaskVal("whitelist", val ? 1 : 0, val);
 #endif
         return val ? CFRetain((__bridge CFTypeRef)val) : nullptr;
     }
@@ -1617,13 +1643,7 @@ static CFTypeRef hooked_SecTaskCopyValueForEntitlement(void* task, CFStringRef e
             [key isEqualToString:@"com.apple.security.get-task-allow"]) {
             if (error) *error = nullptr;
 #if ENABLE_SDK_DIAG
-            static std::atomic<uint32_t> s_st_gta{0};
-            uint32_t h = 0;
-            if (compat_guard::sdk_diag_should_sample(s_st_gta, &h)) {
-                int se = errno;
-                compat_guard::sdk_diag_logf("hook_sectask_val", "hit=%u mode=strip_gta ret=nil", h);
-                errno = se;
-            }
+            logSecTaskVal("strip_gta", 0, nil);
 #endif
             return nullptr;
         }
@@ -1633,13 +1653,7 @@ static CFTypeRef hooked_SecTaskCopyValueForEntitlement(void* task, CFStringRef e
         : nullptr;
 #if ENABLE_SDK_DIAG
     if (guard.first) {
-        static std::atomic<uint32_t> s_st_pass{0};
-        uint32_t h = 0;
-        if (compat_guard::sdk_diag_should_sample(s_st_pass, &h)) {
-            int se = errno;
-            compat_guard::sdk_diag_logf("hook_sectask_val", "hit=%u mode=pass nonnull=%d", h, res ? 1 : 0);
-            errno = se;
-        }
+        logSecTaskVal("pass", res ? 1 : 0, res ? (__bridge id)res : nil);
     }
 #endif
     return res;
@@ -1648,6 +1662,70 @@ static CFTypeRef hooked_SecTaskCopyValueForEntitlement(void* task, CFStringRef e
 static CFDictionaryRef hooked_SecTaskCopyValuesForEntitlements(void* task, CFArrayRef entitlements, CFErrorRef* error) {
     static thread_local int t_depth = 0;
     ReentryGuard guard(t_depth);
+#if ENABLE_SDK_DIAG
+    static std::atomic<uint32_t> s_st_vals_hits{0};
+    auto logSecTaskVals = [&](const char* mode, unsigned long reqCnt, NSDictionary* outDict) {
+        uint32_t h = 0;
+        if (!compat_guard::sdk_diag_should_sample_5_50(s_st_vals_hits, &h)) return;
+        int se = errno;
+        char reqBuf[192] = {0};
+        char retBuf[256] = {0};
+        if (!entitlements) {
+            strlcpy(reqBuf, "(all)", sizeof(reqBuf));
+        } else {
+            NSArray* reqKeys = (__bridge NSArray*)entitlements;
+            size_t rpos = 0;
+            NSUInteger shown = 0;
+            for (id k in reqKeys) {
+                if (shown >= 8 || rpos + 16 >= sizeof(reqBuf)) {
+                    if (reqKeys.count > shown) {
+                        compat_guard::sdk_diag_append_raw(reqBuf, sizeof(reqBuf), &rpos, ",...");
+                    }
+                    break;
+                }
+                if (shown > 0) compat_guard::sdk_diag_append_raw(reqBuf, sizeof(reqBuf), &rpos, ",");
+                char ktmp[64] = {0};
+                if ([k isKindOfClass:[NSString class]]) {
+                    compat_guard::sdk_diag_copy_nsstring_utf8((NSString*)k, 48, ktmp, sizeof(ktmp));
+                } else {
+                    strlcpy(ktmp, "(non-str)", sizeof(ktmp));
+                }
+                compat_guard::sdk_diag_append_raw(reqBuf, sizeof(reqBuf), &rpos, ktmp);
+                ++shown;
+            }
+        }
+        if (outDict && outDict.count > 0) {
+            size_t opos = 0;
+            NSUInteger shown = 0;
+            for (id k in outDict) {
+                if (shown >= 6 || opos + 24 >= sizeof(retBuf)) {
+                    if (outDict.count > shown) {
+                        compat_guard::sdk_diag_append_raw(retBuf, sizeof(retBuf), &opos, ",...");
+                    }
+                    break;
+                }
+                if (shown > 0) compat_guard::sdk_diag_append_raw(retBuf, sizeof(retBuf), &opos, ",");
+                char ktmp[64] = {0};
+                char vtmp[64] = {0};
+                if ([k isKindOfClass:[NSString class]]) {
+                    compat_guard::sdk_diag_copy_nsstring_utf8((NSString*)k, 48, ktmp, sizeof(ktmp));
+                } else {
+                    strlcpy(ktmp, "?", sizeof(ktmp));
+                }
+                compat_guard::sdk_diag_format_compact_val([outDict objectForKey:k], vtmp, sizeof(vtmp));
+                compat_guard::sdk_diag_append_raw(retBuf, sizeof(retBuf), &opos, ktmp);
+                compat_guard::sdk_diag_append_raw(retBuf, sizeof(retBuf), &opos, "=");
+                compat_guard::sdk_diag_append_raw(retBuf, sizeof(retBuf), &opos, vtmp);
+                ++shown;
+            }
+        }
+        compat_guard::sdk_diag_logf("hook_sectask_vals",
+                                     "hit=%u mode=%s req=%lu keys=[%s] ret=%lu vals={%s}",
+                                     h, mode, reqCnt, reqBuf,
+                                     (unsigned long)(outDict ? outDict.count : 0), retBuf);
+        errno = se;
+    };
+#endif
     if (guard.first && g_orig_ent_dict) {
         if (error) *error = nullptr;
         NSMutableDictionary* md = [NSMutableDictionary dictionary];
@@ -1665,14 +1743,7 @@ static CFDictionaryRef hooked_SecTaskCopyValuesForEntitlements(void* task, CFArr
             [md addEntriesFromDictionary:g_orig_ent_dict];
         }
 #if ENABLE_SDK_DIAG
-        static std::atomic<uint32_t> s_st_vals{0};
-        uint32_t h = 0;
-        if (compat_guard::sdk_diag_should_sample(s_st_vals, &h)) {
-            int se = errno;
-            compat_guard::sdk_diag_logf("hook_sectask_vals", "hit=%u mode=whitelist req=%lu ret=%lu",
-                                         h, reqCnt, (unsigned long)md.count);
-            errno = se;
-        }
+        logSecTaskVals("whitelist", reqCnt, md);
 #else
         (void)reqCnt;
 #endif
@@ -1688,13 +1759,8 @@ static CFDictionaryRef hooked_SecTaskCopyValuesForEntitlements(void* task, CFArr
     [md removeObjectForKey:@"get-task-allow"];
     [md removeObjectForKey:@"com.apple.security.get-task-allow"];
 #if ENABLE_SDK_DIAG
-    static std::atomic<uint32_t> s_st_vals_p{0};
-    uint32_t h = 0;
-    if (compat_guard::sdk_diag_should_sample(s_st_vals_p, &h)) {
-        int se = errno;
-        compat_guard::sdk_diag_logf("hook_sectask_vals", "hit=%u mode=pass_strip ret=%lu", h, (unsigned long)md.count);
-        errno = se;
-    }
+    unsigned long reqCntPass = entitlements ? (unsigned long)((__bridge NSArray*)entitlements).count : 0UL;
+    logSecTaskVals("pass_strip", reqCntPass, md);
 #endif
     return (CFDictionaryRef)CFBridgingRetain([md copy]);
 }
@@ -1796,6 +1862,22 @@ static int handle_csops_common(bool isSelf, unsigned int ops, void* useraddr, si
 
 static int hooked_csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize) {
     bool isSelf = (pid == 0 || pid == getpid());
+#if ENABLE_SDK_DIAG
+    static std::atomic<uint32_t> s_csops_hits{0};
+    auto logCsops = [&](int handledFlag, int retVal, int errVal) {
+        uint32_t h = 0;
+        if (!compat_guard::sdk_diag_should_sample_5_50(s_csops_hits, &h)) return;
+        char extra[32] = {0};
+        if (ops == kCsOpsStatus && retVal == 0 && useraddr && usersize >= sizeof(uint32_t)) {
+            uint32_t flags = 0;
+            memcpy(&flags, useraddr, sizeof(flags));
+            snprintf(extra, sizeof(extra), " flags=0x%x", flags);
+        }
+        compat_guard::sdk_diag_logf("hook_csops",
+                                     "fn=csops hit=%u pid=%d op=%u(0x%x) handled=%d self=%d sz=%zu ret=%d errno=%d%s",
+                                     h, (int)pid, ops, ops, handledFlag, isSelf ? 1 : 0, usersize, retVal, errVal, extra);
+    };
+#endif
     if (isSelf && (ops == kCsOpsCdHash || ops == kCsOpsEntitlementsBlob ||
                    ops == kCsOpsIdentity || ops == kCsOpsTeamId)) {
         int savedErrno = errno;
@@ -1805,12 +1887,7 @@ static int hooked_csops(pid_t pid, unsigned int ops, void* useraddr, size_t user
         if (handled) {
 #if ENABLE_SDK_DIAG
             int outErrno = errno;
-            static std::atomic<uint32_t> s_cs_h{0};
-            uint32_t h = 0;
-            if (compat_guard::sdk_diag_should_sample(s_cs_h, &h)) {
-                compat_guard::sdk_diag_logf("hook_csops", "fn=csops hit=%u ops=%u handled=1 sz=%zu ret=%d errno=%d",
-                                             h, ops, usersize, ret, outErrno);
-            }
+            logCsops(1, ret, outErrno);
             errno = outErrno;
 #endif
             return ret;
@@ -1822,12 +1899,7 @@ static int hooked_csops(pid_t pid, unsigned int ops, void* useraddr, size_t user
 #if ENABLE_SDK_DIAG
     {
         int outErrno = errno;
-        static std::atomic<uint32_t> s_cs_p{0};
-        uint32_t h = 0;
-        if (compat_guard::sdk_diag_should_sample(s_cs_p, &h)) {
-            compat_guard::sdk_diag_logf("hook_csops", "fn=csops hit=%u ops=%u handled=0 self=%d sz=%zu ret=%d errno=%d",
-                                         h, ops, isSelf ? 1 : 0, usersize, res, outErrno);
-        }
+        logCsops(0, res, outErrno);
         errno = outErrno;
     }
 #endif
@@ -1836,6 +1908,22 @@ static int hooked_csops(pid_t pid, unsigned int ops, void* useraddr, size_t user
 
 static int hooked_csops_audittoken(pid_t pid, unsigned int ops, void* useraddr, size_t usersize, void* token) {
     bool isSelf = (pid == 0 || pid == getpid());
+#if ENABLE_SDK_DIAG
+    static std::atomic<uint32_t> s_csops_at_hits{0};
+    auto logCsopsAt = [&](int handledFlag, int retVal, int errVal) {
+        uint32_t h = 0;
+        if (!compat_guard::sdk_diag_should_sample_5_50(s_csops_at_hits, &h)) return;
+        char extra[32] = {0};
+        if (ops == kCsOpsStatus && retVal == 0 && useraddr && usersize >= sizeof(uint32_t)) {
+            uint32_t flags = 0;
+            memcpy(&flags, useraddr, sizeof(flags));
+            snprintf(extra, sizeof(extra), " flags=0x%x", flags);
+        }
+        compat_guard::sdk_diag_logf("hook_csops",
+                                     "fn=csops_audittoken hit=%u pid=%d op=%u(0x%x) handled=%d self=%d sz=%zu ret=%d errno=%d%s",
+                                     h, (int)pid, ops, ops, handledFlag, isSelf ? 1 : 0, usersize, retVal, errVal, extra);
+    };
+#endif
     if (isSelf && (ops == kCsOpsCdHash || ops == kCsOpsEntitlementsBlob ||
                    ops == kCsOpsIdentity || ops == kCsOpsTeamId)) {
         int savedErrno = errno;
@@ -1845,12 +1933,7 @@ static int hooked_csops_audittoken(pid_t pid, unsigned int ops, void* useraddr, 
         if (handled) {
 #if ENABLE_SDK_DIAG
             int outErrno = errno;
-            static std::atomic<uint32_t> s_csa_h{0};
-            uint32_t h = 0;
-            if (compat_guard::sdk_diag_should_sample(s_csa_h, &h)) {
-                compat_guard::sdk_diag_logf("hook_csops", "fn=csops_audittoken hit=%u ops=%u handled=1 sz=%zu ret=%d errno=%d",
-                                             h, ops, usersize, ret, outErrno);
-            }
+            logCsopsAt(1, ret, outErrno);
             errno = outErrno;
 #endif
             return ret;
@@ -1862,12 +1945,7 @@ static int hooked_csops_audittoken(pid_t pid, unsigned int ops, void* useraddr, 
 #if ENABLE_SDK_DIAG
     {
         int outErrno = errno;
-        static std::atomic<uint32_t> s_csa_p{0};
-        uint32_t h = 0;
-        if (compat_guard::sdk_diag_should_sample(s_csa_p, &h)) {
-            compat_guard::sdk_diag_logf("hook_csops", "fn=csops_audittoken hit=%u ops=%u handled=0 self=%d sz=%zu ret=%d errno=%d",
-                                         h, ops, isSelf ? 1 : 0, usersize, res, outErrno);
-        }
+        logCsopsAt(0, res, outErrno);
         errno = outErrno;
     }
 #endif
@@ -4569,7 +4647,7 @@ static void sdk_diag_logf(const char* tag, const char* fmt, ...) {
     int seq = 0;
     if (!sdk_diag_try_acquire_quota(tag, &seq)) return;
 
-    char msg[512];
+    char msg[864];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
@@ -4595,6 +4673,258 @@ static void sdk_diag_append(char* dst, size_t cap, size_t* pos, const char* text
         dst[(*pos)++] = (ch == '\r' || ch == '\n' || ch == '\t') ? ' ' : ch;
     }
     dst[*pos] = '\0';
+}
+
+static void sdk_diag_append_raw(char* dst, size_t cap, size_t* pos, const char* text) {
+    if (!dst || !pos || !text || *pos + 1 >= cap) return;
+    size_t maxEnd = cap - 1;
+    while (*text && *pos < maxEnd) {
+        unsigned char ch = static_cast<unsigned char>(*text++);
+        if (ch == '\r' || ch == '\n' || ch == '\t') {
+            dst[(*pos)++] = ' ';
+        } else if (ch < 0x20u || ch == 0x7fu) {
+            dst[(*pos)++] = '.';
+        } else {
+            dst[(*pos)++] = static_cast<char>(ch);
+        }
+    }
+    dst[*pos] = '\0';
+}
+
+static void sdk_diag_copy_nsstring_utf8(NSString* s, size_t maxChars, char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    out[0] = '\0';
+    if (!s || ![s isKindOfClass:[NSString class]]) {
+        strlcpy(out, "(null)", outSize);
+        return;
+    }
+    NSUInteger slen = s.length;
+    NSUInteger takeChars = (maxChars > 0 && slen > maxChars) ? static_cast<NSUInteger>(maxChars) : slen;
+    NSUInteger used = 0;
+    NSRange rem = NSMakeRange(0, 0);
+    if (takeChars > 0) {
+        BOOL ok = [s getBytes:out
+                    maxLength:(outSize - 1)
+                   usedLength:&used
+                     encoding:NSUTF8StringEncoding
+                      options:0
+                        range:NSMakeRange(0, takeChars)
+               remainingRange:&rem];
+        if (!ok) {
+            used = 0;
+        }
+    }
+    if (used >= outSize) used = outSize - 1;
+    out[used] = '\0';
+    for (NSUInteger i = 0; i < used; ++i) {
+        unsigned char ch = static_cast<unsigned char>(out[i]);
+        if (ch == '\r' || ch == '\n' || ch == '\t') {
+            out[i] = ' ';
+        } else if (ch < 0x20u || ch == 0x7fu) {
+            out[i] = '.';
+        }
+    }
+    if ((slen > takeChars || rem.length > 0) && outSize >= 4) {
+        size_t p = (used + 3 < outSize) ? static_cast<size_t>(used) : (outSize - 4);
+        while (p > 0 && (static_cast<unsigned char>(out[p]) & 0xC0u) == 0x80u) {
+            --p;
+        }
+        out[p] = '.';
+        out[p + 1] = '.';
+        out[p + 2] = '.';
+        out[p + 3] = '\0';
+    }
+}
+
+static void sdk_diag_format_hex_ascii(const uint8_t* bytes, size_t len, size_t maxBytes,
+                                      char* hexOut, size_t hexCap,
+                                      char* asciiOut, size_t asciiCap) {
+    if (hexOut && hexCap > 0) hexOut[0] = '\0';
+    if (asciiOut && asciiCap > 0) asciiOut[0] = '\0';
+    if (!bytes || len == 0) return;
+    static const char kHexDigits[] = "0123456789abcdef";
+    size_t n = (len < maxBytes) ? len : maxBytes;
+    if (hexOut && hexCap >= 3) {
+        size_t hp = 0;
+        for (size_t i = 0; i < n && hp + 2 < hexCap; ++i) {
+            uint8_t b = bytes[i];
+            hexOut[hp++] = kHexDigits[(b >> 4) & 0x0fu];
+            hexOut[hp++] = kHexDigits[b & 0x0fu];
+        }
+        hexOut[hp] = '\0';
+    }
+    if (asciiOut && asciiCap >= 2) {
+        size_t ap = 0;
+        for (size_t i = 0; i < n && ap + 1 < asciiCap; ++i) {
+            uint8_t b = bytes[i];
+            asciiOut[ap++] = (b >= 0x20u && b <= 0x7eu) ? static_cast<char>(b) : '.';
+        }
+        asciiOut[ap] = '\0';
+    }
+}
+
+static void sdk_diag_format_compact_val(id val, char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    out[0] = '\0';
+    if (!val) {
+        strlcpy(out, "nil", outSize);
+        return;
+    }
+    if ([val isKindOfClass:[NSNull class]]) {
+        strlcpy(out, "null", outSize);
+        return;
+    }
+    if ([val isKindOfClass:[NSString class]]) {
+        NSString* s = (NSString*)val;
+        char sbuf[160];
+        sdk_diag_copy_nsstring_utf8(s, 128, sbuf, sizeof(sbuf));
+        if (s.length > 128) {
+            snprintf(out, outSize, "%s(len=%lu)", sbuf, (unsigned long)s.length);
+        } else {
+            strlcpy(out, sbuf, outSize);
+        }
+        return;
+    }
+    if ([val isKindOfClass:[NSNumber class]]) {
+        NSNumber* num = (NSNumber*)val;
+        const char* tc = num.objCType;
+        if (tc && tc[0] == 'B') {
+            strlcpy(out, num.boolValue ? "1" : "0", outSize);
+        } else if (tc && tc[0] == 'c') {
+            snprintf(out, outSize, "%d", num.intValue);
+        } else if (tc && (tc[0] == 'f' || tc[0] == 'd')) {
+            snprintf(out, outSize, "%.6g", num.doubleValue);
+        } else if (tc && tc[0] == 'Q') {
+            snprintf(out, outSize, "%llu", num.unsignedLongLongValue);
+        } else {
+            snprintf(out, outSize, "%lld", num.longLongValue);
+        }
+        return;
+    }
+    if ([val isKindOfClass:[NSArray class]]) {
+        snprintf(out, outSize, "arr(%lu)", (unsigned long)((NSArray*)val).count);
+        return;
+    }
+    if ([val isKindOfClass:[NSDictionary class]]) {
+        snprintf(out, outSize, "dict(%lu)", (unsigned long)((NSDictionary*)val).count);
+        return;
+    }
+    if ([val isKindOfClass:[NSData class]]) {
+        snprintf(out, outSize, "data(len=%lu)", (unsigned long)((NSData*)val).length);
+        return;
+    }
+    if ([val isKindOfClass:[NSSet class]]) {
+        snprintf(out, outSize, "set(%lu)", (unsigned long)((NSSet*)val).count);
+        return;
+    }
+    if ([val isKindOfClass:[NSError class]]) {
+        NSError* e = (NSError*)val;
+        snprintf(out, outSize, "err(%ld)", (long)e.code);
+        return;
+    }
+    snprintf(out, outSize, "<%s>", object_getClassName(val));
+}
+
+static void sdk_diag_format_dict_key(id key, char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    out[0] = '\0';
+    if (!key) {
+        strlcpy(out, "(nil)", outSize);
+        return;
+    }
+    if ([key isKindOfClass:[NSString class]]) {
+        sdk_diag_copy_nsstring_utf8((NSString*)key, 64, out, outSize);
+        return;
+    }
+    if ([key isKindOfClass:[NSNumber class]]) {
+        sdk_diag_format_compact_val(key, out, outSize);
+        return;
+    }
+    snprintf(out, outSize, "<%s>", object_getClassName(key));
+}
+
+struct SdkDiagKvChunks {
+    static constexpr int kMaxChunks = 8;
+    static constexpr size_t kChunkCap = 720;
+    unsigned long totalCount;
+    unsigned long shownCount;
+    int chunkCount;
+    unsigned long chunkStart[kMaxChunks];
+    unsigned long chunkEnd[kMaxChunks];
+    char buf[kMaxChunks][kChunkCap];
+};
+
+static void sdk_diag_collect_sorted_dict_kv(NSDictionary* dict, NSUInteger maxEntries, SdkDiagKvChunks* out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!dict || ![dict isKindOfClass:[NSDictionary class]]) return;
+    out->totalCount = static_cast<unsigned long>(dict.count);
+    NSArray* allKeys = [dict allKeys];
+    if (!allKeys || allKeys.count == 0) return;
+
+    NSArray* sortedKeys = [allKeys sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+        auto keyRank = [](id k) -> int {
+            if ([k isKindOfClass:[NSString class]]) return 0;
+            if ([k isKindOfClass:[NSNumber class]]) return 1;
+            return 2;
+        };
+        int ra = keyRank(a);
+        int rb = keyRank(b);
+        if (ra != rb) return (ra < rb) ? NSOrderedAscending : NSOrderedDescending;
+        if (ra == 0) return [(NSString*)a compare:(NSString*)b];
+        if (ra == 1) return [(NSNumber*)a compare:(NSNumber*)b];
+        NSString* ca = NSStringFromClass([a class]);
+        NSString* cb = NSStringFromClass([b class]);
+        return [ca compare:cb];
+    }];
+
+    NSUInteger limit = sortedKeys.count;
+    if (limit > maxEntries) limit = maxEntries;
+    out->shownCount = static_cast<unsigned long>(limit);
+
+    int curChunk = 0;
+    size_t curPos = 0;
+    out->chunkStart[0] = 0;
+    out->chunkEnd[0] = 0;
+    out->buf[0][0] = '\0';
+
+    for (NSUInteger i = 0; i < limit; ++i) {
+        id k = sortedKeys[i];
+        id v = [dict objectForKey:k];
+        char kbuf[80] = {0};
+        char vbuf[192] = {0};
+        sdk_diag_format_dict_key(k, kbuf, sizeof(kbuf));
+        sdk_diag_format_compact_val(v, vbuf, sizeof(vbuf));
+
+        char item[280] = {0};
+        snprintf(item, sizeof(item), "%s=%s", kbuf[0] ? kbuf : "?", vbuf[0] ? vbuf : "nil");
+        size_t itemLen = strlen(item);
+        size_t sepLen = (curPos > 0) ? 1u : 0u;
+
+        // 留余量保证单条完整日志 <= 900 字节（含 [SDK-DIAG] 前缀与分片头）
+        if (curPos > 0 && curPos + sepLen + itemLen >= SdkDiagKvChunks::kChunkCap - 1u) {
+            out->chunkEnd[curChunk] = static_cast<unsigned long>(i);
+            ++curChunk;
+            if (curChunk >= SdkDiagKvChunks::kMaxChunks) break;
+            curPos = 0;
+            out->chunkStart[curChunk] = static_cast<unsigned long>(i);
+            out->chunkEnd[curChunk] = static_cast<unsigned long>(i);
+            out->buf[curChunk][0] = '\0';
+            sepLen = 0;
+        }
+
+        if (sepLen > 0) {
+            sdk_diag_append_raw(out->buf[curChunk], SdkDiagKvChunks::kChunkCap, &curPos, ",");
+        }
+        sdk_diag_append_raw(out->buf[curChunk], SdkDiagKvChunks::kChunkCap, &curPos, item);
+        out->chunkEnd[curChunk] = static_cast<unsigned long>(i + 1);
+    }
+
+    if (curChunk < SdkDiagKvChunks::kMaxChunks && curPos > 0) {
+        out->chunkCount = curChunk + 1;
+    } else {
+        out->chunkCount = curChunk;
+    }
 }
 
 // 安全提取基础类型、类名、长度、错误码与容器键/标量摘要（不调用未知对象 -description，不修改原对象）
@@ -4824,8 +5154,8 @@ static void sdk_diag_summarize_pb_wire(NSData* data, char* out, size_t outSize) 
 }
 
 // 针对 NSDictionary 提取关键风控/签名/加密字段的只读摘要（不修改对象，敏感长串脱敏为长度）
-static void sdk_diag_summarize_focus_dict(NSDictionary* dict, const char* const* focusKeys, size_t focusN,
-                                          char* out, size_t outSize) {
+static __attribute__((unused)) void sdk_diag_summarize_focus_dict(NSDictionary* dict, const char* const* focusKeys, size_t focusN,
+                                                                  char* out, size_t outSize) {
     if (!out || outSize == 0) return;
     out[0] = '\0';
     if (!dict || ![dict isKindOfClass:[NSDictionary class]]) {
@@ -5383,15 +5713,34 @@ static id hooked_diag_ada0e_data(id self, SEL _cmd) {
         : nil;
     int savedErrnoOut = errno;
     if (res && [res isKindOfClass:[NSData class]]) {
+        NSData* d = (NSData*)res;
+        NSUInteger dlen = d.length;
+        bool diagOk = false;
         char pbBuf[kSdkDiagFieldMax + 1] = {0};
+        char hexBuf[257] = {0};
+        char asciiBuf[129] = {0};
         {
             SdkDiagReentryGuard guard;
             if (guard.active) {
-                sdk_diag_summarize_pb_wire((NSData*)res, pbBuf, sizeof(pbBuf));
+                diagOk = true;
+                sdk_diag_summarize_pb_wire(d, pbBuf, sizeof(pbBuf));
+                if (dlen <= 512) {
+                    const uint8_t* bytes = static_cast<const uint8_t*>(d.bytes);
+                    sdk_diag_format_hex_ascii(bytes, dlen, 128,
+                                              hexBuf, sizeof(hexBuf),
+                                              asciiBuf, sizeof(asciiBuf));
+                }
             }
         }
-        sdk_diag_logf("ada0e_data", "len=%lu wire=%s",
-                      (unsigned long)((NSData*)res).length, pbBuf);
+        if (diagOk) {
+            if (dlen <= 512) {
+                sdk_diag_logf("ada0e_data", "len=%lu wire=%s ascii=\"%s\" hex=%s",
+                              (unsigned long)dlen, pbBuf, asciiBuf, hexBuf);
+            } else {
+                sdk_diag_logf("ada0e_data", "len=%lu wire=%s",
+                              (unsigned long)dlen, pbBuf);
+            }
+        }
     }
     errno = savedErrnoOut;
     return res;
@@ -5470,20 +5819,77 @@ static void sdk_diag_probe_native_rpc(const char* trigger) {
 static IMP g_orig_diag_sm_wrap = nullptr;
 static id hooked_diag_sm_wrap(id self, SEL _cmd, id dict) {
     int savedErrnoIn = errno;
-    char sumBuf[kSdkDiagFieldMax + 1] = {0};
+    bool diagOk = false;
+    char clsBuf[96] = {0};
+    int mode = 0; // 0=other/nil, 1=NSData, 2=NSString, 3=NSDictionary
+    unsigned long objLen = 0;
+    char hexBuf[193] = {0};
+    char asciiBuf[97] = {0};
+    char strBuf[520] = {0};
+    char otherBuf[kSdkDiagFieldMax + 1] = {0};
+    SdkDiagKvChunks kvChunks;
+    memset(&kvChunks, 0, sizeof(kvChunks));
     {
         SdkDiagReentryGuard guard;
-        if (guard.active && dict && [dict isKindOfClass:[NSDictionary class]]) {
-            static const char* const kSmFocus[] = {
-                "appId", "bundleId", "appVersion", "os", "jb", "isJailBreak",
-                "debug", "hook", "risk", "cryptid", "executeFilePath", "sign",
-            };
-            sdk_diag_summarize_focus_dict((NSDictionary*)dict, kSmFocus,
-                                          sizeof(kSmFocus) / sizeof(kSmFocus[0]),
-                                          sumBuf, sizeof(sumBuf));
+        if (guard.active) {
+            diagOk = true;
+            if (!dict) {
+                strlcpy(clsBuf, "(nil)", sizeof(clsBuf));
+                strlcpy(otherBuf, "nil", sizeof(otherBuf));
+            } else {
+                NSString* clsName = NSStringFromClass([dict class]);
+                sdk_diag_copy_nsstring_utf8(clsName, 80, clsBuf, sizeof(clsBuf));
+                if ([dict isKindOfClass:[NSData class]]) {
+                    mode = 1;
+                    NSData* d = (NSData*)dict;
+                    objLen = static_cast<unsigned long>(d.length);
+                    const uint8_t* bytes = static_cast<const uint8_t*>(d.bytes);
+                    sdk_diag_format_hex_ascii(bytes, d.length, 96,
+                                              hexBuf, sizeof(hexBuf),
+                                              asciiBuf, sizeof(asciiBuf));
+                } else if ([dict isKindOfClass:[NSString class]]) {
+                    mode = 2;
+                    NSString* s = (NSString*)dict;
+                    objLen = static_cast<unsigned long>(s.length);
+                    sdk_diag_copy_nsstring_utf8(s, 256, strBuf, sizeof(strBuf));
+                } else if ([dict isKindOfClass:[NSDictionary class]]) {
+                    mode = 3;
+                    sdk_diag_collect_sorted_dict_kv((NSDictionary*)dict, 20, &kvChunks);
+                } else {
+                    mode = 0;
+                    sdk_diag_summarize_scalar_or_obj(dict, otherBuf, sizeof(otherBuf), false);
+                }
+            }
         }
     }
-    sdk_diag_logf("sm_wrap", "in=%s", sumBuf[0] ? sumBuf : "non-dict");
+    if (diagOk) {
+        if (mode == 1) {
+            sdk_diag_logf("sm_wrap", "cls=%s len=%lu hex=%s ascii=\"%s\"",
+                          clsBuf[0] ? clsBuf : "?", objLen, hexBuf, asciiBuf);
+        } else if (mode == 2) {
+            sdk_diag_logf("sm_wrap", "cls=%s len=%lu str=\"%s\"",
+                          clsBuf[0] ? clsBuf : "?", objLen, strBuf);
+        } else if (mode == 3) {
+            if (kvChunks.chunkCount <= 1) {
+                sdk_diag_logf("sm_wrap", "cls=%s in=n=%lu shown=%lu {%s}",
+                              clsBuf[0] ? clsBuf : "?", kvChunks.totalCount, kvChunks.shownCount,
+                              (kvChunks.chunkCount == 1) ? kvChunks.buf[0] : "");
+            } else {
+                sdk_diag_logf("sm_wrap", "cls=%s in=n=%lu shown=%lu chunks=%d",
+                              clsBuf[0] ? clsBuf : "?", kvChunks.totalCount, kvChunks.shownCount,
+                              kvChunks.chunkCount);
+                for (int c = 0; c < kvChunks.chunkCount; ++c) {
+                    sdk_diag_logf("sm_wrap_kv", "part=%d/%d idx=%lu..%lu n=%lu {%s}",
+                                  c + 1, kvChunks.chunkCount,
+                                  kvChunks.chunkStart[c], kvChunks.chunkEnd[c],
+                                  kvChunks.totalCount, kvChunks.buf[c]);
+                }
+            }
+        } else {
+            sdk_diag_logf("sm_wrap", "cls=%s in=%s",
+                          clsBuf[0] ? clsBuf : "?", otherBuf[0] ? otherBuf : "non-dict");
+        }
+    }
     errno = savedErrnoIn;
     id res = g_orig_diag_sm_wrap
         ? ((id (*)(id, SEL, id))g_orig_diag_sm_wrap)(self, _cmd, dict)
@@ -5500,20 +5906,32 @@ static id hooked_diag_turing_features(id self, SEL _cmd) {
         : nil;
     int savedErrnoOut = errno;
     if (res && [res isKindOfClass:[NSDictionary class]]) {
-        char sumBuf[kSdkDiagFieldMax + 1] = {0};
+        bool diagOk = false;
+        SdkDiagKvChunks kvChunks;
+        memset(&kvChunks, 0, sizeof(kvChunks));
         {
             SdkDiagReentryGuard guard;
             if (guard.active) {
-                static const char* const kTuringFocus[] = {
-                    "CryptID", "EmbededCodeSignature", "EmbededEntitlement",
-                    "CodeSignature", "LoadDylibs", "MatchArch", "Environment",
-                };
-                sdk_diag_summarize_focus_dict((NSDictionary*)res, kTuringFocus,
-                                              sizeof(kTuringFocus) / sizeof(kTuringFocus[0]),
-                                              sumBuf, sizeof(sumBuf));
+                diagOk = true;
+                sdk_diag_collect_sorted_dict_kv((NSDictionary*)res, 20, &kvChunks);
             }
         }
-        sdk_diag_logf("turing_features", "out=%s", sumBuf);
+        if (diagOk) {
+            if (kvChunks.chunkCount <= 1) {
+                sdk_diag_logf("turing_features", "out=n=%lu shown=%lu {%s}",
+                              kvChunks.totalCount, kvChunks.shownCount,
+                              (kvChunks.chunkCount == 1) ? kvChunks.buf[0] : "");
+            } else {
+                sdk_diag_logf("turing_features", "out=n=%lu shown=%lu chunks=%d",
+                              kvChunks.totalCount, kvChunks.shownCount, kvChunks.chunkCount);
+                for (int c = 0; c < kvChunks.chunkCount; ++c) {
+                    sdk_diag_logf("turing_features_kv", "part=%d/%d idx=%lu..%lu n=%lu {%s}",
+                                  c + 1, kvChunks.chunkCount,
+                                  kvChunks.chunkStart[c], kvChunks.chunkEnd[c],
+                                  kvChunks.totalCount, kvChunks.buf[c]);
+                }
+            }
+        }
     }
     errno = savedErrnoOut;
     return res;
