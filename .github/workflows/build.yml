@@ -63,8 +63,9 @@ jobs:
             build/libbob_plugin.dylib \
             "build/${IPA_NAME}" \
             --version "${SPOOF_VER}" \
-            --build-version "${BUILD_NUM}" \
-            --strip-plugins
+            --build-version "${BUILD_NUM}"
+
+          python3 -c "import zipfile; z=zipfile.ZipFile('build/${IPA_NAME}'); p=[n for n in z.namelist() if 'PlugIns/notification.service.appex' in n]; print(f'[VERIFY] PlugIns/notification.service.appex entries={len(p)} sample={p[:5]}')"
 
           IPA_SIZE=$(stat -f%z "build/${IPA_NAME}")
           echo "spoof_ver=${SPOOF_VER}" >> "$GITHUB_OUTPUT"

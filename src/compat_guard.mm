@@ -1315,6 +1315,10 @@ static kern_return_t hooked_vm_region_64(vm_map_t target_task, vm_address_t* add
                                          mach_msg_type_number_t* infoCnt, mach_port_t* object_name) {
     if (!orig_vm_region_64) return KERN_FAILURE;
     mach_msg_type_number_t origCnt = infoCnt ? *infoCnt : 0;
+#if ENABLE_SDK_DIAG
+    uint64_t inAddr = address ? static_cast<uint64_t>(*address) : 0;
+    const void* retAddr = __builtin_return_address(0);
+#endif
     int skipped = 0;
     for (int hop = 0; hop < 16; hop++) {
         if (infoCnt) *infoCnt = origCnt;
@@ -1322,11 +1326,30 @@ static kern_return_t hooked_vm_region_64(vm_map_t target_task, vm_address_t* add
         if (kr != KERN_SUCCESS || target_task != mach_task_self() || !address || !size || g_self_vm_seg_count <= 0) {
 #if ENABLE_SDK_DIAG
             static std::atomic<uint32_t> s_vm64_hits{0};
+            static std::atomic<uint32_t> s_vm64_skip_hits{0};
             uint32_t h = 0;
-            if (skipped > 0 || compat_guard::sdk_diag_should_sample(s_vm64_hits, &h)) {
+            bool doLog = false;
+            if (skipped > 0) {
+                doLog = compat_guard::sdk_diag_should_sample(s_vm64_skip_hits, &h);
+            } else {
+                doLog = compat_guard::sdk_diag_should_sample(s_vm64_hits, &h);
+            }
+            if (doLog) {
                 int se = errno;
-                compat_guard::sdk_diag_logf("hook_vm64", "hit=%u kr=%d flavor=%d skipped=%d",
-                                             h ? h : s_vm64_hits.load(std::memory_order_relaxed), (int)kr, (int)flavor, skipped);
+                if (skipped > 0 && h <= 5u) {
+                    uintptr_t ufBase = cached_uf_base();
+                    uintptr_t ra = reinterpret_cast<uintptr_t>(retAddr);
+                    bool inUf = (ufBase != 0 && ra >= ufBase && (ra - ufBase) < 0x10000000ULL);
+                    uint64_t callerOff = inUf ? static_cast<uint64_t>(ra - ufBase) : static_cast<uint64_t>(ra);
+                    uint64_t outAddr = address ? static_cast<uint64_t>(*address) : 0;
+                    compat_guard::sdk_diag_logf("hook_vm64", "hit=%u kr=%d flavor=%d skipped=%d in=0x%llx out=0x%llx caller=0x%llx uf=%d",
+                                                 h, (int)kr, (int)flavor, skipped,
+                                                 (unsigned long long)inAddr, (unsigned long long)outAddr,
+                                                 (unsigned long long)callerOff, inUf ? 1 : 0);
+                } else {
+                    compat_guard::sdk_diag_logf("hook_vm64", "hit=%u kr=%d flavor=%d skipped=%d",
+                                                 h, (int)kr, (int)flavor, skipped);
+                }
                 errno = se;
             }
 #endif
@@ -1336,11 +1359,30 @@ static kern_return_t hooked_vm_region_64(vm_map_t target_task, vm_address_t* add
         if (!range_overlaps_self_vm(static_cast<uint64_t>(*address), static_cast<uint64_t>(*size), &nextAddr)) {
 #if ENABLE_SDK_DIAG
             static std::atomic<uint32_t> s_vm64_ok{0};
+            static std::atomic<uint32_t> s_vm64_skip_ok{0};
             uint32_t h = 0;
-            if (skipped > 0 || compat_guard::sdk_diag_should_sample(s_vm64_ok, &h)) {
+            bool doLog = false;
+            if (skipped > 0) {
+                doLog = compat_guard::sdk_diag_should_sample(s_vm64_skip_ok, &h);
+            } else {
+                doLog = compat_guard::sdk_diag_should_sample(s_vm64_ok, &h);
+            }
+            if (doLog) {
                 int se = errno;
-                compat_guard::sdk_diag_logf("hook_vm64", "hit=%u kr=0 flavor=%d skipped=%d",
-                                             h ? h : s_vm64_ok.load(std::memory_order_relaxed), (int)flavor, skipped);
+                if (skipped > 0 && h <= 5u) {
+                    uintptr_t ufBase = cached_uf_base();
+                    uintptr_t ra = reinterpret_cast<uintptr_t>(retAddr);
+                    bool inUf = (ufBase != 0 && ra >= ufBase && (ra - ufBase) < 0x10000000ULL);
+                    uint64_t callerOff = inUf ? static_cast<uint64_t>(ra - ufBase) : static_cast<uint64_t>(ra);
+                    uint64_t outAddr = address ? static_cast<uint64_t>(*address) : 0;
+                    compat_guard::sdk_diag_logf("hook_vm64", "hit=%u kr=0 flavor=%d skipped=%d in=0x%llx out=0x%llx caller=0x%llx uf=%d",
+                                                 h, (int)flavor, skipped,
+                                                 (unsigned long long)inAddr, (unsigned long long)outAddr,
+                                                 (unsigned long long)callerOff, inUf ? 1 : 0);
+                } else {
+                    compat_guard::sdk_diag_logf("hook_vm64", "hit=%u kr=0 flavor=%d skipped=%d",
+                                                 h, (int)flavor, skipped);
+                }
                 errno = se;
             }
 #endif
@@ -4844,7 +4886,7 @@ static void sdk_diag_format_dict_key(id key, char* out, size_t outSize) {
 }
 
 struct SdkDiagKvChunks {
-    static constexpr int kMaxChunks = 8;
+    static constexpr int kMaxChunks = 16;
     static constexpr size_t kChunkCap = 720;
     unsigned long totalCount;
     unsigned long shownCount;
@@ -4854,7 +4896,8 @@ struct SdkDiagKvChunks {
     char buf[kMaxChunks][kChunkCap];
 };
 
-static void sdk_diag_collect_sorted_dict_kv(NSDictionary* dict, NSUInteger maxEntries, SdkDiagKvChunks* out) {
+static void sdk_diag_collect_sorted_dict_kv(NSDictionary* dict, NSUInteger maxEntries, SdkDiagKvChunks* out,
+                                            NSUInteger maxPerChunk = 18) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!dict || ![dict isKindOfClass:[NSDictionary class]]) return;
@@ -4884,6 +4927,7 @@ static void sdk_diag_collect_sorted_dict_kv(NSDictionary* dict, NSUInteger maxEn
 
     int curChunk = 0;
     size_t curPos = 0;
+    NSUInteger curChunkItems = 0;
     out->chunkStart[0] = 0;
     out->chunkEnd[0] = 0;
     out->buf[0][0] = '\0';
@@ -4901,12 +4945,15 @@ static void sdk_diag_collect_sorted_dict_kv(NSDictionary* dict, NSUInteger maxEn
         size_t itemLen = strlen(item);
         size_t sepLen = (curPos > 0) ? 1u : 0u;
 
-        // 留余量保证单条完整日志 <= 900 字节（含 [SDK-DIAG] 前缀与分片头）
-        if (curPos > 0 && curPos + sepLen + itemLen >= SdkDiagKvChunks::kChunkCap - 1u) {
+        // 每片最多 maxPerChunk 个 key 且 <= kChunkCap 字节，确保单条完整日志 <= 900 字节
+        bool hitItemCap = (maxPerChunk > 0 && curChunkItems >= maxPerChunk);
+        bool hitByteCap = (curPos > 0 && curPos + sepLen + itemLen >= SdkDiagKvChunks::kChunkCap - 1u);
+        if (curPos > 0 && (hitItemCap || hitByteCap)) {
             out->chunkEnd[curChunk] = static_cast<unsigned long>(i);
             ++curChunk;
             if (curChunk >= SdkDiagKvChunks::kMaxChunks) break;
             curPos = 0;
+            curChunkItems = 0;
             out->chunkStart[curChunk] = static_cast<unsigned long>(i);
             out->chunkEnd[curChunk] = static_cast<unsigned long>(i);
             out->buf[curChunk][0] = '\0';
@@ -4917,6 +4964,7 @@ static void sdk_diag_collect_sorted_dict_kv(NSDictionary* dict, NSUInteger maxEn
             sdk_diag_append_raw(out->buf[curChunk], SdkDiagKvChunks::kChunkCap, &curPos, ",");
         }
         sdk_diag_append_raw(out->buf[curChunk], SdkDiagKvChunks::kChunkCap, &curPos, item);
+        ++curChunkItems;
         out->chunkEnd[curChunk] = static_cast<unsigned long>(i + 1);
     }
 
@@ -5823,6 +5871,8 @@ static id hooked_diag_sm_wrap(id self, SEL _cmd, id dict) {
     char clsBuf[96] = {0};
     int mode = 0; // 0=other/nil, 1=NSData, 2=NSString, 3=NSDictionary
     unsigned long objLen = 0;
+    unsigned long rawDictCount = 0;
+    unsigned long skippedLong = 0;
     char hexBuf[193] = {0};
     char asciiBuf[97] = {0};
     char strBuf[520] = {0};
@@ -5848,13 +5898,51 @@ static id hooked_diag_sm_wrap(id self, SEL _cmd, id dict) {
                                               hexBuf, sizeof(hexBuf),
                                               asciiBuf, sizeof(asciiBuf));
                 } else if ([dict isKindOfClass:[NSString class]]) {
-                    mode = 2;
                     NSString* s = (NSString*)dict;
                     objLen = static_cast<unsigned long>(s.length);
-                    sdk_diag_copy_nsstring_utf8(s, 256, strBuf, sizeof(strBuf));
+                    NSData* jdata = [s dataUsingEncoding:NSUTF8StringEncoding];
+                    id parsed = jdata ? [NSJSONSerialization JSONObjectWithData:jdata options:0 error:nil] : nil;
+                    if ([parsed isKindOfClass:[NSDictionary class]]) {
+                        mode = 3;
+                        NSDictionary* rawDict = (NSDictionary*)parsed;
+                        rawDictCount = static_cast<unsigned long>(rawDict.count);
+                        NSMutableDictionary* filtered = [NSMutableDictionary dictionaryWithCapacity:rawDict.count];
+                        for (id k in rawDict) {
+                            id v = [rawDict objectForKey:k];
+                            if (!v) continue;
+                            if ([v isKindOfClass:[NSString class]]) {
+                                NSString* vs = (NSString*)v;
+                                if (vs.length > 64 && [vs rangeOfString:@"|0x"].location != NSNotFound) {
+                                    ++skippedLong;
+                                    continue;
+                                }
+                            } else if ([v isKindOfClass:[NSDictionary class]]) {
+                                NSDictionary* sub = (NSDictionary*)v;
+                                for (id sk in sub) {
+                                    id sv = [sub objectForKey:sk];
+                                    if (!sv) continue;
+                                    if ([sv isKindOfClass:[NSString class]]) {
+                                        NSString* svs = (NSString*)sv;
+                                        if (svs.length > 64 && [svs rangeOfString:@"|0x"].location != NSNotFound) {
+                                            ++skippedLong;
+                                            continue;
+                                        }
+                                    }
+                                    NSString* flatKey = [NSString stringWithFormat:@"%@.%@", k, sk];
+                                    [filtered setObject:sv forKey:flatKey];
+                                }
+                                continue;
+                            }
+                            [filtered setObject:v forKey:k];
+                        }
+                        sdk_diag_collect_sorted_dict_kv(filtered, 256, &kvChunks, 18);
+                    } else {
+                        mode = 2;
+                        sdk_diag_copy_nsstring_utf8(s, 256, strBuf, sizeof(strBuf));
+                    }
                 } else if ([dict isKindOfClass:[NSDictionary class]]) {
                     mode = 3;
-                    sdk_diag_collect_sorted_dict_kv((NSDictionary*)dict, 20, &kvChunks);
+                    sdk_diag_collect_sorted_dict_kv((NSDictionary*)dict, 128, &kvChunks);
                 } else {
                     mode = 0;
                     sdk_diag_summarize_scalar_or_obj(dict, otherBuf, sizeof(otherBuf), false);
@@ -5871,15 +5959,29 @@ static id hooked_diag_sm_wrap(id self, SEL _cmd, id dict) {
                           clsBuf[0] ? clsBuf : "?", objLen, strBuf);
         } else if (mode == 3) {
             if (kvChunks.chunkCount <= 1) {
-                sdk_diag_logf("sm_wrap", "cls=%s in=n=%lu shown=%lu {%s}",
-                              clsBuf[0] ? clsBuf : "?", kvChunks.totalCount, kvChunks.shownCount,
-                              (kvChunks.chunkCount == 1) ? kvChunks.buf[0] : "");
+                if (objLen > 0) {
+                    sdk_diag_logf("sm_wrap", "cls=%s jsonLen=%lu rawN=%lu skip=%lu kept=%lu {%s}",
+                                  clsBuf[0] ? clsBuf : "?", objLen, rawDictCount, skippedLong,
+                                  kvChunks.shownCount, (kvChunks.chunkCount == 1) ? kvChunks.buf[0] : "");
+                } else {
+                    sdk_diag_logf("sm_wrap", "cls=%s in=n=%lu shown=%lu {%s}",
+                                  clsBuf[0] ? clsBuf : "?", kvChunks.totalCount, kvChunks.shownCount,
+                                  (kvChunks.chunkCount == 1) ? kvChunks.buf[0] : "");
+                }
             } else {
-                sdk_diag_logf("sm_wrap", "cls=%s in=n=%lu shown=%lu chunks=%d",
-                              clsBuf[0] ? clsBuf : "?", kvChunks.totalCount, kvChunks.shownCount,
-                              kvChunks.chunkCount);
+                if (objLen > 0) {
+                    sdk_diag_logf("sm_wrap", "cls=%s jsonLen=%lu rawN=%lu skip=%lu kept=%lu shown=%lu chunks=%d",
+                                  clsBuf[0] ? clsBuf : "?", objLen, rawDictCount, skippedLong,
+                                  kvChunks.totalCount, kvChunks.shownCount, kvChunks.chunkCount);
+                } else {
+                    sdk_diag_logf("sm_wrap", "cls=%s in=n=%lu shown=%lu chunks=%d",
+                                  clsBuf[0] ? clsBuf : "?", kvChunks.totalCount, kvChunks.shownCount,
+                                  kvChunks.chunkCount);
+                }
                 for (int c = 0; c < kvChunks.chunkCount; ++c) {
-                    sdk_diag_logf("sm_wrap_kv", "part=%d/%d idx=%lu..%lu n=%lu {%s}",
+                    char partTag[32];
+                    snprintf(partTag, sizeof(partTag), "sm_wrap_p%d", c + 1);
+                    sdk_diag_logf(partTag, "part=%d/%d idx=%lu..%lu n=%lu {%s}",
                                   c + 1, kvChunks.chunkCount,
                                   kvChunks.chunkStart[c], kvChunks.chunkEnd[c],
                                   kvChunks.totalCount, kvChunks.buf[c]);
@@ -5913,19 +6015,21 @@ static id hooked_diag_turing_features(id self, SEL _cmd) {
             SdkDiagReentryGuard guard;
             if (guard.active) {
                 diagOk = true;
-                sdk_diag_collect_sorted_dict_kv((NSDictionary*)res, 20, &kvChunks);
+                sdk_diag_collect_sorted_dict_kv((NSDictionary*)res, 128, &kvChunks, 18);
             }
         }
         if (diagOk) {
             if (kvChunks.chunkCount <= 1) {
-                sdk_diag_logf("turing_features", "out=n=%lu shown=%lu {%s}",
+                sdk_diag_logf("turing_features_p1", "out=n=%lu shown=%lu {%s}",
                               kvChunks.totalCount, kvChunks.shownCount,
                               (kvChunks.chunkCount == 1) ? kvChunks.buf[0] : "");
             } else {
                 sdk_diag_logf("turing_features", "out=n=%lu shown=%lu chunks=%d",
                               kvChunks.totalCount, kvChunks.shownCount, kvChunks.chunkCount);
                 for (int c = 0; c < kvChunks.chunkCount; ++c) {
-                    sdk_diag_logf("turing_features_kv", "part=%d/%d idx=%lu..%lu n=%lu {%s}",
+                    char partTag[32];
+                    snprintf(partTag, sizeof(partTag), "turing_features_p%d", c + 1);
+                    sdk_diag_logf(partTag, "part=%d/%d idx=%lu..%lu n=%lu {%s}",
                                   c + 1, kvChunks.chunkCount,
                                   kvChunks.chunkStart[c], kvChunks.chunkEnd[c],
                                   kvChunks.totalCount, kvChunks.buf[c]);
