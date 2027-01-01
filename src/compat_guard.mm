@@ -4562,7 +4562,17 @@ static NSArray* hooked_turing_loadedImages(id self, SEL _cmd) {
             if ([s rangeOfString:@"libbob_plugin" options:NSCaseInsensitiveSearch].location != NSNotFound) {
                 continue;
             }
+            const char* utf8 = s.UTF8String;
             if (selfName.length > 0 && [s rangeOfString:selfName options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                continue;
+            }
+            if (utf8 && (is_hidden_bundle_item(utf8) || is_jb_cpath(utf8))) {
+                continue;
+            }
+            if (utf8 && utf8[0] == '/' && !strstr(utf8, ".app/") &&
+                strncmp(utf8, "/System/", 8) != 0 &&
+                strncmp(utf8, "/usr/lib/", 9) != 0 &&
+                strncmp(utf8, "/Library/Apple/", 15) != 0) {
                 continue;
             }
         }
