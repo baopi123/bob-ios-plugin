@@ -748,7 +748,7 @@ static bool range_overlaps_self_vm(uint64_t addr, uint64_t size, uint64_t* outNe
         }
     }
     if (hit && outNextAddr) {
-        *outNextAddr = maxEnd;
+        *outNextAddr = (regEnd > maxEnd) ? regEnd : maxEnd;
     }
     return hit;
 }
@@ -1393,11 +1393,36 @@ static kern_return_t hooked_vm_region_64(vm_map_t target_task, vm_address_t* add
             mach_port_deallocate(mach_task_self(), *object_name);
             *object_name = MACH_PORT_NULL;
         }
-        if (nextAddr <= static_cast<uint64_t>(*address)) return KERN_INVALID_ADDRESS;
+        uint64_t curAddr = static_cast<uint64_t>(*address);
+        uint64_t curSize = static_cast<uint64_t>(*size);
+        if (nextAddr <= curAddr) {
+            uint64_t fallback = curAddr + curSize;
+            if (fallback <= curAddr) return KERN_INVALID_ADDRESS;
+            nextAddr = fallback;
+        }
         *address = static_cast<vm_address_t>(nextAddr);
     }
     if (infoCnt) *infoCnt = origCnt;
-    return orig_vm_region_64(target_task, address, size, flavor, info, infoCnt, object_name);
+    kern_return_t kr = orig_vm_region_64(target_task, address, size, flavor, info, infoCnt, object_name);
+    if (kr == KERN_SUCCESS && target_task == mach_task_self() && address && size && g_self_vm_seg_count > 0) {
+        uint64_t nextAddr = 0;
+        if (range_overlaps_self_vm(static_cast<uint64_t>(*address), static_cast<uint64_t>(*size), &nextAddr)) {
+            if (object_name && *object_name != MACH_PORT_NULL) {
+                mach_port_deallocate(mach_task_self(), *object_name);
+                *object_name = MACH_PORT_NULL;
+            }
+            uint64_t curAddr = static_cast<uint64_t>(*address);
+            uint64_t curSize = static_cast<uint64_t>(*size);
+            if (nextAddr <= curAddr) {
+                uint64_t fallback = curAddr + curSize;
+                if (fallback <= curAddr) return KERN_INVALID_ADDRESS;
+                nextAddr = fallback;
+            }
+            *address = static_cast<vm_address_t>(nextAddr);
+            *size = 0;
+        }
+    }
+    return kr;
 }
 
 static kern_return_t hooked_vm_region_recurse_64(vm_map_t target_task, vm_address_t* address, vm_size_t* size,
@@ -1441,12 +1466,33 @@ static kern_return_t hooked_vm_region_recurse_64(vm_map_t target_task, vm_addres
             return kr;
         }
         skipped++;
-        if (nextAddr <= static_cast<uint64_t>(*address)) return KERN_INVALID_ADDRESS;
+        uint64_t curAddr = static_cast<uint64_t>(*address);
+        uint64_t curSize = static_cast<uint64_t>(*size);
+        if (nextAddr <= curAddr) {
+            uint64_t fallback = curAddr + curSize;
+            if (fallback <= curAddr) return KERN_INVALID_ADDRESS;
+            nextAddr = fallback;
+        }
         *address = static_cast<vm_address_t>(nextAddr);
     }
     if (infoCnt) *infoCnt = origCnt;
     if (depth) *depth = origDepth;
-    return orig_vm_region_recurse_64(target_task, address, size, depth, info, infoCnt);
+    kern_return_t kr = orig_vm_region_recurse_64(target_task, address, size, depth, info, infoCnt);
+    if (kr == KERN_SUCCESS && target_task == mach_task_self() && address && size && g_self_vm_seg_count > 0) {
+        uint64_t nextAddr = 0;
+        if (range_overlaps_self_vm(static_cast<uint64_t>(*address), static_cast<uint64_t>(*size), &nextAddr)) {
+            uint64_t curAddr = static_cast<uint64_t>(*address);
+            uint64_t curSize = static_cast<uint64_t>(*size);
+            if (nextAddr <= curAddr) {
+                uint64_t fallback = curAddr + curSize;
+                if (fallback <= curAddr) return KERN_INVALID_ADDRESS;
+                nextAddr = fallback;
+            }
+            *address = static_cast<vm_address_t>(nextAddr);
+            *size = 0;
+        }
+    }
+    return kr;
 }
 
 static kern_return_t hooked_mach_vm_region(vm_map_t target_task, mach_vm_address_t* address, mach_vm_size_t* size,
@@ -1468,11 +1514,36 @@ static kern_return_t hooked_mach_vm_region(vm_map_t target_task, mach_vm_address
             mach_port_deallocate(mach_task_self(), *object_name);
             *object_name = MACH_PORT_NULL;
         }
-        if (nextAddr <= static_cast<uint64_t>(*address)) return KERN_INVALID_ADDRESS;
+        uint64_t curAddr = static_cast<uint64_t>(*address);
+        uint64_t curSize = static_cast<uint64_t>(*size);
+        if (nextAddr <= curAddr) {
+            uint64_t fallback = curAddr + curSize;
+            if (fallback <= curAddr) return KERN_INVALID_ADDRESS;
+            nextAddr = fallback;
+        }
         *address = static_cast<mach_vm_address_t>(nextAddr);
     }
     if (infoCnt) *infoCnt = origCnt;
-    return orig_mach_vm_region(target_task, address, size, flavor, info, infoCnt, object_name);
+    kern_return_t kr = orig_mach_vm_region(target_task, address, size, flavor, info, infoCnt, object_name);
+    if (kr == KERN_SUCCESS && target_task == mach_task_self() && address && size && g_self_vm_seg_count > 0) {
+        uint64_t nextAddr = 0;
+        if (range_overlaps_self_vm(static_cast<uint64_t>(*address), static_cast<uint64_t>(*size), &nextAddr)) {
+            if (object_name && *object_name != MACH_PORT_NULL) {
+                mach_port_deallocate(mach_task_self(), *object_name);
+                *object_name = MACH_PORT_NULL;
+            }
+            uint64_t curAddr = static_cast<uint64_t>(*address);
+            uint64_t curSize = static_cast<uint64_t>(*size);
+            if (nextAddr <= curAddr) {
+                uint64_t fallback = curAddr + curSize;
+                if (fallback <= curAddr) return KERN_INVALID_ADDRESS;
+                nextAddr = fallback;
+            }
+            *address = static_cast<mach_vm_address_t>(nextAddr);
+            *size = 0;
+        }
+    }
+    return kr;
 }
 
 static kern_return_t hooked_mach_vm_region_recurse(vm_map_t target_task, mach_vm_address_t* address, mach_vm_size_t* size,
@@ -1492,12 +1563,33 @@ static kern_return_t hooked_mach_vm_region_recurse(vm_map_t target_task, mach_vm
         if (!range_overlaps_self_vm(static_cast<uint64_t>(*address), static_cast<uint64_t>(*size), &nextAddr)) {
             return kr;
         }
-        if (nextAddr <= static_cast<uint64_t>(*address)) return KERN_INVALID_ADDRESS;
+        uint64_t curAddr = static_cast<uint64_t>(*address);
+        uint64_t curSize = static_cast<uint64_t>(*size);
+        if (nextAddr <= curAddr) {
+            uint64_t fallback = curAddr + curSize;
+            if (fallback <= curAddr) return KERN_INVALID_ADDRESS;
+            nextAddr = fallback;
+        }
         *address = static_cast<mach_vm_address_t>(nextAddr);
     }
     if (infoCnt) *infoCnt = origCnt;
     if (depth) *depth = origDepth;
-    return orig_mach_vm_region_recurse(target_task, address, size, depth, info, infoCnt);
+    kern_return_t kr = orig_mach_vm_region_recurse(target_task, address, size, depth, info, infoCnt);
+    if (kr == KERN_SUCCESS && target_task == mach_task_self() && address && size && g_self_vm_seg_count > 0) {
+        uint64_t nextAddr = 0;
+        if (range_overlaps_self_vm(static_cast<uint64_t>(*address), static_cast<uint64_t>(*size), &nextAddr)) {
+            uint64_t curAddr = static_cast<uint64_t>(*address);
+            uint64_t curSize = static_cast<uint64_t>(*size);
+            if (nextAddr <= curAddr) {
+                uint64_t fallback = curAddr + curSize;
+                if (fallback <= curAddr) return KERN_INVALID_ADDRESS;
+                nextAddr = fallback;
+            }
+            *address = static_cast<mach_vm_address_t>(nextAddr);
+            *size = 0;
+        }
+    }
+    return kr;
 }
 #endif // ENABLE_VM_REGION_HOOK
 
@@ -2670,7 +2762,7 @@ static int hooked_lstat(const char* p, struct stat* st) {
 #if ENABLE_SDK_DIAG
         static std::atomic<uint32_t> s_lstat_hide{0};
         uint32_t h = 0;
-        if (fromDirWalk || compat_guard::sdk_diag_should_sample(s_lstat_hide, &h)) {
+        if (compat_guard::sdk_diag_should_sample(s_lstat_hide, &h)) {
             compat_guard::sdk_diag_logf("hook_lstat", "case=hide hit=%u base=%s walk=%d dir_guard=%d ret=-1 errno=ENOENT",
                                          h ? h : s_lstat_hide.load(std::memory_order_relaxed),
                                          compat_guard::sdk_diag_basename(p), fromDirWalk ? 1 : 0, markDirForWalk ? 1 : 0);
