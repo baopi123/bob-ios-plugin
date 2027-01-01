@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __OBJC__
+#import <objc/runtime.h>
+#endif
+
 namespace compat_guard {
 
 // Install early ObjC runtime guards:
