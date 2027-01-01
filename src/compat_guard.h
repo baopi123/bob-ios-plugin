@@ -13,9 +13,11 @@ void start_early_sdk_guard_poll();
 bool is_sdk_guards_installed();
 void set_block_update(bool enabled);
 void set_spoof_version(const char* version_str);
+void record_c_rebind(const char* name, const void* hookPtr, const void* origPtr);
 #ifdef __OBJC__
 void register_hidden_window(id window);
 bool is_hidden_window(id window);
+void record_swz_hook(const char* clsName, SEL sel, IMP origImp, IMP newImp);
 #endif
 
 } // namespace compat_guard

@@ -36,6 +36,7 @@
 #include "orig_balls_bin.h"
 #include "fishhook.h"
 #include "plugin_log.h"
+#include "net_trace_probe.h"
 #if ENABLE_SDK_DIAG
 #import <objc/message.h>
 #include <pthread.h>
@@ -828,6 +829,14 @@ static void ac_swz_record(const char* clsName, SEL sel, IMP oldImp, IMP newImp) 
     os_unfair_lock_unlock(&g_swz_rec_lock);
 }
 
+void record_c_rebind(const char* name, const void* hookPtr, const void* origPtr) {
+    ac_c_rebind_record(name, hookPtr, origPtr);
+}
+
+void record_swz_hook(const char* clsName, SEL sel, IMP origImp, IMP newImp) {
+    ac_swz_record(clsName, sel, origImp, newImp);
+}
+
 static const void* lookup_orig_imp_for_hook(const void* addr) {
     if (!addr) return nullptr;
     // 所有 C hook 与 ObjC swizzle 目标实现均位于本插件镜像内；非本插件地址直接 O(1) 无锁返回
@@ -1177,7 +1186,9 @@ static int hooked_dladdr(const void* addr, Dl_info* info) {
     }
 #endif
     int r = orig_dladdr ? orig_dladdr(lookupAddr, info) : 0;
-    if (r != 0 && info) {
+    if (r == 0) {
+        if (info) memset(info, 0, sizeof(*info));
+    } else if (info) {
         if ((g_self_mh && info->dli_fbase == g_self_mh) ||
             (info->dli_fname && is_hidden_bundle_item(info->dli_fname))) {
             memset(info, 0, sizeof(*info));
@@ -1201,6 +1212,12 @@ static int hooked_dladdr(const void* addr, Dl_info* info) {
                               : ((g_real_main_text_end > realBase) ? g_real_main_text_end : (realBase + 1));
             if (a >= realBase && a < realEnd) {
                 info->dli_fbase = (void*)g_orig_balls_mh;
+                size_t origLen = g_orig_balls_map_len ? g_orig_balls_map_len : kOrigBallsBin_len;
+                uintptr_t saddr = reinterpret_cast<uintptr_t>(info->dli_saddr);
+                if (saddr >= realBase && saddr < realEnd && (saddr - realBase) < origLen) {
+                    info->dli_saddr = reinterpret_cast<void*>(
+                        reinterpret_cast<uintptr_t>(g_orig_balls_mh) + (saddr - realBase));
+                }
             }
         }
 #endif
@@ -5857,11 +5874,13 @@ static void hooked_diag_turing_predSetErr(id self, SEL _cmd, id err) {
 static IMP g_orig_diag_ada0e_data = nullptr;
 static id hooked_diag_ada0e_data(id self, SEL _cmd) {
     int savedErrnoIn = errno;
+    uint64_t tStart = sdk_diag_now_ns();
     errno = savedErrnoIn;
     id res = g_orig_diag_ada0e_data
         ? ((id (*)(id, SEL))g_orig_diag_ada0e_data)(self, _cmd)
         : nil;
     int savedErrnoOut = errno;
+    uint64_t durMs = sdk_diag_dur_ms(tStart);
     if (res && [res isKindOfClass:[NSData class]]) {
         NSData* d = (NSData*)res;
         NSUInteger dlen = d.length;
@@ -5884,13 +5903,16 @@ static id hooked_diag_ada0e_data(id self, SEL _cmd) {
         }
         if (diagOk) {
             if (dlen <= 512) {
-                sdk_diag_logf("ada0e_data", "len=%lu wire=%s ascii=\"%s\" hex=%s",
-                              (unsigned long)dlen, pbBuf, asciiBuf, hexBuf);
+                sdk_diag_logf("ada0e_data", "len=%lu dur=%llums wire=%s ascii=\"%s\" hex=%s",
+                              (unsigned long)dlen, (unsigned long long)durMs, pbBuf, asciiBuf, hexBuf);
             } else {
-                sdk_diag_logf("ada0e_data", "len=%lu wire=%s",
-                              (unsigned long)dlen, pbBuf);
+                sdk_diag_logf("ada0e_data", "len=%lu dur=%llums wire=%s",
+                              (unsigned long)dlen, (unsigned long long)durMs, pbBuf);
             }
         }
+    } else {
+        sdk_diag_logf("ada0e_data", "len=0 dur=%llums res=%s",
+                      (unsigned long long)durMs, res ? object_getClassName(res) : "nil");
     }
     errno = savedErrnoOut;
     return res;
@@ -6240,6 +6262,9 @@ bool is_sdk_guards_installed() {
 
 void install_sdk_guards() {
     install_l1_env_guards();
+#if ENABLE_NET_TRACE
+    net_trace::check_event_hooks();
+#endif
 #if ENABLE_SDK_DIAG
     sdk_diag_on_sdk_check("install_sdk_guards");
 #endif
@@ -6439,6 +6464,9 @@ void install_guards(const char* orig_bundle_id) {
 
 #if ENABLE_SDK_DIAG
         sdk_diag_install_early();
+#endif
+#if ENABLE_NET_TRACE
+        net_trace::install();
 #endif
         install_sdk_guards();
         start_early_sdk_guard_poll();
