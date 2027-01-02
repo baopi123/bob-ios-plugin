@@ -6264,6 +6264,7 @@ void install_sdk_guards() {
     install_l1_env_guards();
 #if ENABLE_NET_TRACE
     net_trace::check_event_hooks();
+    net_trace::check_il2cpp_hooks();
 #endif
 #if ENABLE_SDK_DIAG
     sdk_diag_on_sdk_check("install_sdk_guards");

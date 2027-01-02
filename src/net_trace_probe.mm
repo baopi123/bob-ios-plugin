@@ -8,10 +8,12 @@
 namespace net_trace {
 void install() {}
 void check_event_hooks() {}
+void check_il2cpp_hooks() {}
 } // namespace net_trace
 
 #else
 
+#include "il2cpp_bridge.h"
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -21,7 +23,9 @@ void check_event_hooks() {}
 #include <errno.h>
 #include <execinfo.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <netinet/in.h>
+#include <os/lock.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
@@ -188,17 +192,13 @@ void capture_before_send(CapturedTrace* out, int fd, const void* buf, size_t len
     out->rawFrameCount = backtrace(out->rawFrames, 32);
 }
 
-void emit_captured_trace(const char* apiName, int fd, const CapturedTrace& cap,
-                         ssize_t ret, int outErrno) {
-    if (!cap.active) return;
-
-    char frameStrs[detail::kMaxStackFrames][128];
-    const char* framePtrs[detail::kMaxStackFrames];
-    int outCount = 0;
+void format_native_frames(void* const* rawFrames, int rawFrameCount,
+                          char frameStrs[][128], const char* framePtrs[], int* outCount) {
+    int n = 0;
     bool skippedSelfPrefix = false;
 
-    for (int i = 0; i < cap.rawFrameCount && outCount < detail::kMaxStackFrames; ++i) {
-        void* addr = cap.rawFrames[i];
+    for (int i = 0; i < rawFrameCount && n < detail::kMaxStackFrames; ++i) {
+        void* addr = rawFrames[i];
         if (!addr) continue;
         Dl_info info{};
         memset(&info, 0, sizeof(info));
@@ -209,7 +209,7 @@ void emit_captured_trace(const char* apiName, int fd, const CapturedTrace& cap,
         }
         skippedSelfPrefix = true;
 
-        char* dst = frameStrs[outCount];
+        char* dst = frameStrs[n];
         if (ok != 0 && info.dli_fbase != nullptr) {
             const char* img = "?";
             if (info.dli_fname && info.dli_fname[0]) {
@@ -218,19 +218,30 @@ void emit_captured_trace(const char* apiName, int fd, const CapturedTrace& cap,
             }
             uintptr_t off = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(info.dli_fbase);
             if (info.dli_sname && info.dli_sname[0] && strcmp(info.dli_sname, "<redacted>") != 0) {
-                snprintf(dst, sizeof(frameStrs[outCount]), "%s+0x%llx(%.48s)",
+                snprintf(dst, 128, "%s+0x%llx(%.48s)",
                          img, static_cast<unsigned long long>(off), info.dli_sname);
             } else {
-                snprintf(dst, sizeof(frameStrs[outCount]), "%s+0x%llx",
+                snprintf(dst, 128, "%s+0x%llx",
                          img, static_cast<unsigned long long>(off));
             }
         } else {
-            snprintf(dst, sizeof(frameStrs[outCount]), "0x%llx",
+            snprintf(dst, 128, "0x%llx",
                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addr)));
         }
-        framePtrs[outCount] = dst;
-        ++outCount;
+        framePtrs[n] = dst;
+        ++n;
     }
+    if (outCount) *outCount = n;
+}
+
+void emit_captured_trace(const char* apiName, int fd, const CapturedTrace& cap,
+                         ssize_t ret, int outErrno) {
+    if (!cap.active) return;
+
+    char frameStrs[detail::kMaxStackFrames][128];
+    const char* framePtrs[detail::kMaxStackFrames];
+    int outCount = 0;
+    format_native_frames(cap.rawFrames, cap.rawFrameCount, frameStrs, framePtrs, &outCount);
 
     @autoreleasepool {
         unsigned long long sec = cap.elapsedMs / 1000ULL;
@@ -624,6 +635,412 @@ void check_event_hooks() {
                       hZtOnEvent ? 1 : 0);
         errno = savedErrno;
     });
+}
+
+// ============================================================================
+// Enqueue-side IL2CPP / HybridCLR hooks (ExternDllManager.RpcCall / RpcInit / TcpSend)
+// Runs on the caller managed thread BEFORE queuing to native SendLoop pthread.
+// Only patches writable MethodInfo function pointer slots (never touches __TEXT).
+// ============================================================================
+namespace {
+
+using fn_il2cpp_walk_stack_t = void (*)(void (*)(const void*, void*), void*);
+using fn_il2cpp_meth_name_t  = const char* (*)(const il2cpp::MethodInfo*);
+using fn_il2cpp_meth_cls_t   = il2cpp::Class* (*)(const il2cpp::MethodInfo*);
+using fn_il2cpp_cls_name_t   = const char* (*)(il2cpp::Class*);
+using fn_il2cpp_cls_ns_t     = const char* (*)(il2cpp::Class*);
+
+using fn_ext_rpc_call_t = int32_t (*)(uint8_t, uint16_t, uint32_t, uintptr_t, uint32_t, const il2cpp::MethodInfo*);
+using fn_ext_rpc_init_t = int32_t (*)(void*, uint16_t, void*, void*, const il2cpp::MethodInfo*);
+using fn_ext_tcp_send_t = int32_t (*)(uintptr_t, void*, int32_t, int32_t, const il2cpp::MethodInfo*);
+
+fn_il2cpp_walk_stack_t g_walk_stack = nullptr;
+fn_il2cpp_meth_name_t  g_meth_name  = nullptr;
+fn_il2cpp_meth_cls_t   g_meth_cls   = nullptr;
+fn_il2cpp_cls_name_t   g_cls_name   = nullptr;
+fn_il2cpp_cls_ns_t     g_cls_ns     = nullptr;
+
+fn_ext_rpc_call_t g_orig_ext_rpc_call = nullptr;
+fn_ext_rpc_init_t g_orig_ext_rpc_init = nullptr;
+fn_ext_tcp_send_t g_orig_ext_tcp_send = nullptr;
+
+os_unfair_lock g_il2cpp_hook_lock = OS_UNFAIR_LOCK_INIT;
+std::atomic<bool> g_il2cpp_hook_done{false};
+std::atomic<uint32_t> g_rpc_enq_seq{0};
+std::atomic<uint32_t> g_rpc_emitted{0};
+std::atomic<uint32_t> g_tcp_enq_seq{0};
+static constexpr uint32_t kMaxRpcEnqLogs = 400u;
+static constexpr uint32_t kMaxTcpEnqLogs = 200u;
+
+void* resolve_il2cpp_export(const char* name) {
+    if (!name) return nullptr;
+    static void* s_uf = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        uint32_t cnt = _dyld_image_count();
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const char* nm = _dyld_get_image_name(i);
+            if (nm && strstr(nm, "UnityFramework") != nullptr) {
+                s_uf = dlopen(nm, RTLD_NOLOAD | RTLD_LAZY);
+                if (s_uf) break;
+            }
+        }
+        if (!s_uf) s_uf = dlopen("@rpath/UnityFramework.framework/UnityFramework", RTLD_NOLOAD | RTLD_LAZY);
+    });
+    void* p = s_uf ? dlsym(s_uf, name) : nullptr;
+    return p ? p : dlsym(RTLD_DEFAULT, name);
+}
+
+void init_managed_stack_apis() {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_walk_stack = reinterpret_cast<fn_il2cpp_walk_stack_t>(resolve_il2cpp_export("il2cpp_current_thread_walk_frame_stack"));
+        g_meth_name  = reinterpret_cast<fn_il2cpp_meth_name_t>(resolve_il2cpp_export("il2cpp_method_get_name"));
+        g_meth_cls   = reinterpret_cast<fn_il2cpp_meth_cls_t>(resolve_il2cpp_export("il2cpp_method_get_class"));
+        g_cls_name   = reinterpret_cast<fn_il2cpp_cls_name_t>(resolve_il2cpp_export("il2cpp_class_get_name"));
+        g_cls_ns     = reinterpret_cast<fn_il2cpp_cls_ns_t>(resolve_il2cpp_export("il2cpp_class_get_namespace"));
+    });
+}
+
+bool is_writable_mem(const void* ptr, size_t len) {
+    if (!il2cpp::is_valid_ptr(ptr) || len == 0 || len > 0x1000u) return false;
+    vm_address_t addr = reinterpret_cast<vm_address_t>(ptr);
+    vm_address_t end  = addr + len;
+    while (addr < end) {
+        vm_address_t cur = addr;
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &cur, &size, VM_REGION_BASIC_INFO_64,
+                                        reinterpret_cast<vm_region_info_t>(&info), &count, &obj);
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (kr != KERN_SUCCESS || size == 0 || cur > addr) return false;
+        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) {
+            return false;
+        }
+        vm_address_t regEnd = cur + size;
+        if (regEnd <= addr) return false;
+        addr = regEnd;
+    }
+    return true;
+}
+
+unsigned patch_method_info_slots(const il2cpp::MethodInfo* mi, void* hookFn, void** outOrig) {
+    if (!mi || !hookFn || !outOrig) return 0u;
+    if (!il2cpp::is_readable_mem(mi, 0x70u) || !is_writable_mem(mi, 0x70u)) {
+        return 0u;
+    }
+    auto* slots = reinterpret_cast<uintptr_t*>(const_cast<il2cpp::MethodInfo*>(mi));
+    const uintptr_t orig0 = slots[0];
+    const uintptr_t hookVal = reinterpret_cast<uintptr_t>(hookFn);
+    if (orig0 == 0 || orig0 == hookVal) {
+        return 0u;
+    }
+    *outOrig = reinterpret_cast<void*>(orig0);
+    unsigned mask = 0u;
+    slots[0] = hookVal;
+    mask |= 1u << 0;
+    if (slots[1] == orig0) {
+        slots[1] = hookVal;
+        mask |= 1u << 1;
+    }
+    if (slots[12] == orig0) {
+        slots[12] = hookVal;
+        mask |= 1u << 2;
+    }
+    if (slots[13] == orig0) {
+        slots[13] = hookVal;
+        mask |= 1u << 3;
+    }
+    return mask;
+}
+
+struct ManagedStackCapture {
+    char frames[detail::kMaxStackFrames][128];
+    const char* ptrs[detail::kMaxStackFrames];
+    int count;
+};
+
+void on_managed_stack_frame(const void* framePtr, void* userData) {
+    if (!framePtr || !userData) return;
+    auto* cap = static_cast<ManagedStackCapture*>(userData);
+    if (cap->count >= detail::kMaxStackFrames) return;
+    const auto* method = *reinterpret_cast<const il2cpp::MethodInfo* const*>(framePtr);
+    if (!il2cpp::is_readable_mem(method, 0x28u)) return;
+
+    const char* mname = g_meth_name ? g_meth_name(method) : nullptr;
+    il2cpp::Class* cls = g_meth_cls ? g_meth_cls(method) : nullptr;
+    const char* cname = (cls && il2cpp::is_readable_mem(cls, 0x20u) && g_cls_name) ? g_cls_name(cls) : nullptr;
+    const char* cns   = (cls && il2cpp::is_readable_mem(cls, 0x20u) && g_cls_ns)   ? g_cls_ns(cls)   : nullptr;
+
+    char* dst = cap->frames[cap->count];
+    if (cns && cns[0] && cname && cname[0]) {
+        snprintf(dst, 128, "%.40s.%.44s:%.40s", cns, cname, (mname && mname[0]) ? mname : "?");
+    } else if (cname && cname[0]) {
+        snprintf(dst, 128, "%.60s:%.64s", cname, (mname && mname[0]) ? mname : "?");
+    } else {
+        snprintf(dst, 128, "%.124s", (mname && mname[0]) ? mname : "<unknown>");
+    }
+    cap->ptrs[cap->count] = dst;
+    ++cap->count;
+}
+
+void capture_managed_stack(ManagedStackCapture* cap) {
+    cap->count = 0;
+    if (!g_walk_stack) return;
+    g_walk_stack(&on_managed_stack_frame, cap);
+}
+
+int32_t hooked_ext_rpc_call(uint8_t mainCmd, uint16_t subCmd, uint32_t uiSeq,
+                              uintptr_t buff, uint32_t len, const il2cpp::MethodInfo* method) {
+    fn_ext_rpc_call_t orig = g_orig_ext_rpc_call;
+    if (t_net_trace_depth > 0) {
+        return orig ? orig(mainCmd, subCmd, uiSeq, buff, len, method) : -1;
+    }
+
+    int savedInErrno = errno;
+    const size_t rawLen = static_cast<size_t>(len);
+    const size_t wireEst = detail::rpc_wire_est(rawLen);
+    const bool isPrio = (wireEst == detail::kMarkLen852 || wireEst == detail::kMarkLen100);
+    uint32_t seq = g_rpc_enq_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+    bool shouldLog = false;
+    if (isPrio) {
+        shouldLog = (g_rpc_emitted.load(std::memory_order_relaxed) < kMaxRpcEnqLogs);
+    } else if (seq <= 48u && g_rpc_emitted.load(std::memory_order_relaxed) < kMaxRpcEnqLogs) {
+        shouldLog = true;
+    }
+    if (shouldLog) {
+        uint32_t em = g_rpc_emitted.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (em > kMaxRpcEnqLogs) {
+            shouldLog = false;
+        }
+    }
+
+    char wall[20] = {0};
+    uint64_t elapsedMs = 0;
+    char plainHex[detail::kHexDumpBytes * 2u + 1u] = {0};
+    char plainAscii[220] = {0};
+    ManagedStackCapture csCap{};
+    char btStrs[detail::kMaxStackFrames][128];
+    const char* btPtrs[detail::kMaxStackFrames];
+    int btCount = 0;
+
+    if (shouldLog) {
+        TraceDepthGuard guard;
+        uint64_t nowNs = monotonic_ns();
+        elapsedMs = elapsed_ms_since(nowNs);
+        format_wall_time(wall, sizeof(wall));
+
+        if (buff != 0 && rawLen > 0) {
+            size_t peekLen = (rawLen < 512u) ? rawLen : 512u;
+            const void* ptr = reinterpret_cast<const void*>(buff);
+            if (il2cpp::is_readable_mem(ptr, peekLen)) {
+                detail::format_hex_prefix(ptr, peekLen, detail::kHexDumpBytes, plainHex, sizeof(plainHex));
+                detail::format_ascii_preview(ptr, peekLen, 512u, plainAscii, sizeof(plainAscii));
+            }
+        }
+        capture_managed_stack(&csCap);
+        void* rawFrames[32]{};
+        int rawCnt = backtrace(rawFrames, 32);
+        format_native_frames(rawFrames, rawCnt, btStrs, btPtrs, &btCount);
+    }
+
+    errno = savedInErrno;
+    int32_t ret = orig ? orig(mainCmd, subCmd, uiSeq, buff, len, method) : -1;
+    int outErrno = errno;
+
+    if (shouldLog) {
+        TraceDepthGuard guard;
+        @autoreleasepool {
+            const char* tag = (wireEst == detail::kMarkLen852) ? "WIRE852"
+                            : (wireEst == detail::kMarkLen100) ? "WIRE100"
+                            : "WIRE_RPC";
+            unsigned long long sec = elapsedMs / 1000ULL;
+            unsigned long long ms  = elapsedMs % 1000ULL;
+            bob_log::logf("[NET-TRACE] [RPC-ENQ] #%u +%llu.%03llus (%s) [%s] main=0x%02x sub=0x%04x seq=0x%08x rawLen=%u wireEst=%zu ret=%d plain64=%s ascii=\"%s\"",
+                          seq, sec, ms, wall, tag,
+                          static_cast<unsigned>(mainCmd),
+                          static_cast<unsigned>(subCmd),
+                          static_cast<unsigned>(uiSeq),
+                          static_cast<unsigned>(len),
+                          wireEst,
+                          static_cast<int>(ret),
+                          plainHex[0] ? plainHex : "-",
+                          plainAscii[0] ? plainAscii : "");
+            if (csCap.count > 0) {
+                detail::chunk_and_emit_frames(csCap.ptrs, csCap.count, [&](int part, const char* text) {
+                    bob_log::logf("[NET-TRACE] [RPC-CS] #%u cs(n=%d p=%d): %s",
+                                  seq, csCap.count, part, text);
+                });
+            }
+            if (btCount > 0) {
+                detail::chunk_and_emit_frames(btPtrs, btCount, [&](int part, const char* text) {
+                    bob_log::logf("[NET-TRACE] [RPC-BT] #%u bt(n=%d p=%d): %s",
+                                  seq, btCount, part, text);
+                });
+            }
+        }
+    }
+    errno = outErrno;
+    return ret;
+}
+
+int32_t hooked_ext_tcp_send(uintptr_t tcpInst, void* byteArrObj, int32_t len, int32_t flag,
+                              const il2cpp::MethodInfo* method) {
+    fn_ext_tcp_send_t orig = g_orig_ext_tcp_send;
+    if (t_net_trace_depth > 0) {
+        return orig ? orig(tcpInst, byteArrObj, len, flag, method) : -1;
+    }
+
+    int savedInErrno = errno;
+    uint32_t seq = g_tcp_enq_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+    bool shouldLog = (seq <= kMaxTcpEnqLogs);
+
+    char wall[20] = {0};
+    uint64_t elapsedMs = 0;
+    char plainHex[detail::kHexDumpBytes * 2u + 1u] = {0};
+    char plainAscii[220] = {0};
+    ManagedStackCapture csCap{};
+
+    if (shouldLog) {
+        TraceDepthGuard guard;
+        uint64_t nowNs = monotonic_ns();
+        elapsedMs = elapsed_ms_since(nowNs);
+        format_wall_time(wall, sizeof(wall));
+
+        if (len > 0 && byteArrObj && il2cpp::is_readable_mem(byteArrObj, 0x20u)) {
+            uint32_t arrLen = *reinterpret_cast<const uint32_t*>(
+                reinterpret_cast<const uint8_t*>(byteArrObj) + 0x18u);
+            size_t avail = static_cast<size_t>(arrLen);
+            size_t req = static_cast<size_t>(len);
+            size_t n = (req < avail) ? req : avail;
+            if (n > 512u) n = 512u;
+            const void* payload = reinterpret_cast<const uint8_t*>(byteArrObj) + 0x20u;
+            if (n > 0 && il2cpp::is_readable_mem(payload, n)) {
+                detail::format_hex_prefix(payload, n, detail::kHexDumpBytes, plainHex, sizeof(plainHex));
+                detail::format_ascii_preview(payload, n, n, plainAscii, sizeof(plainAscii));
+            }
+        }
+        capture_managed_stack(&csCap);
+    }
+
+    errno = savedInErrno;
+    int32_t ret = orig ? orig(tcpInst, byteArrObj, len, flag, method) : -1;
+    int outErrno = errno;
+
+    if (shouldLog) {
+        TraceDepthGuard guard;
+        @autoreleasepool {
+            unsigned long long sec = elapsedMs / 1000ULL;
+            unsigned long long ms  = elapsedMs % 1000ULL;
+            bob_log::logf("[NET-TRACE] [TCP-ENQ] #%u +%llu.%03llus (%s) inst=0x%llx len=%d flag=0x%02x ret=%d plain64=%s ascii=\"%s\"",
+                          seq, sec, ms, wall,
+                          static_cast<unsigned long long>(tcpInst),
+                          static_cast<int>(len),
+                          static_cast<unsigned>(flag & 0xff),
+                          static_cast<int>(ret),
+                          plainHex[0] ? plainHex : "-",
+                          plainAscii[0] ? plainAscii : "");
+            if (csCap.count > 0) {
+                detail::chunk_and_emit_frames(csCap.ptrs, csCap.count, [&](int part, const char* text) {
+                    bob_log::logf("[NET-TRACE] [TCP-CS] #%u cs(n=%d p=%d): %s",
+                                  seq, csCap.count, part, text);
+                });
+            }
+        }
+    }
+    errno = outErrno;
+    return ret;
+}
+
+int32_t hooked_ext_rpc_init(void* szIpStr, uint16_t port, void* keyStr, void* verStr,
+                              const il2cpp::MethodInfo* method) {
+    fn_ext_rpc_init_t orig = g_orig_ext_rpc_init;
+    int savedInErrno = errno;
+    if (t_net_trace_depth == 0) {
+        TraceDepthGuard guard;
+        std::string ip = il2cpp::read_string(szIpStr);
+        std::string ver = il2cpp::read_string(verStr);
+        std::string key = il2cpp::read_string(keyStr);
+        bob_log::logf("[NET-TRACE] [RPC-INIT] ip=%s port=%u ver=%s keyLen=%zu",
+                      ip.empty() ? "-" : ip.c_str(),
+                      static_cast<unsigned>(port),
+                      ver.empty() ? "-" : ver.c_str(),
+                      key.size());
+    }
+    errno = savedInErrno;
+    return orig ? orig(szIpStr, port, keyStr, verStr, method) : -1;
+}
+
+} // namespace
+
+void check_il2cpp_hooks() {
+    if (g_il2cpp_hook_done.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!il2cpp::is_ready()) {
+        return;
+    }
+    bool installedNow = false;
+    il2cpp::Class* extCls = nullptr;
+    const il2cpp::MethodInfo* mRpcCall = nullptr;
+    const il2cpp::MethodInfo* mRpcInit = nullptr;
+    const il2cpp::MethodInfo* mTcpSend = nullptr;
+    unsigned maskCall = 0u, maskInit = 0u, maskTcp = 0u;
+    void* origCallCopy = nullptr;
+    int walkApi = 0;
+
+    os_unfair_lock_lock(&g_il2cpp_hook_lock);
+    if (!g_il2cpp_hook_done.load(std::memory_order_relaxed)) {
+        init_managed_stack_apis();
+        extCls = il2cpp::find_class("", "ExternDllManager");
+        if (extCls) {
+            mRpcCall = il2cpp::find_method(extCls, "RpcCall", 5);
+            mRpcInit = il2cpp::find_method(extCls, "RpcInit", 4);
+            mTcpSend = il2cpp::find_method(extCls, "TcpSend", 4);
+
+            maskCall = mRpcCall
+                ? patch_method_info_slots(mRpcCall, reinterpret_cast<void*>(&hooked_ext_rpc_call),
+                                          reinterpret_cast<void**>(&g_orig_ext_rpc_call))
+                : 0u;
+            maskInit = mRpcInit
+                ? patch_method_info_slots(mRpcInit, reinterpret_cast<void*>(&hooked_ext_rpc_init),
+                                          reinterpret_cast<void**>(&g_orig_ext_rpc_init))
+                : 0u;
+            maskTcp = mTcpSend
+                ? patch_method_info_slots(mTcpSend, reinterpret_cast<void*>(&hooked_ext_tcp_send),
+                                          reinterpret_cast<void**>(&g_orig_ext_tcp_send))
+                : 0u;
+
+            if (maskCall || maskInit || maskTcp) {
+                g_il2cpp_hook_done.store(true, std::memory_order_release);
+                installedNow = true;
+                origCallCopy = reinterpret_cast<void*>(g_orig_ext_rpc_call);
+                walkApi = (g_walk_stack && g_meth_name && g_meth_cls) ? 1 : 0;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_il2cpp_hook_lock);
+
+    if (installedNow) {
+        int savedErrno = errno;
+        unsigned long long callRva = 0;
+        if (origCallCopy) {
+            Dl_info di{};
+            if (dladdr(origCallCopy, &di) != 0 && di.dli_fbase) {
+                callRva = static_cast<unsigned long long>(
+                    reinterpret_cast<uintptr_t>(origCallCopy) - reinterpret_cast<uintptr_t>(di.dli_fbase));
+            }
+        }
+        bob_log::logf("[NET-TRACE] [IL2CPP-HOOK] ExternDllManager cls=%p RpcCall=%p(slots=0x%x orig=%p uf+0x%llx) RpcInit=%p(slots=0x%x) TcpSend=%p(slots=0x%x) walkApi=%d",
+                      extCls,
+                      mRpcCall, maskCall, origCallCopy, callRva,
+                      mRpcInit, maskInit,
+                      mTcpSend, maskTcp,
+                      walkApi);
+        errno = savedErrno;
+    }
 }
 
 } // namespace net_trace

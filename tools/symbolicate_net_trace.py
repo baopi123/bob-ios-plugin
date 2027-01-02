@@ -34,9 +34,10 @@ class MethodSym:
 
 
 class SymbolResolver:
-    def __init__(self, image_base: int = 0, max_method_span: int = 0x20000) -> None:
+    def __init__(self, image_base: int = 0, max_method_span: int = 0x20000, max_native_span: int = 0x800) -> None:
         self.image_base = image_base
         self.max_method_span = max_method_span
+        self.max_native_span = max_native_span
         self.methods: List[MethodSym] = []
         self.method_addrs: List[int] = []
         self.native_syms: List[MethodSym] = []
@@ -306,10 +307,15 @@ class SymbolResolver:
             if idx >= 0:
                 m = self.native_syms[idx]
                 delta = offset - m.addr
-                if delta <= 0x20000:
+                if delta <= self.max_native_span:
                     return f"[native:{m.source}] {m.name} + 0x{delta:x} (@ 0x{m.addr:x})"
+                if not in_il2cpp:
+                    nxt = self.native_syms[idx + 1] if (idx + 1) < len(self.native_syms) else None
+                    nxt_desc = f"{nxt.name}@0x{nxt.addr:x}" if nxt else "EOF"
+                    sec_tag = f"{sect} " if sect else ""
+                    return f"[{sec_tag}unexported_cpp between {m.name}@0x{m.addr:x} .. {nxt_desc}]"
 
-        if self.methods:
+        if self.methods and (in_il2cpp or not self.sections):
             idx = bisect.bisect_right(self.method_addrs, offset) - 1
             if idx >= 0:
                 m = self.methods[idx]
@@ -352,11 +358,42 @@ class CorrelatedEvent:
     text: str
 
 
+@dataclass
+class EnqueueEvent:
+    kind: str  # "RPC-ENQ" or "TCP-ENQ"
+    seq: int
+    rel_s: Optional[float]
+    wall_time: str
+    tag: str
+    main_cmd: str
+    sub_cmd: str
+    ui_seq: str
+    raw_len: int
+    wire_est: int
+    ret: int
+    plain64: str
+    ascii_preview: str
+    line_no: int
+    cs_frames: List[str] = field(default_factory=list)
+    bt_frames: List[str] = field(default_factory=list)
+
+
 RE_TRACE_HDR = re.compile(
     r"\[NET-TRACE\]\s*#(\d+)\s+\+([0-9.]+)s\s+\(([^)]+)\)\s+\[([^\]]+)\]\s+"
     r"api=(\S+)\s+fd=(-?\d+)\s+peer=(\S+)\s+len=(\d+)\s+ret=(-?\d+)\s+err=(-?\d+)\s+head64=(\S+)"
 )
 RE_TRACE_BT = re.compile(r"\[NET-TRACE\]\s*#(\d+)\s+bt\([^)]*\):\s*(.+)$")
+RE_RPC_ENQ = re.compile(
+    r"\[NET-TRACE\]\s*\[RPC-ENQ\]\s*#(\d+)\s+\+([0-9.]+)s\s+\(([^)]+)\)\s+\[([^\]]+)\]\s+"
+    r"main=(\S+)\s+sub=(\S+)\s+seq=(\S+)\s+rawLen=(\d+)\s+wireEst=(\d+)\s+ret=(-?\d+)\s+plain64=(\S+)\s+ascii=\"(.*)\"$"
+)
+RE_RPC_CS = re.compile(r"\[NET-TRACE\]\s*\[RPC-CS\]\s*#(\d+)\s+cs\([^)]*\):\s*(.+)$")
+RE_RPC_BT = re.compile(r"\[NET-TRACE\]\s*\[RPC-BT\]\s*#(\d+)\s+bt\([^)]*\):\s*(.+)$")
+RE_TCP_ENQ = re.compile(
+    r"\[NET-TRACE\]\s*\[TCP-ENQ\]\s*#(\d+)\s+\+([0-9.]+)s\s+\(([^)]+)\)\s+"
+    r"inst=(\S+)\s+len=(\d+)\s+flag=(\S+)\s+ret=(-?\d+)\s+plain64=(\S+)\s+ascii=\"(.*)\"$"
+)
+RE_TCP_CS = re.compile(r"\[NET-TRACE\]\s*\[TCP-CS\]\s*#(\d+)\s+cs\([^)]*\):\s*(.+)$")
 RE_NET_EVENT = re.compile(r"\[NET-TRACE\]\s*\[EVENT\]\s*(#\d+\s+\+[0-9.]+s\s+\(([^)]+)\)\s+.*)$")
 RE_STDERR_LINE = re.compile(r"^(?:(\d{2}:\d{2}:\d{2})\s+\[BOB-LOG\]\s*)?(?:\[STDERR\]\s*)?(?:\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2}\.\d+)\s+balls\[[^\]]+\]\s*)?(.*)$")
 RE_FRAME = re.compile(r"^([^+(\s]+)\+0x([0-9A-Fa-f]+)(?:\(([^)]*)\))?$")
@@ -371,9 +408,12 @@ def parse_wall_seconds(ts: str) -> Optional[float]:
     return h * 3600.0 + mn * 60.0 + s + frac
 
 
-def parse_log(log_path: str) -> Tuple[List[TraceEvent], List[CorrelatedEvent]]:
+def parse_log_ex(log_path: str) -> Tuple[List[TraceEvent], List[EnqueueEvent], List[CorrelatedEvent]]:
     traces_by_seq: Dict[int, TraceEvent] = {}
     traces_order: List[TraceEvent] = []
+    rpc_by_seq: Dict[int, EnqueueEvent] = {}
+    tcp_by_seq: Dict[int, EnqueueEvent] = {}
+    enqueues_order: List[EnqueueEvent] = []
     events: List[CorrelatedEvent] = []
 
     with open(log_path, "r", encoding="utf-8", errors="replace") as f:
@@ -410,6 +450,73 @@ def parse_log(log_path: str) -> Tuple[List[TraceEvent], List[CorrelatedEvent]]:
                     ev.frames.extend(parts)
                 continue
 
+            m_rpc = RE_RPC_ENQ.search(line)
+            if m_rpc:
+                seq = int(m_rpc.group(1))
+                enq = EnqueueEvent(
+                    kind="RPC-ENQ",
+                    seq=seq,
+                    rel_s=float(m_rpc.group(2)),
+                    wall_time=m_rpc.group(3),
+                    tag=m_rpc.group(4),
+                    main_cmd=m_rpc.group(5),
+                    sub_cmd=m_rpc.group(6),
+                    ui_seq=m_rpc.group(7),
+                    raw_len=int(m_rpc.group(8)),
+                    wire_est=int(m_rpc.group(9)),
+                    ret=int(m_rpc.group(10)),
+                    plain64=m_rpc.group(11),
+                    ascii_preview=m_rpc.group(12),
+                    line_no=line_no,
+                )
+                rpc_by_seq[seq] = enq
+                enqueues_order.append(enq)
+                continue
+
+            m_rcs = RE_RPC_CS.search(line)
+            if m_rcs:
+                enq = rpc_by_seq.get(int(m_rcs.group(1)))
+                if enq is not None:
+                    enq.cs_frames.extend([p.strip() for p in m_rcs.group(2).split(" <- ") if p.strip()])
+                continue
+
+            m_rbt = RE_RPC_BT.search(line)
+            if m_rbt:
+                enq = rpc_by_seq.get(int(m_rbt.group(1)))
+                if enq is not None:
+                    enq.bt_frames.extend([p.strip() for p in m_rbt.group(2).split(" <- ") if p.strip()])
+                continue
+
+            m_tcp = RE_TCP_ENQ.search(line)
+            if m_tcp:
+                seq = int(m_tcp.group(1))
+                enq = EnqueueEvent(
+                    kind="TCP-ENQ",
+                    seq=seq,
+                    rel_s=float(m_tcp.group(2)),
+                    wall_time=m_tcp.group(3),
+                    tag="TCP",
+                    main_cmd=m_tcp.group(6),
+                    sub_cmd=m_tcp.group(4),
+                    ui_seq="-",
+                    raw_len=int(m_tcp.group(5)),
+                    wire_est=int(m_tcp.group(5)),
+                    ret=int(m_tcp.group(7)),
+                    plain64=m_tcp.group(8),
+                    ascii_preview=m_tcp.group(9),
+                    line_no=line_no,
+                )
+                tcp_by_seq[seq] = enq
+                enqueues_order.append(enq)
+                continue
+
+            m_tcs = RE_TCP_CS.search(line)
+            if m_tcs:
+                enq = tcp_by_seq.get(int(m_tcs.group(1)))
+                if enq is not None:
+                    enq.cs_frames.extend([p.strip() for p in m_tcs.group(2).split(" <- ") if p.strip()])
+                continue
+
             m_nev = RE_NET_EVENT.search(line)
             if m_nev:
                 wall = m_nev.group(2)
@@ -424,14 +531,36 @@ def parse_log(log_path: str) -> Tuple[List[TraceEvent], List[CorrelatedEvent]]:
                 )
                 continue
 
-            if "GiantSDK_nativeOnEvent" in line or "OnErrorMsg:" in line or "[NET-TRACE] [EVENT-INIT]" in line:
+            if any(k in line for k in (
+                "GiantSDK_nativeOnEvent",
+                "OnErrorMsg:",
+                "[NET-TRACE] [EVENT-INIT]",
+                "[NET-TRACE] [IL2CPP-HOOK]",
+                "[NET-TRACE] [RPC-INIT]",
+                "token code:",
+                "turingID.ticket",
+                "GameCoreCenter:gameOver",
+            )):
                 m_st = RE_STDERR_LINE.match(line)
                 wall = ""
                 body = line
                 if m_st:
                     wall = m_st.group(2) or m_st.group(1) or ""
                     body = m_st.group(3) or line
-                kind = "ERROR_MSG" if "OnErrorMsg:" in line else ("EVENT_INIT" if "[EVENT-INIT]" in line else "NATIVE_EVENT")
+                if "OnErrorMsg:" in line:
+                    kind = "ERROR_MSG"
+                elif "[EVENT-INIT]" in line:
+                    kind = "EVENT_INIT"
+                elif "[IL2CPP-HOOK]" in line:
+                    kind = "IL2CPP_HOOK"
+                elif "[RPC-INIT]" in line:
+                    kind = "RPC_INIT"
+                elif "token code:" in line or "turingID.ticket" in line:
+                    kind = "RISK_TICKET"
+                elif "gameOver" in line:
+                    kind = "GAME_STATE"
+                else:
+                    kind = "NATIVE_EVENT"
                 events.append(
                     CorrelatedEvent(
                         line_no=line_no,
@@ -442,6 +571,11 @@ def parse_log(log_path: str) -> Tuple[List[TraceEvent], List[CorrelatedEvent]]:
                     )
                 )
 
+    return traces_order, enqueues_order, events
+
+
+def parse_log(log_path: str) -> Tuple[List[TraceEvent], List[CorrelatedEvent]]:
+    traces_order, _enqueues, events = parse_log_ex(log_path)
     return traces_order, events
 
 
@@ -483,7 +617,8 @@ def main() -> int:
     ap.add_argument("--binary", default="", help="Optional path to decrypted UnityFramework Mach-O for native/ObjC frames")
     ap.add_argument("--image", default="UnityFramework", help="Target image name to resolve (default: UnityFramework)")
     ap.add_argument("--image-base", default="0x0", help="Optional base subtracted from script.json / dump.cs addresses (hex/dec)")
-    ap.add_argument("--max-method-span", default="0x20000", help="Max byte distance from method start (default: 0x20000)")
+    ap.add_argument("--max-method-span", default="0x20000", help="Max byte distance from IL2CPP method start (default: 0x20000)")
+    ap.add_argument("--max-native-span", default="0x800", help="Max byte distance from exported native symbol (default: 0x800)")
     ap.add_argument("--only-len", action="append", help="Filter packet lengths (e.g. --only-len 852 --only-len 100 or 852,100)")
     ap.add_argument("--min-len", type=int, default=0, help="Filter packets with len >= min-len (default: 0)")
     ap.add_argument("--context-sec", type=float, default=1.0, help="Seconds window around each packet to print nearby events (default: 1.0)")
@@ -492,8 +627,9 @@ def main() -> int:
 
     img_base = int(args.image_base, 16) if str(args.image_base).lower().startswith("0x") else int(args.image_base)
     max_span = int(args.max_method_span, 16) if str(args.max_method_span).lower().startswith("0x") else int(args.max_method_span)
+    max_nat = int(args.max_native_span, 16) if str(args.max_native_span).lower().startswith("0x") else int(args.max_native_span)
 
-    resolver = SymbolResolver(image_base=img_base, max_method_span=max_span)
+    resolver = SymbolResolver(image_base=img_base, max_method_span=max_span, max_native_span=max_nat)
     if args.script_json:
         n = resolver.load_script_json(args.script_json)
         print(f"[INIT] Loaded {n} methods from script.json: {args.script_json}")
@@ -504,54 +640,97 @@ def main() -> int:
         n = resolver.load_macho_binary(args.binary)
         print(f"[INIT] Loaded {n} native/ObjC symbols ({len(resolver.sections)} sections) from Mach-O: {args.binary}")
 
-    traces, corr_events = parse_log(args.log)
+    traces, enqueues, corr_events = parse_log_ex(args.log)
     only_lens = parse_len_filter(args.only_len)
     filtered = [
         t for t in traces
         if t.length >= args.min_len and (only_lens is None or t.length in only_lens)
     ]
-    print(f"[INIT] Parsed {len(traces)} [NET-TRACE] records ({len(filtered)} matched filter), {len(corr_events)} correlated log events\n")
+    filtered_enq = [
+        e for e in enqueues
+        if e.wire_est >= args.min_len and (only_lens is None or e.wire_est in only_lens or e.raw_len in only_lens)
+    ]
+    print(f"[INIT] Parsed {len(traces)} socket sends ({len(filtered)} matched), {len(enqueues)} enqueues ({len(filtered_enq)} matched), {len(corr_events)} correlated events\n")
 
-    if not filtered:
+    if filtered_enq:
+        enq_groups: Dict[Tuple[str, int, str, str, Tuple[str, ...], Tuple[str, ...]], List[EnqueueEvent]] = defaultdict(list)
+        for e in filtered_enq:
+            enq_groups[(e.kind, e.wire_est, e.main_cmd, e.sub_cmd, tuple(e.cs_frames), tuple(e.bt_frames))].append(e)
+
+        def enq_sort_key(kv):
+            (kind, west, _m, _s, _cs, _bt), hits = kv
+            prio = 0 if west == 852 else (1 if west == 100 else 2)
+            return (prio, -len(hits), -west, kind)
+
+        print("=" * 88)
+        print("ENQUEUE CALLER SUMMARY ([RPC-ENQ] / [TCP-ENQ] with C#/HybridCLR Stack & Plaintext)")
+        print("=" * 88)
+        for gid, ((kind, west, mcmd, scmd, cs_frames, bt_frames), hits) in enumerate(sorted(enq_groups.items(), key=enq_sort_key), 1):
+            sample = hits[0]
+            print(f"\n[EnqChain #{gid}] {kind} [{sample.tag}] main={mcmd} sub={scmd} rawLen={sample.raw_len} wireEst={west} hits={len(hits)}")
+            times_preview = ", ".join(f"#{h.seq}@{h.wall_time}" for h in hits[:8])
+            if len(hits) > 8:
+                times_preview += f", ... (+{len(hits) - 8} more)"
+            print(f"  Occurrences: {times_preview}")
+            print(f"  Sample plain64: {sample.plain64}")
+            if sample.ascii_preview:
+                print(f"  Sample ascii:   \"{sample.ascii_preview}\"")
+            if cs_frames:
+                print("  Managed / HybridCLR Stack:")
+                for idx, cfr in enumerate(cs_frames):
+                    print(f"    [CS {idx:02d}] {cfr}")
+            else:
+                print("  Managed / HybridCLR Stack: (none captured)")
+            if bt_frames:
+                print("  Native Stack:")
+                for idx, fr in enumerate(bt_frames):
+                    raw_s, sym_s = format_frame(fr, args.image, resolver)
+                    if sym_s:
+                        print(f"    [BT {idx:02d}] {raw_s:30s} -> {sym_s}")
+                    else:
+                        print(f"    [BT {idx:02d}] {raw_s}")
+
+    if not filtered and not filtered_enq:
         print("No matching [NET-TRACE] records found in log.")
         return 0
 
-    # Group identical call chains by (len, tuple(resolved target frames / raw frames))
-    groups: Dict[Tuple[int, Tuple[str, ...]], List[TraceEvent]] = defaultdict(list)
-    for t in filtered:
-        sig_key = tuple(t.frames)
-        groups[(t.length, sig_key)].append(t)
+    if filtered:
+        # Group identical call chains by (len, tuple(resolved target frames / raw frames))
+        groups: Dict[Tuple[int, Tuple[str, ...]], List[TraceEvent]] = defaultdict(list)
+        for t in filtered:
+            sig_key = tuple(t.frames)
+            groups[(t.length, sig_key)].append(t)
 
-    # Sort priority lengths first (852, 100), then descending hit count
-    def group_sort_key(kv: Tuple[Tuple[int, Tuple[str, ...]], List[TraceEvent]]) -> Tuple[int, int, int]:
-        (plen, _), hits = kv
-        prio = 0 if plen == 852 else (1 if plen == 100 else 2)
-        return (prio, -len(hits), -plen)
+        # Sort priority lengths first (852, 100), then descending hit count
+        def group_sort_key(kv: Tuple[Tuple[int, Tuple[str, ...]], List[TraceEvent]]) -> Tuple[int, int, int]:
+            (plen, _), hits = kv
+            prio = 0 if plen == 852 else (1 if plen == 100 else 2)
+            return (prio, -len(hits), -plen)
 
-    print("=" * 88)
-    print("UNIQUE CALL STACK SUMMARY (Grouped by len + call chain)")
-    print("=" * 88)
-    for gid, ((plen, frames), hits) in enumerate(sorted(groups.items(), key=group_sort_key), 1):
-        sample = hits[0]
-        tag = f"LEN{plen}" if plen in (852, 100) else sample.tag
-        print(f"\n[Chain #{gid}] len={plen} [{tag}] hits={len(hits)} api={sample.api} peer={sample.peer}")
-        times_preview = ", ".join(f"#{h.seq}@{h.wall_time}" for h in hits[:8])
-        if len(hits) > 8:
-            times_preview += f", ... (+{len(hits) - 8} more)"
-        print(f"  Occurrences: {times_preview}")
-        print(f"  Sample head64: {sample.head64}")
-        if not frames:
-            print("  Call Stack: (none captured)")
-        else:
-            print("  Call Stack (frame 0 = innermost caller -> outer):")
-            for idx, fr in enumerate(frames):
-                raw_s, sym_s = format_frame(fr, args.image, resolver)
-                if sym_s:
-                    print(f"    [{idx:02d}] {raw_s:30s} -> {sym_s}")
-                else:
-                    print(f"    [{idx:02d}] {raw_s}")
+        print("\n" + "=" * 88)
+        print("SOCKET SEND SUMMARY (Grouped by len + call chain)")
+        print("=" * 88)
+        for gid, ((plen, frames), hits) in enumerate(sorted(groups.items(), key=group_sort_key), 1):
+            sample = hits[0]
+            tag = f"LEN{plen}" if plen in (852, 100) else sample.tag
+            print(f"\n[Chain #{gid}] len={plen} [{tag}] hits={len(hits)} api={sample.api} peer={sample.peer}")
+            times_preview = ", ".join(f"#{h.seq}@{h.wall_time}" for h in hits[:8])
+            if len(hits) > 8:
+                times_preview += f", ... (+{len(hits) - 8} more)"
+            print(f"  Occurrences: {times_preview}")
+            print(f"  Sample head64: {sample.head64}")
+            if not frames:
+                print("  Call Stack: (none captured)")
+            else:
+                print("  Call Stack (frame 0 = innermost caller -> outer):")
+                for idx, fr in enumerate(frames):
+                    raw_s, sym_s = format_frame(fr, args.image, resolver)
+                    if sym_s:
+                        print(f"    [{idx:02d}] {raw_s:30s} -> {sym_s}")
+                    else:
+                        print(f"    [{idx:02d}] {raw_s}")
 
-    if not args.unique_only:
+    if not args.unique_only and filtered:
         print("\n" + "=" * 88)
         print("TIMELINE & NEARBY EVENT CORRELATION")
         print("=" * 88)
@@ -569,22 +748,34 @@ def main() -> int:
             if len(t.frames) > 12:
                 print(f"  ... ({len(t.frames) - 12} more frames, see Summary above)")
 
-            if t_sec is not None and corr_events:
-                nearby = []
-                for cev in corr_events:
-                    if cev.sec_of_day is not None:
-                        dt = cev.sec_of_day - t_sec
-                        # Handle midnight wrap cleanly
-                        if dt > 43200.0:
-                            dt -= 86400.0
-                        elif dt < -43200.0:
-                            dt += 86400.0
-                        if abs(dt) <= args.context_sec:
-                            nearby.append((dt, cev))
-                    elif abs(cev.line_no - t.line_no) <= 15:
-                        nearby.append((0.0, cev))
-                for dt, cev in nearby[:10]:
-                    print(f"  {dt:+6.3f}s [{cev.kind}] {cev.text}")
+            if t_sec is not None:
+                for eq in enqueues:
+                    if eq.wire_est == t.length:
+                        esec = parse_wall_seconds(eq.wall_time)
+                        if esec is not None:
+                            edt = esec - t_sec
+                            if edt > 43200.0:
+                                edt -= 86400.0
+                            elif edt < -43200.0:
+                                edt += 86400.0
+                            if -1.0 <= edt <= 0.15:
+                                cs_top = eq.cs_frames[0] if eq.cs_frames else "-"
+                                print(f"  {edt:+6.3f}s [{eq.kind} match] #{eq.seq} main={eq.main_cmd} sub={eq.sub_cmd} rawLen={eq.raw_len} topCS={cs_top} ascii=\"{eq.ascii_preview[:80]}\"")
+                if corr_events:
+                    nearby = []
+                    for cev in corr_events:
+                        if cev.sec_of_day is not None:
+                            dt = cev.sec_of_day - t_sec
+                            if dt > 43200.0:
+                                dt -= 86400.0
+                            elif dt < -43200.0:
+                                dt += 86400.0
+                            if abs(dt) <= args.context_sec:
+                                nearby.append((dt, cev))
+                        elif abs(cev.line_no - t.line_no) <= 15:
+                            nearby.append((0.0, cev))
+                    for dt, cev in nearby[:10]:
+                        print(f"  {dt:+6.3f}s [{cev.kind}] {cev.text}")
 
     return 0
 

@@ -6,6 +6,7 @@
 #include "split_macro.h"
 #include "skin_module.h"
 #include "compat_guard.h"
+#include "net_trace_probe.h"
 #include "plugin_log.h"
 #include "lux_view_guard.h"
 #include "lux_dual.h"
@@ -239,6 +240,10 @@ void tick_main_thread(uint64_t now_ms) {
         if (!il2cpp::init()) return;
         g_status.il2cpp_ready = true;
     }
+#if ENABLE_NET_TRACE
+    net_trace::check_event_hooks();
+    net_trace::check_il2cpp_hooks();
+#endif
 
     resolve_symbols_if_needed(now_ms);
     const auto& cfg = bob_cfg::get();

@@ -15,6 +15,7 @@ namespace net_trace {
 
 void install();
 void check_event_hooks();
+void check_il2cpp_hooks();
 
 namespace detail {
 
@@ -28,6 +29,37 @@ inline constexpr size_t   kMaxBtChunkLen  = 760u;
 inline constexpr uint32_t kMaxGlobalLogs  = 600u;
 inline constexpr uint32_t kBurstFreeCount = 24u;
 inline constexpr uint64_t kOtherThrottleNs = 50000000ULL; // 50ms for non-852/non-100 >=100 packets
+
+inline size_t rpc_wire_est(size_t raw_len) {
+    // UnityFramework @ 0x26dc74 + 0x24d6e0 + 0x26de34:
+    // padded = ((raw_len + 11 + 15) & ~15) = ((raw_len + 26) & ~15)
+    // wire   = padded + 16(IV) + 4(wire_hdr) = padded + 20
+    return ((raw_len + 26u) & ~static_cast<size_t>(15u)) + 20u;
+}
+
+inline void format_ascii_preview(const void* data, size_t len, size_t maxBytes, char* out, size_t outCap) {
+    if (!out || outCap == 0) return;
+    out[0] = '\0';
+    if (!data || len == 0 || maxBytes == 0 || outCap < 2) return;
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    size_t n = (len < maxBytes) ? len : maxBytes;
+    size_t pos = 0;
+    bool prevDot = false;
+    for (size_t i = 0; i < n && (pos + 1) < outCap; ++i) {
+        uint8_t b = bytes[i];
+        if (b >= 0x20u && b <= 0x7eu) {
+            char c = static_cast<char>(b);
+            if (c == '"' || c == '\\') c = '\'';
+            out[pos++] = c;
+            prevDot = false;
+        } else if (!prevDot && pos > 0) {
+            out[pos++] = '.';
+            prevDot = true;
+        }
+    }
+    while (pos > 0 && out[pos - 1] == '.') --pos;
+    out[pos] = '\0';
+}
 
 inline bool should_trace_candidate(int fd, const void* buf, size_t len, bool is_fd_write) {
     if (fd < 0 || !buf || len < kMinTraceLen) {
