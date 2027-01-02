@@ -5,12 +5,12 @@
 namespace bob_cfg {
 
 struct Settings {
-    // 1. 视野（1.00x~2.50x 可调，viewScale_divisor 上限 4.80）
+    // 1. 视野（1.00x~2.00x 安全地图上限可调，viewScale_divisor 上限 4.80）
     bool  view_enabled      = false;
     bool  desktop_view      = false;
     bool  view_smooth       = true;   // 镜头平滑无痕跟手
     float view_scale        = 1.65f;
-    float desktop_scale     = 2.00f;
+    float desktop_scale     = 1.80f;
     float name_size         = 1.00f;  // 大视野同步放大球体名字 (1.0~2.5x)
     bool  name_rank         = false;  // 实时排名显示（球名 #1 前缀 + 局内战况排名小卡）
 

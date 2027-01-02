@@ -16,6 +16,9 @@
 #include "lux_skin_off.h"
 #include "lux_antidetect.h"
 #include "lux_rank.h"
+#include "camera_filter.h"
+#include <mach/mach.h>
+#include <atomic>
 #include <vector>
 #include <ctime>
 #include <cmath>
@@ -44,6 +47,12 @@ uint64_t lux_now_ms() {
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000);
 }
 
+uint64_t lux_now_ns() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 il2cpp::Class*            g_cls_cam = nullptr;
 il2cpp::FieldInfo*        g_f_cam_inst = nullptr;
 const il2cpp::MethodInfo* g_m_cam_inst = nullptr;
@@ -52,18 +61,34 @@ bool                      g_view_scale_is_static = false;
 size_t                    g_off_view_scale = 0;
 size_t                    g_off_view_div = 0;
 size_t                    g_off_view_max_div = 0;
+size_t                    g_off_cam_rect = 0;
 bool                      g_cam_logged_init = false;
 bool                      g_cam_logged_fields = false;
 bool                      g_cam_logged_active = false;
 float                     g_last_logged_scale = -1.0f;
 
-using fn_cam_get_main_t  = void* (*)();
-using fn_cam_get_ortho_t = float (*)(void*);
-using fn_cam_set_ortho_t = void (*)(void*, float);
+using fn_cam_get_main_t    = void* (*)();
+using fn_cam_get_ortho_t   = float (*)(void*);
+using fn_cam_set_ortho_t   = void (*)(void*, float);
+using fn_cam_get_aspect_t  = float (*)(void*);
+using fn_screen_dim_t      = int32_t (*)();
+using fn_comp_get_xform_t  = void* (*)(void*);
+using fn_xform_get_pos_t   = void (*)(void*, il2cpp::Vector3*);
+using fn_xform_set_pos_t   = void (*)(void*, const il2cpp::Vector3*);
+using fn_cam_callback_t    = void (*)(void*, const il2cpp::MethodInfo*);
+
 fn_cam_get_main_t         g_icall_cam_main = nullptr;
 fn_cam_get_ortho_t        g_icall_get_ortho = nullptr;
 fn_cam_set_ortho_t        g_icall_set_ortho = nullptr;
+fn_cam_get_aspect_t       g_icall_cam_aspect = nullptr;
+fn_screen_dim_t           g_icall_scr_w = nullptr;
+fn_screen_dim_t           g_icall_scr_h = nullptr;
+fn_comp_get_xform_t       g_icall_comp_xform = nullptr;
+fn_xform_get_pos_t        g_icall_xform_get_pos = nullptr;
+fn_xform_set_pos_t        g_icall_xform_set_pos = nullptr;
+
 void*                     g_last_main_cam = nullptr;
+void*                     g_last_cam_ptr = nullptr;
 bool                      g_has_orig_ortho = false;
 float                     g_init_ortho = 0.0f;
 float                     g_orig_ortho = 0.0f;
@@ -73,6 +98,341 @@ float                     g_smooth_vs = 1.0f;
 bool                      g_was_vs_active = false;
 uint64_t                  g_cam_active_start_ms = 0;
 bool                      g_cam_verify_logged = false;
+
+struct CamSyncConfig {
+    std::atomic<bool>  in_match{false};
+    std::atomic<bool>  active{false};
+    std::atomic<bool>  div_written{false};
+    std::atomic<bool>  smooth_enabled{true};
+    std::atomic<bool>  user_adjusting{false};
+    std::atomic<float> scale{1.0f};
+};
+CamSyncConfig             g_cam_sync;
+
+bob_cam::FilterState      g_cam_filter{};
+bob_cam::FilterOutput     g_last_cam_out{};
+float                     g_last_cam_raw_ortho = 0.0f;
+float                     g_last_cam_aspect = 1.7778f;
+bool                      g_last_cam_bounds_valid = false;
+bool                      g_last_cam_synced = false;
+float                     g_cam_last_rb_ortho = 0.0f;
+float                     g_last_pos_clamp_dx = 0.0f;
+float                     g_last_pos_clamp_dy = 0.0f;
+uint64_t                  g_last_cam_step_ns = 0;
+
+void*                     g_saved_cam_ptr = nullptr;
+void*                     g_saved_xform_ptr = nullptr;
+bool                      g_has_saved_native_cam = false;
+float                     g_saved_native_ortho = 0.0f;
+bool                      g_has_saved_native_pos = false;
+il2cpp::Vector3           g_saved_native_pos = {0.0f, 0.0f, 0.0f};
+
+fn_cam_callback_t         g_orig_fire_pre_cull = nullptr;
+fn_cam_callback_t         g_orig_fire_post_render = nullptr;
+bool                      g_cam_hooks_attempted = false;
+unsigned                  g_precull_hook_mask = 0u;
+unsigned                  g_postrender_hook_mask = 0u;
+std::atomic<uint64_t>     g_last_precull_ms{0};
+std::atomic<uint64_t>     g_last_postrender_ms{0};
+std::atomic<uint32_t>     g_precull_hits{0};
+std::atomic<uint32_t>     g_postrender_hits{0};
+
+bool is_unity_obj_alive(void* obj) {
+    if (!il2cpp::is_valid_ptr(obj) || !il2cpp::is_readable_mem(obj, 0x18u)) return false;
+    void* cached_ptr = nullptr;
+    memcpy(&cached_ptr, reinterpret_cast<const uint8_t*>(obj) + 0x10, sizeof(void*));
+    return il2cpp::is_valid_ptr(cached_ptr);
+}
+
+bool is_writable_mem_cam(const void* ptr, size_t len) {
+    if (!il2cpp::is_valid_ptr(ptr) || len == 0 || len > 0x1000u) return false;
+    vm_address_t addr = reinterpret_cast<vm_address_t>(ptr);
+    vm_address_t end  = addr + len;
+    while (addr < end) {
+        vm_address_t cur = addr;
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &cur, &size, VM_REGION_BASIC_INFO_64,
+                                        reinterpret_cast<vm_region_info_t>(&info), &count, &obj);
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (kr != KERN_SUCCESS || size == 0 || cur > addr) return false;
+        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) {
+            return false;
+        }
+        vm_address_t regEnd = cur + size;
+        if (regEnd <= addr) return false;
+        addr = regEnd;
+    }
+    return true;
+}
+
+unsigned patch_cam_method_slots(const il2cpp::MethodInfo* mi, void* hookFn, void** outOrig) {
+    if (!mi || !hookFn || !outOrig) return 0u;
+    if (!il2cpp::is_readable_mem(mi, 0x70u) || !is_writable_mem_cam(mi, 0x70u)) {
+        return 0u;
+    }
+    auto* slots = reinterpret_cast<uintptr_t*>(const_cast<il2cpp::MethodInfo*>(mi));
+    const uintptr_t orig0 = slots[0];
+    const uintptr_t hookVal = reinterpret_cast<uintptr_t>(hookFn);
+    if (orig0 == 0 || orig0 == hookVal) {
+        return 0u;
+    }
+    *outOrig = reinterpret_cast<void*>(orig0);
+    unsigned mask = 0u;
+    slots[0] = hookVal;
+    mask |= 1u << 0;
+    if (slots[1] == orig0) {
+        slots[1] = hookVal;
+        mask |= 1u << 1;
+    }
+    if (slots[12] == orig0) {
+        slots[12] = hookVal;
+        mask |= 1u << 2;
+    }
+    if (slots[13] == orig0) {
+        slots[13] = hookVal;
+        mask |= 1u << 3;
+    }
+    return mask;
+}
+
+void restore_saved_cam_state() {
+    if (g_has_saved_native_cam && is_unity_obj_alive(g_saved_cam_ptr) && g_icall_set_ortho) {
+        g_icall_set_ortho(g_saved_cam_ptr, g_saved_native_ortho);
+    }
+    if (g_has_saved_native_pos && is_unity_obj_alive(g_saved_xform_ptr) && g_icall_xform_set_pos) {
+        g_icall_xform_set_pos(g_saved_xform_ptr, &g_saved_native_pos);
+    }
+    g_has_saved_native_cam = false;
+    g_has_saved_native_pos = false;
+    g_saved_cam_ptr = nullptr;
+    g_saved_xform_ptr = nullptr;
+}
+
+float resolve_cam_aspect(void* main_cam) {
+    float aspect = 1.7778f;
+    if (g_icall_cam_aspect && is_unity_obj_alive(main_cam)) {
+        float a = g_icall_cam_aspect(main_cam);
+        if (std::isfinite(a) && a >= 0.5f && a <= 4.0f) {
+            return a;
+        }
+    }
+    if (g_icall_scr_w && g_icall_scr_h) {
+        int32_t w = g_icall_scr_w();
+        int32_t h = g_icall_scr_h();
+        if (w > 0 && h > 0) {
+            aspect = bob_cam::clampf_val((float)w / (float)h, 0.5f, 4.0f);
+        }
+    }
+    return aspect;
+}
+
+bool read_cam_bounds(const bob_cam::Vec3& cam_pos, bob_cam::MapBounds& out_bounds) {
+    out_bounds = bob_cam::MapBounds{};
+    void* cam_follow = nullptr;
+    if (g_cls_cam && g_f_cam_inst) {
+        il2cpp::get_static_field_value(g_f_cam_inst, &cam_follow);
+    }
+    if (!il2cpp::is_valid_ptr(cam_follow)) {
+        cam_follow = g_last_cam_ptr;
+    }
+    if (g_off_cam_rect < 0x10 || !il2cpp::is_valid_ptr(cam_follow)) {
+        return false;
+    }
+    il2cpp::Vector4 rc = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (!il2cpp::read_field<il2cpp::Vector4>(cam_follow, g_off_cam_rect, rc)) {
+        return false;
+    }
+    return bob_cam::validate_map_bounds(rc.x, rc.y, rc.z, rc.w, cam_pos, out_bounds);
+}
+
+bool apply_camera_filter(void* main_cam, uint64_t now_ms, bool from_pre_cull, bool pre_cull_synced) {
+    (void)now_ms;
+    if (!is_unity_obj_alive(main_cam) || !g_icall_get_ortho || !g_icall_set_ortho) {
+        if (from_pre_cull) {
+            g_has_saved_native_cam = false;
+            g_has_saved_native_pos = false;
+        }
+        return false;
+    }
+    if (main_cam != g_last_main_cam) {
+        restore_saved_cam_state();
+        g_last_main_cam = main_cam;
+        g_cam_filter.reset();
+        g_last_cam_step_ns = 0;
+        g_has_orig_ortho = false;
+        g_init_ortho = 0.0f;
+        g_orig_ortho = 0.0f;
+        g_smooth_ortho = 0.0f;
+        g_was_ortho_active = false;
+    }
+
+    float raw_ortho = g_icall_get_ortho(main_cam);
+    if (!std::isfinite(raw_ortho) || raw_ortho <= 0.5f || raw_ortho >= 500.0f) {
+        if (from_pre_cull) {
+            g_has_saved_native_cam = false;
+            g_has_saved_native_pos = false;
+        }
+        return false;
+    }
+
+    uint64_t now_ns = lux_now_ns();
+    float dt = 0.016f;
+    if (g_last_cam_step_ns > 0 && now_ns > g_last_cam_step_ns) {
+        dt = (float)(now_ns - g_last_cam_step_ns) * 1e-9f;
+        dt = bob_cam::clampf_val(dt, 0.002f, 0.100f);
+    }
+    g_last_cam_step_ns = now_ns;
+
+    float aspect = resolve_cam_aspect(main_cam);
+    void* cam_xform = nullptr;
+    il2cpp::Vector3 raw_pos_v = {0.0f, 0.0f, -10.0f};
+    bool has_pos = false;
+    if (g_icall_comp_xform && g_icall_xform_get_pos && g_icall_xform_set_pos) {
+        cam_xform = g_icall_comp_xform(main_cam);
+        if (is_unity_obj_alive(cam_xform)) {
+            g_icall_xform_get_pos(cam_xform, &raw_pos_v);
+            if (std::isfinite(raw_pos_v.x) && std::isfinite(raw_pos_v.y) && std::isfinite(raw_pos_v.z)) {
+                has_pos = true;
+            }
+        }
+    }
+
+    bob_cam::MapBounds bounds{};
+    if (has_pos) {
+        read_cam_bounds(bob_cam::Vec3{raw_pos_v.x, raw_pos_v.y, raw_pos_v.z}, bounds);
+    }
+
+    bool active = g_cam_sync.active.load(std::memory_order_acquire);
+    bool div_written = g_cam_sync.div_written.load(std::memory_order_acquire);
+    float req_scale = g_cam_sync.scale.load(std::memory_order_acquire);
+
+    bob_cam::FilterInput in{};
+    in.dt = dt;
+    in.raw_ortho = raw_ortho;
+    in.raw_pos = has_pos ? bob_cam::Vec3{raw_pos_v.x, raw_pos_v.y, raw_pos_v.z}
+                         : bob_cam::Vec3{NAN, NAN, NAN};
+    in.aspect = aspect;
+    in.bounds = bounds;
+    in.pre_cull_synced = pre_cull_synced;
+    in.cfg.active = active;
+    in.cfg.smooth_enabled = g_cam_sync.smooth_enabled.load(std::memory_order_acquire);
+    in.cfg.user_adjusting = g_cam_sync.user_adjusting.load(std::memory_order_acquire);
+    in.cfg.req_scale = div_written ? 1.0f : req_scale;
+
+    bob_cam::FilterOutput out = bob_cam::step(g_cam_filter, in);
+
+    if (from_pre_cull) {
+        g_has_saved_native_cam = false;
+        g_has_saved_native_pos = false;
+        if (out.apply_ortho) {
+            g_saved_cam_ptr = main_cam;
+            g_saved_native_ortho = raw_ortho;
+            g_has_saved_native_cam = true;
+            g_icall_set_ortho(main_cam, out.out_ortho);
+        }
+        if (out.apply_pos && has_pos && cam_xform) {
+            g_saved_cam_ptr = main_cam;
+            g_saved_xform_ptr = cam_xform;
+            g_saved_native_pos = raw_pos_v;
+            g_has_saved_native_pos = true;
+            il2cpp::Vector3 p_out = {out.out_pos.x, out.out_pos.y, out.out_pos.z};
+            g_icall_xform_set_pos(cam_xform, &p_out);
+        }
+    } else {
+        if (out.apply_ortho) {
+            g_icall_set_ortho(main_cam, out.out_ortho);
+        }
+        if (out.apply_pos && has_pos && cam_xform) {
+            il2cpp::Vector3 p_out = {out.out_pos.x, out.out_pos.y, out.out_pos.z};
+            g_icall_xform_set_pos(cam_xform, &p_out);
+        }
+    }
+
+    float rb_o = g_icall_get_ortho(main_cam);
+    g_cam_last_rb_ortho = std::isfinite(rb_o) ? rb_o : out.out_ortho;
+    g_last_cam_out = out;
+    g_last_cam_raw_ortho = raw_ortho;
+    g_last_cam_aspect = aspect;
+    g_last_cam_bounds_valid = bounds.valid;
+    g_last_cam_synced = pre_cull_synced;
+    g_last_pos_clamp_dx = (has_pos && out.apply_pos) ? (out.out_pos.x - raw_pos_v.x) : 0.0f;
+    g_last_pos_clamp_dy = (has_pos && out.apply_pos) ? (out.out_pos.y - raw_pos_v.y) : 0.0f;
+
+    if (g_cam_filter.has_base) {
+        g_orig_ortho = g_cam_filter.smooth_base;
+        g_init_ortho = g_cam_filter.smooth_base;
+        g_has_orig_ortho = true;
+        g_smooth_ortho = g_cam_filter.smooth_ortho;
+    }
+    g_was_ortho_active = g_cam_filter.ortho_override;
+    return out.apply_ortho || out.apply_pos;
+}
+
+void hooked_fire_pre_cull(void* cam, const il2cpp::MethodInfo* method) {
+    if (g_orig_fire_pre_cull) {
+        g_orig_fire_pre_cull(cam, method);
+    }
+    if (!cam || !is_unity_obj_alive(cam) || !g_icall_cam_main || !g_icall_get_ortho || !g_icall_set_ortho) {
+        return;
+    }
+    void* main_cam = g_icall_cam_main();
+    if (cam != main_cam) {
+        return;
+    }
+    uint64_t now_ms = lux_now_ms();
+    g_last_precull_ms.store(now_ms, std::memory_order_release);
+    g_precull_hits.fetch_add(1u, std::memory_order_relaxed);
+
+    if (!g_cam_sync.in_match.load(std::memory_order_acquire)) {
+        if (g_has_saved_native_cam || g_has_saved_native_pos || g_cam_filter.ortho_override) {
+            restore_saved_cam_state();
+            g_cam_filter.reset();
+            g_last_cam_step_ns = 0;
+        }
+        return;
+    }
+
+    uint64_t pr_ms = g_last_postrender_ms.load(std::memory_order_acquire);
+    bool pre_cull_synced = (pr_ms > 0 && now_ms >= pr_ms && (now_ms - pr_ms) <= 200u);
+    apply_camera_filter(main_cam, now_ms, true, pre_cull_synced);
+}
+
+void hooked_fire_post_render(void* cam, const il2cpp::MethodInfo* method) {
+    if (g_orig_fire_post_render) {
+        g_orig_fire_post_render(cam, method);
+    }
+    if ((g_has_saved_native_cam || g_has_saved_native_pos) && cam && cam == g_saved_cam_ptr) {
+        restore_saved_cam_state();
+        g_last_postrender_ms.store(lux_now_ms(), std::memory_order_release);
+        g_postrender_hits.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+void install_cam_hooks() {
+    if (g_cam_hooks_attempted) return;
+    il2cpp::Class* cls_ucam = il2cpp::find_class("UnityEngine", "Camera");
+    if (!cls_ucam) return;
+    g_cam_hooks_attempted = true;
+    const il2cpp::MethodInfo* m_pre  = il2cpp::find_method(cls_ucam, "FireOnPreCull", 1);
+    const il2cpp::MethodInfo* m_post = il2cpp::find_method(cls_ucam, "FireOnPostRender", 1);
+    if (m_pre) {
+        g_precull_hook_mask = patch_cam_method_slots(
+            m_pre, reinterpret_cast<void*>(&hooked_fire_pre_cull),
+            reinterpret_cast<void**>(&g_orig_fire_pre_cull));
+    }
+    if (m_post) {
+        g_postrender_hook_mask = patch_cam_method_slots(
+            m_post, reinterpret_cast<void*>(&hooked_fire_post_render),
+            reinterpret_cast<void**>(&g_orig_fire_post_render));
+    }
+    bob_log::logf("[cam-hook] ucam=%p pre=%p(mask=0x%x orig=%p) post=%p(mask=0x%x orig=%p)",
+                  (const void*)cls_ucam, (const void*)m_pre, g_precull_hook_mask,
+                  (const void*)g_orig_fire_pre_cull, (const void*)m_post,
+                  g_postrender_hook_mask, (const void*)g_orig_fire_post_render);
+}
 
 il2cpp::Class*            g_cls_core = nullptr;
 il2cpp::FieldInfo*        g_f_core_inst = nullptr;
@@ -96,7 +456,6 @@ il2cpp::FieldInfo*        g_f_ui_inst = nullptr;
 const il2cpp::MethodInfo* g_m_ui_inst = nullptr;
 size_t                    g_off_check_in_game = 0;
 
-void*    g_last_cam_ptr = nullptr;
 bool     g_has_baseline_cam = false;
 float    g_baseline_div = 0.0f;
 float    g_baseline_max_div = 0.0f;
@@ -124,7 +483,7 @@ void resolve_symbols_if_needed(uint64_t now_ms) {
         }
         g_guards_installed = compat_guard::is_sdk_guards_installed();
     }
-    if (g_status.camera_ready && g_status.core_ready && g_status.spit_cmd_ready && g_status.skin_ready) {
+    if (g_status.camera_ready && g_status.core_ready && g_status.spit_cmd_ready && g_status.skin_ready && g_cam_hooks_attempted) {
         return;
     }
     if (now_ms - g_last_resolve_ms < 1000) return;
@@ -133,9 +492,19 @@ void resolve_symbols_if_needed(uint64_t now_ms) {
     const auto& sym = cloud_upd::symbols();
 
     if (!g_icall_cam_main) {
-        g_icall_cam_main  = (fn_cam_get_main_t)il2cpp::resolve_icall("UnityEngine.Camera::get_main");
-        g_icall_get_ortho = (fn_cam_get_ortho_t)il2cpp::resolve_icall("UnityEngine.Camera::get_orthographicSize");
-        g_icall_set_ortho = (fn_cam_set_ortho_t)il2cpp::resolve_icall("UnityEngine.Camera::set_orthographicSize");
+        g_icall_cam_main      = (fn_cam_get_main_t)il2cpp::resolve_icall("UnityEngine.Camera::get_main");
+        g_icall_get_ortho     = (fn_cam_get_ortho_t)il2cpp::resolve_icall("UnityEngine.Camera::get_orthographicSize");
+        g_icall_set_ortho     = (fn_cam_set_ortho_t)il2cpp::resolve_icall("UnityEngine.Camera::set_orthographicSize");
+        g_icall_cam_aspect    = (fn_cam_get_aspect_t)il2cpp::resolve_icall("UnityEngine.Camera::get_aspect");
+        g_icall_scr_w         = (fn_screen_dim_t)il2cpp::resolve_icall("UnityEngine.Screen::get_width");
+        g_icall_scr_h         = (fn_screen_dim_t)il2cpp::resolve_icall("UnityEngine.Screen::get_height");
+        g_icall_comp_xform    = (fn_comp_get_xform_t)il2cpp::resolve_icall("UnityEngine.Component::get_transform");
+        g_icall_xform_get_pos = (fn_xform_get_pos_t)il2cpp::resolve_icall("UnityEngine.Transform::get_position_Injected");
+        g_icall_xform_set_pos = (fn_xform_set_pos_t)il2cpp::resolve_icall("UnityEngine.Transform::set_position_Injected");
+    }
+
+    if (!g_cam_hooks_attempted) {
+        install_cam_hooks();
     }
 
     if (!g_cls_cam) {
@@ -162,6 +531,14 @@ void resolve_symbols_if_needed(uint64_t now_ms) {
                     g_off_view_max_div = il2cpp::get_field_offset(f_max);
                 }
             }
+            if (il2cpp::FieldInfo* f_rect = il2cpp::find_field(g_cls_cam, "CameraRect")) {
+                if (!il2cpp::field_is_static(f_rect)) {
+                    size_t rect_off = il2cpp::get_field_offset(f_rect);
+                    if (rect_off >= 0x10) {
+                        g_off_cam_rect = rect_off;
+                    }
+                }
+            }
             bool ortho_ready = (g_icall_cam_main != nullptr && g_icall_get_ortho != nullptr && g_icall_set_ortho != nullptr);
             bool vs_ready = (g_f_view_scale != nullptr && (g_view_scale_is_static || g_f_cam_inst || g_m_cam_inst));
             bool div_ready = ((g_f_cam_inst || g_m_cam_inst) && g_off_view_div > 0);
@@ -173,11 +550,15 @@ void resolve_symbols_if_needed(uint64_t now_ms) {
                 if (g_f_view_scale && g_view_scale_is_static) {
                     il2cpp::get_static_field_value(g_f_view_scale, &init_vs);
                 }
-                bob_log::logf("[cam-init] cls=%p vs=%p(st=%d off=0x%llx val=%.3f) div_off=0x%llx max_off=0x%llx icall(main=%p getO=%p setO=%p)",
+                bob_log::logf("[cam-init] cls=%p vs=%p(st=%d off=0x%llx val=%.3f) div_off=0x%llx max_off=0x%llx rect_off=0x%llx icall(main=%p getO=%p setO=%p asp=%p xf=%p getP=%p setP=%p) hook=(0x%x/0x%x)",
                               (const void*)g_cls_cam, (const void*)g_f_view_scale,
                               g_view_scale_is_static ? 1 : 0, (unsigned long long)g_off_view_scale,
                               init_vs, (unsigned long long)g_off_view_div, (unsigned long long)g_off_view_max_div,
-                              (const void*)g_icall_cam_main, (const void*)g_icall_get_ortho, (const void*)g_icall_set_ortho);
+                              (unsigned long long)g_off_cam_rect,
+                              (const void*)g_icall_cam_main, (const void*)g_icall_get_ortho, (const void*)g_icall_set_ortho,
+                              (const void*)g_icall_cam_aspect, (const void*)g_icall_comp_xform,
+                              (const void*)g_icall_xform_get_pos, (const void*)g_icall_xform_set_pos,
+                              g_precull_hook_mask, g_postrender_hook_mask);
             }
         }
     }
@@ -291,6 +672,15 @@ void tick_main_thread(uint64_t now_ms) {
                       in_match ? 1 : 0, self_pid, ui_in_game ? 1 : 0,
                       g_status.orig_view_div, g_status.cur_view_div);
         if (!in_match) {
+            restore_saved_cam_state();
+            g_cam_filter.reset();
+            g_last_cam_out = bob_cam::FilterOutput{};
+            g_last_cam_raw_ortho = 0.0f;
+            g_cam_last_rb_ortho = 0.0f;
+            g_last_cam_step_ns = 0;
+            g_cam_sync.in_match.store(false, std::memory_order_release);
+            g_cam_sync.active.store(false, std::memory_order_release);
+            g_cam_sync.div_written.store(false, std::memory_order_release);
             g_has_smooth_base = false;
             g_cam_logged_active = false;
             g_cam_logged_fields = false;
@@ -308,8 +698,10 @@ void tick_main_thread(uint64_t now_ms) {
     }
 
     // 1. 视野控制：
-    //    (a) 通用正交相机通道：UnityEngine.Camera::get_main + get/set_orthographicSize (il2cpp_resolve_icall)
-    //        适用于所有房间/UGC模式；首次采集原生 ortho 基准并加边界钳制防止累积漂移
+    //    (a) 通用正交相机通道：优先在 UnityEngine.Camera.FireOnPreCull/PostRender 渲染边界做
+    //        Zoom/Center 双向阻尼平滑 + 地图尺寸上限钳制 + 视口 CameraRect 裁剪，并在 PostRender
+    //        无痕还原原生相机状态，避免 CameraFollow.LateUpdate 与插件每帧互抢抖动；
+    //        若渲染边界回调未触发，则由 CADisplayLink 通道自动接管抗反馈平滑兜底
     //    (b) 经典 divisor 通道：仅当 CameraFollow.viewScale_divisor 处于经典对局区间 (<6.0) 时同步写入
     {
         bool active = in_match && (cfg.view_enabled || cfg.desktop_view);
@@ -317,15 +709,13 @@ void tick_main_thread(uint64_t now_ms) {
         if (active && !cfg.desktop_view && req_scale <= 1.01f) {
             active = false; // 滑到 1.00x 时完全交还原生视野
         }
-        float scale = req_scale;
-        if (scale < 1.00f) scale = 1.00f;
-        if (scale > 2.50f) scale = 2.50f;
+        float scale = bob_cam::clampf_val(req_scale, 1.00f, bob_cam::kMaxZoomScale);
         bool user_adjusting = (fabsf(scale - g_last_req_scale) > 0.005f);
         g_last_req_scale = scale;
 
         bool div_written = false;
         float cur_div_snap = -1.0f;
-        if (g_cls_cam && (g_f_cam_inst || g_m_cam_inst) && g_off_view_div) {
+        if (g_cls_cam && (g_f_cam_inst || g_m_cam_inst)) {
             void* cam = nullptr;
             if (g_f_cam_inst) {
                 il2cpp::get_static_field_value(g_f_cam_inst, &cam);
@@ -343,7 +733,7 @@ void tick_main_thread(uint64_t now_ms) {
                     g_last_written_div = -1.0f;
                 }
                 float cur = 0.0f;
-                if (il2cpp::read_field(cam, g_off_view_div, cur) && std::isfinite(cur)) {
+                if (g_off_view_div && il2cpp::read_field(cam, g_off_view_div, cur) && std::isfinite(cur)) {
                     cur_div_snap = cur;
                     if (g_off_view_max_div && g_baseline_max_div <= 0.1f) {
                         float mv = 0.0f;
@@ -493,89 +883,84 @@ void tick_main_thread(uint64_t now_ms) {
             }
         }
 
-        // 通用正交相机通道：修复大厅 7.00 误采与 31.17->36.18 反馈漂移；不写无效的 ViewScale(>1.0)
-        float cur_o_snap = -1.0f;
-        void* main_cam_alive = nullptr;
-        if (g_icall_cam_main && g_icall_get_ortho) {
-            void* main_cam = g_icall_cam_main();
-            if (il2cpp::is_valid_ptr(main_cam) && il2cpp::is_readable_mem(main_cam, 0x18)) {
-                void* cached_ptr = nullptr;
-                memcpy(&cached_ptr, reinterpret_cast<const uint8_t*>(main_cam) + 0x10, sizeof(void*));
-                if (il2cpp::is_valid_ptr(cached_ptr)) {
-                    main_cam_alive = main_cam;
-                    float co = g_icall_get_ortho(main_cam);
-                    if (std::isfinite(co) && co > 0.5f && co < 500.0f) {
-                        cur_o_snap = co;
-                    }
+        // 同步相机配置到渲染边界回调（FireOnPreCull / FireOnPostRender）；未命中时由 CADisplayLink 抗反馈平滑兜底
+        g_cam_sync.in_match.store(in_match, std::memory_order_release);
+        g_cam_sync.active.store(active, std::memory_order_release);
+        g_cam_sync.div_written.store(div_written, std::memory_order_release);
+        g_cam_sync.smooth_enabled.store(cfg.view_smooth, std::memory_order_release);
+        g_cam_sync.user_adjusting.store(user_adjusting, std::memory_order_release);
+        g_cam_sync.scale.store(scale, std::memory_order_release);
+
+        uint64_t last_pc = g_last_precull_ms.load(std::memory_order_acquire);
+        bool precull_alive = (last_pc > 0 && now_ms >= last_pc && (now_ms - last_pc) <= 200u);
+        if (!precull_alive && (in_match || g_cam_filter.ortho_override || g_has_saved_native_cam || g_has_saved_native_pos)) {
+            if (!in_match) {
+                restore_saved_cam_state();
+                g_cam_filter.reset();
+                g_last_cam_step_ns = 0;
+            } else if (g_icall_cam_main) {
+                void* main_cam = g_icall_cam_main();
+                if (is_unity_obj_alive(main_cam)) {
+                    apply_camera_filter(main_cam, now_ms, false, false);
                 }
             }
         }
 
-        if (main_cam_alive && g_icall_set_ortho && cur_o_snap > 0.5f) {
-            if (main_cam_alive != g_last_main_cam) {
-                g_last_main_cam = main_cam_alive;
-                g_has_orig_ortho = false;
-                g_init_ortho = 0.0f;
-                g_was_ortho_active = false;
+        if (in_match) {
+            if (!div_written && g_cam_filter.has_base) {
+                g_status.orig_view_div = g_last_cam_out.base_ortho;
+                g_status.cur_view_div  = g_cam_last_rb_ortho > 0.5f ? g_cam_last_rb_ortho : g_last_cam_out.out_ortho;
             }
             if (!active) {
-                if (g_was_ortho_active && g_has_orig_ortho && g_orig_ortho >= 12.0f) {
-                    g_icall_set_ortho(main_cam_alive, g_orig_ortho);
-                    g_was_ortho_active = false;
-                } else if (in_match && cur_o_snap >= 12.0f && cur_o_snap <= 90.0f) {
-                    // 仅在对局内且处于正常正交区间 [12, 90] 时更新原生基准，过滤大厅 7.00
-                    g_init_ortho = cur_o_snap;
-                    g_orig_ortho = cur_o_snap;
-                    g_has_orig_ortho = true;
-                    g_smooth_ortho = cur_o_snap;
+                if (!g_cam_filter.ortho_override) {
+                    g_cam_active_start_ms = 0;
+                    g_cam_verify_logged = false;
+                    g_cam_logged_active = false;
+                    g_last_logged_scale = -1.0f;
                 }
-                if (!div_written && g_has_orig_ortho) {
-                    g_status.orig_view_div = g_orig_ortho;
-                    g_status.cur_view_div = cur_o_snap;
+            } else if (g_cam_filter.has_base && g_last_main_cam) {
+                if (g_cam_active_start_ms == 0) {
+                    g_cam_active_start_ms = now_ms;
+                    g_cam_verify_logged = false;
                 }
-            } else if (in_match) {
-                if (!g_has_orig_ortho) {
-                    if (cur_o_snap >= 12.0f && cur_o_snap <= 90.0f) {
-                        g_init_ortho = cur_o_snap;
-                        g_orig_ortho = cur_o_snap;
-                        g_has_orig_ortho = true;
-                        g_smooth_ortho = cur_o_snap;
-                    }
-                }
-                if (g_has_orig_ortho) {
-                    // 保持原生基准锁定在首帧对局值（不再把回读到的放大值喂回基准，彻底杜绝 31.17->36.18 漂移）
-                    float target_o = g_orig_ortho * scale;
-                    if (target_o < 12.0f) target_o = 12.0f;
-                    if (target_o > 180.0f) target_o = 180.0f;
-                    if (!g_was_ortho_active) {
-                        g_smooth_ortho = cur_o_snap;
-                        g_cam_active_start_ms = now_ms;
-                        g_cam_verify_logged = false;
-                    }
-                    if (cfg.view_smooth) {
-                        float k_speed = user_adjusting ? 16.0f : 10.0f;
-                        float alpha_o = 1.0f - expf(-k_speed * dt);
-                        g_smooth_ortho += (target_o - g_smooth_ortho) * alpha_o;
-                    } else {
-                        g_smooth_ortho = target_o;
-                    }
-                    g_icall_set_ortho(main_cam_alive, g_smooth_ortho);
-                    float rb_o = g_icall_get_ortho(main_cam_alive);
-                    g_was_ortho_active = true;
-                    if (!div_written) {
-                        g_status.orig_view_div = g_orig_ortho;
-                        g_status.cur_view_div = rb_o;
-                    }
-                    if (!g_cam_logged_active || fabsf(scale - g_last_logged_scale) >= 0.15f) {
-                        g_cam_logged_active = true;
-                        g_last_logged_scale = scale;
-                        bob_log::logf("[cam-active] mode=orthoClean cam=%p orig_o=%.2f in_o=%.2f out_o=%.2f rb_o=%.2f scale=%.2f div=%.2f",
-                                      main_cam_alive, g_orig_ortho, cur_o_snap, g_smooth_ortho, rb_o, scale, cur_div_snap);
-                    } else if (!g_cam_verify_logged && g_cam_active_start_ms > 0 && now_ms - g_cam_active_start_ms >= 1500) {
-                        g_cam_verify_logged = true;
-                        bob_log::logf("[cam-verify] mode=orthoClean orig_o=%.2f in_o=%.2f out_o=%.2f rb_o=%.2f scale=%.2f div=%.2f",
-                                      g_orig_ortho, cur_o_snap, g_smooth_ortho, rb_o, scale, cur_div_snap);
-                    }
+                if (!g_cam_logged_active || fabsf(scale - g_last_logged_scale) >= 0.15f) {
+                    g_cam_logged_active = true;
+                    g_last_logged_scale = scale;
+                    bob_log::logf("[cam-active] mode=%s cam=%p sync=%d orig_o=%.2f in_o=%.2f tgt_o=%.2f out_o=%.2f cap_o=%.2f asp=%.2f rect=%d dpos=(%.2f,%.2f) rb_o=%.2f scale=%.2f div=%.2f",
+                                  precull_alive ? "preCull" : "orthoLerp",
+                                  g_last_main_cam,
+                                  g_last_cam_synced ? 1 : 0,
+                                  g_last_cam_out.base_ortho,
+                                  g_last_cam_raw_ortho,
+                                  g_last_cam_out.target_ortho,
+                                  g_last_cam_out.out_ortho,
+                                  g_last_cam_out.max_cap_ortho,
+                                  g_last_cam_aspect,
+                                  g_last_cam_bounds_valid ? 1 : 0,
+                                  g_last_pos_clamp_dx,
+                                  g_last_pos_clamp_dy,
+                                  g_cam_last_rb_ortho,
+                                  scale,
+                                  cur_div_snap);
+                } else if (!g_cam_verify_logged && g_cam_active_start_ms > 0 && now_ms - g_cam_active_start_ms >= 1500) {
+                    g_cam_verify_logged = true;
+                    bob_log::logf("[cam-verify] mode=%s sync=%d pre=%u post=%u orig_o=%.2f in_o=%.2f tgt_o=%.2f out_o=%.2f cap_o=%.2f asp=%.2f rect=%d dpos=(%.2f,%.2f) rb_o=%.2f scale=%.2f div=%.2f",
+                                  precull_alive ? "preCull" : "orthoLerp",
+                                  g_last_cam_synced ? 1 : 0,
+                                  g_precull_hits.load(std::memory_order_relaxed),
+                                  g_postrender_hits.load(std::memory_order_relaxed),
+                                  g_last_cam_out.base_ortho,
+                                  g_last_cam_raw_ortho,
+                                  g_last_cam_out.target_ortho,
+                                  g_last_cam_out.out_ortho,
+                                  g_last_cam_out.max_cap_ortho,
+                                  g_last_cam_aspect,
+                                  g_last_cam_bounds_valid ? 1 : 0,
+                                  g_last_pos_clamp_dx,
+                                  g_last_pos_clamp_dy,
+                                  g_cam_last_rb_ortho,
+                                  scale,
+                                  cur_div_snap);
                 }
             }
         }

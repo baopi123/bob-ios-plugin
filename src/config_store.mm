@@ -124,16 +124,16 @@ void load() {
         g_settings.skinless = false;
         g_settings.skinless_in_match = false;
         g_settings.block_update = false;
-        if (g_settings.view_scale > 2.50f || g_settings.view_scale < 1.00f) g_settings.view_scale = 1.65f;
-        if (g_settings.desktop_scale > 2.50f || g_settings.desktop_scale < 1.20f) g_settings.desktop_scale = 2.00f;
+        if (g_settings.view_scale > 2.00f || g_settings.view_scale < 1.00f) g_settings.view_scale = 1.65f;
+        if (g_settings.desktop_scale > 2.00f || g_settings.desktop_scale < 1.20f) g_settings.desktop_scale = 1.80f;
         if (g_settings.spit_ms < 12 || g_settings.spit_ms > 150) g_settings.spit_ms = 25;
         if (g_settings.spit_jitter_ms < 0) g_settings.spit_jitter_ms = 3;
         if (g_settings.split16_ms < 25) g_settings.split16_ms = 40;
         if (g_settings.joy_force_angle < 5.0f) g_settings.joy_force_angle = 12.0f;
         saved_ok = save_impl();
     } else {
-        if (g_settings.view_scale > 2.50f) g_settings.view_scale = 2.50f;
-        if (g_settings.desktop_scale > 2.50f) g_settings.desktop_scale = 2.50f;
+        if (g_settings.view_scale > 2.00f) g_settings.view_scale = 2.00f;
+        if (g_settings.desktop_scale > 2.00f) g_settings.desktop_scale = 2.00f;
         if (g_settings.spit_ms < 12) g_settings.spit_ms = 12;
         if (g_settings.split16_ms < 25) g_settings.split16_ms = 25;
         if (migrated_from_legacy) {
