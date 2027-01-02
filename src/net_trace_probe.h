@@ -30,6 +30,100 @@ inline constexpr uint32_t kMaxGlobalLogs  = 600u;
 inline constexpr uint32_t kBurstFreeCount = 24u;
 inline constexpr uint64_t kOtherThrottleNs = 50000000ULL; // 50ms for non-852/non-100 >=100 packets
 
+inline constexpr uint8_t  kRpcMainLogReport        = 0x17u;
+inline constexpr uint16_t kRpcSubLogReport         = 0x0001u;
+inline constexpr uint32_t kMaxRpcEnqLogs           = 600u;
+inline constexpr uint32_t kMaxRpcRespLogs          = 400u;
+inline constexpr uint32_t kMaxRpcTelFullLogs       = 3u;
+inline constexpr uint32_t kRpcTelSummaryEvery      = 20u;
+inline constexpr uint32_t kMaxTcpEnqLogs           = 200u;
+inline constexpr uint32_t kMaxUdpConnLogs          = 64u;
+inline constexpr uint32_t kMaxUdpEnqLogs           = 500u;
+inline constexpr uint32_t kMaxUdpRecvLogs          = 300u;
+inline constexpr uint32_t kUdpRecvShortBytes       = 32u;
+inline constexpr uint32_t kUdpRecvShortBurst       = 16u;
+inline constexpr uint64_t kUdpRecvShortIntervalNs  = 250000000ULL; // 250ms for <=32B UDP heartbeat/frame-sync
+
+inline bool is_rpc_log_report(uint8_t mainCmd, uint16_t subCmd) {
+    return mainCmd == kRpcMainLogReport && subCmd == kRpcSubLogReport;
+}
+
+enum class RpcLogAction {
+    Skip = 0,
+    FullDetail = 1,
+    TelemetrySummary = 2
+};
+
+struct RpcFilterState {
+    std::atomic<uint32_t> enq_seq{0};
+    std::atomic<uint32_t> emitted{0};
+    std::atomic<uint32_t> tel_hits{0};
+
+    RpcLogAction decide(uint8_t mainCmd, uint16_t subCmd, uint32_t* outSeq, uint32_t* outTelCount) {
+        uint32_t seq = enq_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (outSeq) *outSeq = seq;
+        if (is_rpc_log_report(mainCmd, subCmd)) {
+            uint32_t th = tel_hits.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (outTelCount) *outTelCount = th;
+            if (th <= kMaxRpcTelFullLogs) {
+                return RpcLogAction::FullDetail; // does not consume kMaxRpcEnqLogs business quota
+            }
+            if (th == (kMaxRpcTelFullLogs + 1u) || (th % kRpcTelSummaryEvery) == 0u) {
+                return RpcLogAction::TelemetrySummary;
+            }
+            return RpcLogAction::Skip;
+        }
+        if (outTelCount) *outTelCount = 0u;
+        if (emitted.load(std::memory_order_relaxed) >= kMaxRpcEnqLogs) {
+            return RpcLogAction::Skip;
+        }
+        uint32_t em = emitted.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (em > kMaxRpcEnqLogs) {
+            return RpcLogAction::Skip;
+        }
+        return RpcLogAction::FullDetail;
+    }
+};
+
+struct UdpRecvLimiter {
+    std::atomic<uint32_t> seq{0};
+    std::atomic<uint32_t> emitted{0};
+    std::atomic<uint32_t> short_hits{0};
+    std::atomic<uint32_t> short_skipped{0};
+    std::atomic<uint64_t> last_short_ns{0};
+
+    bool try_acquire(int32_t msgLen, uint64_t now_ns, uint32_t* out_seq, uint32_t* out_short_skipped) {
+        if (msgLen <= 0) return false;
+        if (emitted.load(std::memory_order_relaxed) >= kMaxUdpRecvLogs) {
+            return false;
+        }
+        if (static_cast<uint32_t>(msgLen) <= kUdpRecvShortBytes) {
+            uint32_t sh = short_hits.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (sh > kUdpRecvShortBurst) {
+                uint64_t prev = last_short_ns.load(std::memory_order_relaxed);
+                if (now_ns > prev && (now_ns - prev) < kUdpRecvShortIntervalNs) {
+                    short_skipped.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+                if (!last_short_ns.compare_exchange_strong(prev, now_ns, std::memory_order_relaxed)) {
+                    short_skipped.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+            } else {
+                last_short_ns.store(now_ns, std::memory_order_relaxed);
+            }
+        }
+        uint32_t em = emitted.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (em > kMaxUdpRecvLogs) {
+            return false;
+        }
+        uint32_t s = seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (out_seq) *out_seq = s;
+        if (out_short_skipped) *out_short_skipped = short_skipped.load(std::memory_order_relaxed);
+        return true;
+    }
+};
+
 inline size_t rpc_wire_est(size_t raw_len) {
     // UnityFramework @ 0x26dc74 + 0x24d6e0 + 0x26de34:
     // padded = ((raw_len + 11 + 15) & ~15) = ((raw_len + 26) & ~15)

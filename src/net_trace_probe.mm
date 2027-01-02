@@ -562,6 +562,25 @@ bool is_unity_framework_present() {
     return false;
 }
 
+std::atomic<bool> g_uf_socket_rebind_done{false};
+
+void apply_socket_rebinds() {
+    if (!g_orig_send)   g_orig_send   = reinterpret_cast<fn_send_t>(dlsym(RTLD_DEFAULT, "send"));
+    if (!g_orig_sendto) g_orig_sendto = reinterpret_cast<fn_sendto_t>(dlsym(RTLD_DEFAULT, "sendto"));
+    if (!g_orig_write)  g_orig_write  = reinterpret_cast<fn_write_t>(dlsym(RTLD_DEFAULT, "write"));
+
+    struct rebinding rebinds[] = {
+        { "send",   reinterpret_cast<void*>(hooked_send),   g_orig_send   ? nullptr : reinterpret_cast<void**>(&g_orig_send) },
+        { "sendto", reinterpret_cast<void*>(hooked_sendto), g_orig_sendto ? nullptr : reinterpret_cast<void**>(&g_orig_sendto) },
+        { "write",  reinterpret_cast<void*>(hooked_write),  g_orig_write  ? nullptr : reinterpret_cast<void**>(&g_orig_write) },
+    };
+    rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
+
+    compat_guard::record_c_rebind("send",   reinterpret_cast<const void*>(hooked_send),   reinterpret_cast<const void*>(g_orig_send));
+    compat_guard::record_c_rebind("sendto", reinterpret_cast<const void*>(hooked_sendto), reinterpret_cast<const void*>(g_orig_sendto));
+    compat_guard::record_c_rebind("write",  reinterpret_cast<const void*>(hooked_write),  reinterpret_cast<const void*>(g_orig_write));
+}
+
 } // namespace
 
 void install() {
@@ -576,20 +595,7 @@ void install() {
         }
 
         // 先通过 dlsym 解析真实系统地址，防止 lazy __stub_helper 触发 dyld_stub_binder 覆写 GOT
-        g_orig_send   = reinterpret_cast<fn_send_t>(dlsym(RTLD_DEFAULT, "send"));
-        g_orig_sendto = reinterpret_cast<fn_sendto_t>(dlsym(RTLD_DEFAULT, "sendto"));
-        g_orig_write  = reinterpret_cast<fn_write_t>(dlsym(RTLD_DEFAULT, "write"));
-
-        struct rebinding rebinds[] = {
-            { "send",   reinterpret_cast<void*>(hooked_send),   reinterpret_cast<void**>(&g_orig_send) },
-            { "sendto", reinterpret_cast<void*>(hooked_sendto), reinterpret_cast<void**>(&g_orig_sendto) },
-            { "write",  reinterpret_cast<void*>(hooked_write),  reinterpret_cast<void**>(&g_orig_write) },
-        };
-        rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
-
-        compat_guard::record_c_rebind("send",   reinterpret_cast<const void*>(hooked_send),   reinterpret_cast<const void*>(g_orig_send));
-        compat_guard::record_c_rebind("sendto", reinterpret_cast<const void*>(hooked_sendto), reinterpret_cast<const void*>(g_orig_sendto));
-        compat_guard::record_c_rebind("write",  reinterpret_cast<const void*>(hooked_write),  reinterpret_cast<const void*>(g_orig_write));
+        apply_socket_rebinds();
 
         bob_log::logf("[NET-TRACE] socket hooks active (send=%p sendto=%p write=%p port=%u minLen=%zu maxFrames=%d)",
                       reinterpret_cast<const void*>(g_orig_send),
@@ -650,9 +656,13 @@ using fn_il2cpp_meth_cls_t   = il2cpp::Class* (*)(const il2cpp::MethodInfo*);
 using fn_il2cpp_cls_name_t   = const char* (*)(il2cpp::Class*);
 using fn_il2cpp_cls_ns_t     = const char* (*)(il2cpp::Class*);
 
-using fn_ext_rpc_call_t = int32_t (*)(uint8_t, uint16_t, uint32_t, uintptr_t, uint32_t, const il2cpp::MethodInfo*);
-using fn_ext_rpc_init_t = int32_t (*)(void*, uint16_t, void*, void*, const il2cpp::MethodInfo*);
-using fn_ext_tcp_send_t = int32_t (*)(uintptr_t, void*, int32_t, int32_t, const il2cpp::MethodInfo*);
+using fn_ext_rpc_call_t   = int32_t   (*)(uint8_t, uint16_t, uint32_t, uintptr_t, uint32_t, const il2cpp::MethodInfo*);
+using fn_ext_rpc_result_t = int32_t   (*)(uint32_t*, uintptr_t, int32_t*, uint8_t*, const il2cpp::MethodInfo*);
+using fn_ext_rpc_init_t   = int32_t   (*)(void*, uint16_t, void*, void*, const il2cpp::MethodInfo*);
+using fn_ext_tcp_send_t   = int32_t   (*)(uintptr_t, void*, int32_t, int32_t, const il2cpp::MethodInfo*);
+using fn_ext_udp_conn_t   = uintptr_t (*)(void*, uint16_t, const il2cpp::MethodInfo*);
+using fn_ext_udp_send_t   = int32_t   (*)(uintptr_t, uint16_t, void*, int32_t, uint8_t, const il2cpp::MethodInfo*);
+using fn_ext_udp_recv_t   = int32_t   (*)(uintptr_t, uintptr_t, int32_t*, const il2cpp::MethodInfo*);
 
 fn_il2cpp_walk_stack_t g_walk_stack = nullptr;
 fn_il2cpp_meth_name_t  g_meth_name  = nullptr;
@@ -660,17 +670,24 @@ fn_il2cpp_meth_cls_t   g_meth_cls   = nullptr;
 fn_il2cpp_cls_name_t   g_cls_name   = nullptr;
 fn_il2cpp_cls_ns_t     g_cls_ns     = nullptr;
 
-fn_ext_rpc_call_t g_orig_ext_rpc_call = nullptr;
-fn_ext_rpc_init_t g_orig_ext_rpc_init = nullptr;
-fn_ext_tcp_send_t g_orig_ext_tcp_send = nullptr;
+fn_ext_rpc_call_t   g_orig_ext_rpc_call    = nullptr;
+fn_ext_rpc_result_t g_orig_ext_rpc_result  = nullptr;
+fn_ext_rpc_init_t   g_orig_ext_rpc_init    = nullptr;
+fn_ext_tcp_send_t   g_orig_ext_tcp_send    = nullptr;
+fn_ext_udp_conn_t   g_orig_ext_udp_connect = nullptr;
+fn_ext_udp_send_t   g_orig_ext_udp_send    = nullptr;
+fn_ext_udp_recv_t   g_orig_ext_udp_recv    = nullptr;
 
 os_unfair_lock g_il2cpp_hook_lock = OS_UNFAIR_LOCK_INIT;
 std::atomic<bool> g_il2cpp_hook_done{false};
-std::atomic<uint32_t> g_rpc_enq_seq{0};
-std::atomic<uint32_t> g_rpc_emitted{0};
+detail::RpcFilterState g_rpc_filter;
+detail::UdpRecvLimiter g_udp_recv_limiter;
+std::atomic<uint32_t> g_rpc_resp_seq{0};
+std::atomic<uint32_t> g_rpc_resp_emitted{0};
 std::atomic<uint32_t> g_tcp_enq_seq{0};
-static constexpr uint32_t kMaxRpcEnqLogs = 400u;
-static constexpr uint32_t kMaxTcpEnqLogs = 200u;
+std::atomic<uint32_t> g_udp_conn_seq{0};
+std::atomic<uint32_t> g_udp_enq_seq{0};
+static constexpr uint32_t kMaxTcpEnqLogs = detail::kMaxTcpEnqLogs;
 
 void* resolve_il2cpp_export(const char* name) {
     if (!name) return nullptr;
@@ -802,20 +819,11 @@ int32_t hooked_ext_rpc_call(uint8_t mainCmd, uint16_t subCmd, uint32_t uiSeq,
     int savedInErrno = errno;
     const size_t rawLen = static_cast<size_t>(len);
     const size_t wireEst = detail::rpc_wire_est(rawLen);
-    const bool isPrio = (wireEst == detail::kMarkLen852 || wireEst == detail::kMarkLen100);
-    uint32_t seq = g_rpc_enq_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
-    bool shouldLog = false;
-    if (isPrio) {
-        shouldLog = (g_rpc_emitted.load(std::memory_order_relaxed) < kMaxRpcEnqLogs);
-    } else if (seq <= 48u && g_rpc_emitted.load(std::memory_order_relaxed) < kMaxRpcEnqLogs) {
-        shouldLog = true;
-    }
-    if (shouldLog) {
-        uint32_t em = g_rpc_emitted.fetch_add(1, std::memory_order_relaxed) + 1u;
-        if (em > kMaxRpcEnqLogs) {
-            shouldLog = false;
-        }
-    }
+    uint32_t seq = 0;
+    uint32_t telCount = 0;
+    detail::RpcLogAction action = g_rpc_filter.decide(mainCmd, subCmd, &seq, &telCount);
+    const bool captureFull = (action == detail::RpcLogAction::FullDetail);
+    const bool captureSummary = (action == detail::RpcLogAction::TelemetrySummary);
 
     char wall[20] = {0};
     uint64_t elapsedMs = 0;
@@ -826,31 +834,33 @@ int32_t hooked_ext_rpc_call(uint8_t mainCmd, uint16_t subCmd, uint32_t uiSeq,
     const char* btPtrs[detail::kMaxStackFrames];
     int btCount = 0;
 
-    if (shouldLog) {
+    if (captureFull || captureSummary) {
         TraceDepthGuard guard;
         uint64_t nowNs = monotonic_ns();
         elapsedMs = elapsed_ms_since(nowNs);
         format_wall_time(wall, sizeof(wall));
 
-        if (buff != 0 && rawLen > 0) {
-            size_t peekLen = (rawLen < 512u) ? rawLen : 512u;
-            const void* ptr = reinterpret_cast<const void*>(buff);
-            if (il2cpp::is_readable_mem(ptr, peekLen)) {
-                detail::format_hex_prefix(ptr, peekLen, detail::kHexDumpBytes, plainHex, sizeof(plainHex));
-                detail::format_ascii_preview(ptr, peekLen, 512u, plainAscii, sizeof(plainAscii));
+        if (captureFull) {
+            if (buff != 0 && rawLen > 0) {
+                size_t peekLen = (rawLen < 512u) ? rawLen : 512u;
+                const void* ptr = reinterpret_cast<const void*>(buff);
+                if (il2cpp::is_readable_mem(ptr, peekLen)) {
+                    detail::format_hex_prefix(ptr, peekLen, detail::kHexDumpBytes, plainHex, sizeof(plainHex));
+                    detail::format_ascii_preview(ptr, peekLen, 512u, plainAscii, sizeof(plainAscii));
+                }
             }
+            capture_managed_stack(&csCap);
+            void* rawFrames[32]{};
+            int rawCnt = backtrace(rawFrames, 32);
+            format_native_frames(rawFrames, rawCnt, btStrs, btPtrs, &btCount);
         }
-        capture_managed_stack(&csCap);
-        void* rawFrames[32]{};
-        int rawCnt = backtrace(rawFrames, 32);
-        format_native_frames(rawFrames, rawCnt, btStrs, btPtrs, &btCount);
     }
 
     errno = savedInErrno;
     int32_t ret = orig ? orig(mainCmd, subCmd, uiSeq, buff, len, method) : -1;
     int outErrno = errno;
 
-    if (shouldLog) {
+    if (captureFull) {
         TraceDepthGuard guard;
         @autoreleasepool {
             const char* tag = (wireEst == detail::kMarkLen852) ? "WIRE852"
@@ -879,6 +889,84 @@ int32_t hooked_ext_rpc_call(uint8_t mainCmd, uint16_t subCmd, uint32_t uiSeq,
                     bob_log::logf("[NET-TRACE] [RPC-BT] #%u bt(n=%d p=%d): %s",
                                   seq, btCount, part, text);
                 });
+            }
+        }
+    } else if (captureSummary) {
+        TraceDepthGuard guard;
+        @autoreleasepool {
+            unsigned long long sec = elapsedMs / 1000ULL;
+            unsigned long long ms  = elapsedMs % 1000ULL;
+            bob_log::logf("[NET-TRACE] [RPC-TEL] #%u +%llu.%03llus (%s) telCount=%u main=0x%02x sub=0x%04x seq=0x%08x rawLen=%u wireEst=%zu ret=%d",
+                          seq, sec, ms, wall,
+                          telCount,
+                          static_cast<unsigned>(mainCmd),
+                          static_cast<unsigned>(subCmd),
+                          static_cast<unsigned>(uiSeq),
+                          static_cast<unsigned>(len),
+                          wireEst,
+                          static_cast<int>(ret));
+        }
+    }
+    errno = outErrno;
+    return ret;
+}
+
+int32_t hooked_ext_rpc_result(uint32_t* seqId, uintptr_t szBuff, int32_t* iLen,
+                                uint8_t* uiFlag, const il2cpp::MethodInfo* method) {
+    fn_ext_rpc_result_t orig = g_orig_ext_rpc_result;
+    if (t_net_trace_depth > 0) {
+        return orig ? orig(seqId, szBuff, iLen, uiFlag, method) : -1;
+    }
+
+    int savedInErrno = errno;
+    int32_t inCap = 0;
+    if (iLen && il2cpp::is_readable_mem(iLen, sizeof(int32_t))) {
+        inCap = *iLen;
+    }
+    errno = savedInErrno;
+
+    int32_t ret = orig ? orig(seqId, szBuff, iLen, uiFlag, method) : -1;
+    int outErrno = errno;
+
+    int32_t outLen = 0;
+    if (ret >= 0 && iLen && il2cpp::is_readable_mem(iLen, sizeof(int32_t))) {
+        outLen = *iLen;
+    }
+    // _RpcResult 返回 0 表示成功取到解包后的下行消息（-6 表示队列为空，-5 表示已断开）
+    if (ret >= 0 && outLen > 0) {
+        if (g_rpc_resp_emitted.load(std::memory_order_relaxed) < detail::kMaxRpcRespLogs &&
+            (g_rpc_resp_emitted.fetch_add(1, std::memory_order_relaxed) + 1u) <= detail::kMaxRpcRespLogs) {
+            TraceDepthGuard guard;
+            uint32_t seq = g_rpc_resp_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+            uint64_t elapsedMs = elapsed_ms_since(monotonic_ns());
+            char wall[20] = {0};
+            format_wall_time(wall, sizeof(wall));
+
+            uint32_t outSeqId = (seqId && il2cpp::is_readable_mem(seqId, sizeof(uint32_t))) ? *seqId : 0u;
+            uint8_t outFlag   = (uiFlag && il2cpp::is_readable_mem(uiFlag, sizeof(uint8_t))) ? *uiFlag : 0u;
+
+            char plainHex[detail::kHexDumpBytes * 2u + 1u] = {0};
+            char plainAscii[220] = {0};
+            if (szBuff != 0 && inCap > 0 && outLen <= inCap) {
+                size_t peekLen = (static_cast<size_t>(outLen) < 512u) ? static_cast<size_t>(outLen) : 512u;
+                const void* rawPtr = reinterpret_cast<const void*>(szBuff);
+                if (il2cpp::is_readable_mem(rawPtr, peekLen)) {
+                    detail::format_hex_prefix(rawPtr, peekLen, detail::kHexDumpBytes, plainHex, sizeof(plainHex));
+                    detail::format_ascii_preview(rawPtr, peekLen, peekLen, plainAscii, sizeof(plainAscii));
+                }
+            }
+            @autoreleasepool {
+                bob_log::logf("[NET-TRACE] [RPC-RESP] #%u +%llu.%03llus (%s) seqId=0x%08x flag=0x%02x iLen=%d ret=%d plain64=%s ascii=\"%s\"",
+                              seq,
+                              static_cast<unsigned long long>(elapsedMs / 1000ULL),
+                              static_cast<unsigned long long>(elapsedMs % 1000ULL),
+                              wall,
+                              static_cast<unsigned>(outSeqId),
+                              static_cast<unsigned>(outFlag),
+                              static_cast<int>(outLen),
+                              static_cast<int>(ret),
+                              plainHex[0] ? plainHex : "-",
+                              plainAscii[0] ? plainAscii : "");
             }
         }
     }
@@ -973,6 +1061,186 @@ int32_t hooked_ext_rpc_init(void* szIpStr, uint16_t port, void* keyStr, void* ve
     return orig ? orig(szIpStr, port, keyStr, verStr, method) : -1;
 }
 
+uintptr_t hooked_ext_udp_connect(void* addrStr, uint16_t port, const il2cpp::MethodInfo* method) {
+    fn_ext_udp_conn_t orig = g_orig_ext_udp_connect;
+    if (t_net_trace_depth > 0) {
+        return orig ? orig(addrStr, port, method) : 0;
+    }
+
+    int savedInErrno = errno;
+    uint32_t seq = g_udp_conn_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+    bool shouldLog = (seq <= detail::kMaxUdpConnLogs);
+    std::string addr;
+    uint64_t elapsedMs = 0;
+    char wall[20] = {0};
+
+    if (shouldLog) {
+        TraceDepthGuard guard;
+        addr = il2cpp::read_string(addrStr);
+        elapsedMs = elapsed_ms_since(monotonic_ns());
+        format_wall_time(wall, sizeof(wall));
+    }
+
+    errno = savedInErrno;
+    uintptr_t inst = orig ? orig(addrStr, port, method) : 0;
+    int outErrno = errno;
+
+    if (shouldLog) {
+        TraceDepthGuard guard;
+        @autoreleasepool {
+            bob_log::logf("[NET-TRACE] [UDP-CONN] #%u +%llu.%03llus (%s) addr=%s port=%u inst=0x%llx",
+                          seq,
+                          static_cast<unsigned long long>(elapsedMs / 1000ULL),
+                          static_cast<unsigned long long>(elapsedMs % 1000ULL),
+                          wall,
+                          addr.empty() ? "-" : addr.c_str(),
+                          static_cast<unsigned>(port),
+                          static_cast<unsigned long long>(inst));
+        }
+    }
+    errno = outErrno;
+    return inst;
+}
+
+int32_t hooked_ext_udp_send(uintptr_t udpInst, uint16_t msgNo, void* byteArrObj,
+                              int32_t len, uint8_t reliable, const il2cpp::MethodInfo* method) {
+    fn_ext_udp_send_t orig = g_orig_ext_udp_send;
+    if (t_net_trace_depth > 0 || !byteArrObj || len <= 0) {
+        return orig ? orig(udpInst, msgNo, byteArrObj, len, reliable, method) : -1;
+    }
+
+    int savedInErrno = errno;
+    bool arrHdrOk = il2cpp::is_readable_mem(byteArrObj, 0x20u);
+    uint32_t arrLen = 0;
+    if (arrHdrOk) {
+        arrLen = *reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint8_t*>(byteArrObj) + 0x18u);
+    }
+    if (arrHdrOk && arrLen == 0) {
+        errno = savedInErrno;
+        return orig ? orig(udpInst, msgNo, byteArrObj, len, reliable, method) : -1;
+    }
+
+    uint32_t seq = g_udp_enq_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+    bool shouldLog = (seq <= detail::kMaxUdpEnqLogs);
+
+    char wall[20] = {0};
+    uint64_t elapsedMs = 0;
+    char plainHex[detail::kHexDumpBytes * 2u + 1u] = {0};
+    char plainAscii[220] = {0};
+    ManagedStackCapture csCap{};
+
+    if (shouldLog) {
+        TraceDepthGuard guard;
+        elapsedMs = elapsed_ms_since(monotonic_ns());
+        format_wall_time(wall, sizeof(wall));
+
+        if (arrHdrOk) {
+            size_t avail = static_cast<size_t>(arrLen);
+            size_t req = static_cast<size_t>(len);
+            size_t n = (req < avail) ? req : avail;
+            if (n > 512u) n = 512u;
+            const void* rawPtr = reinterpret_cast<const uint8_t*>(byteArrObj) + 0x20u;
+            if (n > 0 && il2cpp::is_readable_mem(rawPtr, n)) {
+                detail::format_hex_prefix(rawPtr, n, detail::kHexDumpBytes, plainHex, sizeof(plainHex));
+                detail::format_ascii_preview(rawPtr, n, n, plainAscii, sizeof(plainAscii));
+            }
+        }
+        capture_managed_stack(&csCap);
+    }
+
+    errno = savedInErrno;
+    int32_t ret = orig ? orig(udpInst, msgNo, byteArrObj, len, reliable, method) : -1;
+    int outErrno = errno;
+
+    if (shouldLog) {
+        TraceDepthGuard guard;
+        @autoreleasepool {
+            bob_log::logf("[NET-TRACE] [UDP-ENQ] #%u +%llu.%03llus (%s) inst=0x%llx msg=0x%04x len=%d rel=%u ret=%d plain64=%s ascii=\"%s\"",
+                          seq,
+                          static_cast<unsigned long long>(elapsedMs / 1000ULL),
+                          static_cast<unsigned long long>(elapsedMs % 1000ULL),
+                          wall,
+                          static_cast<unsigned long long>(udpInst),
+                          static_cast<unsigned>(msgNo),
+                          static_cast<int>(len),
+                          static_cast<unsigned>(reliable & 1u),
+                          static_cast<int>(ret),
+                          plainHex[0] ? plainHex : "-",
+                          plainAscii[0] ? plainAscii : "");
+            if (csCap.count > 0) {
+                detail::chunk_and_emit_frames(csCap.ptrs, csCap.count, [&](int part, const char* text) {
+                    bob_log::logf("[NET-TRACE] [UDP-CS] #%u cs(n=%d p=%d): %s",
+                                  seq, csCap.count, part, text);
+                });
+            }
+        }
+    }
+    errno = outErrno;
+    return ret;
+}
+
+int32_t hooked_ext_udp_recv(uintptr_t udpInst, uintptr_t dataPtr, int32_t* lenPtr,
+                              const il2cpp::MethodInfo* method) {
+    fn_ext_udp_recv_t orig = g_orig_ext_udp_recv;
+    if (t_net_trace_depth > 0) {
+        return orig ? orig(udpInst, dataPtr, lenPtr, method) : -1;
+    }
+
+    int savedInErrno = errno;
+    int32_t inCap = 0;
+    if (lenPtr && il2cpp::is_readable_mem(lenPtr, sizeof(int32_t))) {
+        inCap = *lenPtr;
+    }
+    errno = savedInErrno;
+
+    int32_t ret = orig ? orig(udpInst, dataPtr, lenPtr, method) : -1;
+    int outErrno = errno;
+
+    int32_t outLen = 0;
+    if (ret >= 0 && lenPtr && il2cpp::is_readable_mem(lenPtr, sizeof(int32_t))) {
+        outLen = *lenPtr;
+    }
+    // _UdpRecv 返回 0 表示有有效 UDP 消息，负数 (-6/-11/-5/-4/-1) 表示空队列或错误
+    if (ret >= 0 && outLen > 0) {
+        uint64_t nowNs = monotonic_ns();
+        uint32_t seq = 0;
+        uint32_t skippedShort = 0;
+        if (g_udp_recv_limiter.try_acquire(outLen, nowNs, &seq, &skippedShort)) {
+            TraceDepthGuard guard;
+            uint64_t elapsedMs = elapsed_ms_since(nowNs);
+            char wall[20] = {0};
+            format_wall_time(wall, sizeof(wall));
+
+            char plainHex[detail::kHexDumpBytes * 2u + 1u] = {0};
+            char plainAscii[220] = {0};
+            if (dataPtr != 0 && inCap > 0 && outLen <= inCap) {
+                size_t peekLen = (static_cast<size_t>(outLen) < 512u) ? static_cast<size_t>(outLen) : 512u;
+                const void* rawPtr = reinterpret_cast<const void*>(dataPtr);
+                if (il2cpp::is_readable_mem(rawPtr, peekLen)) {
+                    detail::format_hex_prefix(rawPtr, peekLen, detail::kHexDumpBytes, plainHex, sizeof(plainHex));
+                    detail::format_ascii_preview(rawPtr, peekLen, peekLen, plainAscii, sizeof(plainAscii));
+                }
+            }
+            @autoreleasepool {
+                bob_log::logf("[NET-TRACE] [UDP-RESP] #%u +%llu.%03llus (%s) inst=0x%llx len=%d ret=%d skipShort=%u plain64=%s ascii=\"%s\"",
+                              seq,
+                              static_cast<unsigned long long>(elapsedMs / 1000ULL),
+                              static_cast<unsigned long long>(elapsedMs % 1000ULL),
+                              wall,
+                              static_cast<unsigned long long>(udpInst),
+                              static_cast<int>(outLen),
+                              static_cast<int>(ret),
+                              skippedShort,
+                              plainHex[0] ? plainHex : "-",
+                              plainAscii[0] ? plainAscii : "");
+            }
+        }
+    }
+    errno = outErrno;
+    return ret;
+}
+
 } // namespace
 
 void check_il2cpp_hooks() {
@@ -982,12 +1250,19 @@ void check_il2cpp_hooks() {
     if (!il2cpp::is_ready()) {
         return;
     }
+    net_trace::install();
+
     bool installedNow = false;
     il2cpp::Class* extCls = nullptr;
-    const il2cpp::MethodInfo* mRpcCall = nullptr;
-    const il2cpp::MethodInfo* mRpcInit = nullptr;
-    const il2cpp::MethodInfo* mTcpSend = nullptr;
-    unsigned maskCall = 0u, maskInit = 0u, maskTcp = 0u;
+    const il2cpp::MethodInfo* mRpcCall   = nullptr;
+    const il2cpp::MethodInfo* mRpcResult = nullptr;
+    const il2cpp::MethodInfo* mRpcInit   = nullptr;
+    const il2cpp::MethodInfo* mTcpSend   = nullptr;
+    const il2cpp::MethodInfo* mUdpConn   = nullptr;
+    const il2cpp::MethodInfo* mUdpSend   = nullptr;
+    const il2cpp::MethodInfo* mUdpRecv   = nullptr;
+    unsigned maskCall = 0u, maskResult = 0u, maskInit = 0u, maskTcp = 0u;
+    unsigned maskUdpConn = 0u, maskUdpSend = 0u, maskUdpRecv = 0u;
     void* origCallCopy = nullptr;
     int walkApi = 0;
 
@@ -996,13 +1271,21 @@ void check_il2cpp_hooks() {
         init_managed_stack_apis();
         extCls = il2cpp::find_class("", "ExternDllManager");
         if (extCls) {
-            mRpcCall = il2cpp::find_method(extCls, "RpcCall", 5);
-            mRpcInit = il2cpp::find_method(extCls, "RpcInit", 4);
-            mTcpSend = il2cpp::find_method(extCls, "TcpSend", 4);
+            mRpcCall   = il2cpp::find_method(extCls, "RpcCall", 5);
+            mRpcResult = il2cpp::find_method(extCls, "RpcResult", 4);
+            mRpcInit   = il2cpp::find_method(extCls, "RpcInit", 4);
+            mTcpSend   = il2cpp::find_method(extCls, "TcpSend", 4);
+            mUdpConn   = il2cpp::find_method(extCls, "UdpConnect", 2);
+            mUdpSend   = il2cpp::find_method(extCls, "UdpSend", 5);
+            mUdpRecv   = il2cpp::find_method(extCls, "UdpRecv", 3);
 
             maskCall = mRpcCall
                 ? patch_method_info_slots(mRpcCall, reinterpret_cast<void*>(&hooked_ext_rpc_call),
                                           reinterpret_cast<void**>(&g_orig_ext_rpc_call))
+                : 0u;
+            maskResult = mRpcResult
+                ? patch_method_info_slots(mRpcResult, reinterpret_cast<void*>(&hooked_ext_rpc_result),
+                                          reinterpret_cast<void**>(&g_orig_ext_rpc_result))
                 : 0u;
             maskInit = mRpcInit
                 ? patch_method_info_slots(mRpcInit, reinterpret_cast<void*>(&hooked_ext_rpc_init),
@@ -1012,8 +1295,20 @@ void check_il2cpp_hooks() {
                 ? patch_method_info_slots(mTcpSend, reinterpret_cast<void*>(&hooked_ext_tcp_send),
                                           reinterpret_cast<void**>(&g_orig_ext_tcp_send))
                 : 0u;
+            maskUdpConn = mUdpConn
+                ? patch_method_info_slots(mUdpConn, reinterpret_cast<void*>(&hooked_ext_udp_connect),
+                                          reinterpret_cast<void**>(&g_orig_ext_udp_connect))
+                : 0u;
+            maskUdpSend = mUdpSend
+                ? patch_method_info_slots(mUdpSend, reinterpret_cast<void*>(&hooked_ext_udp_send),
+                                          reinterpret_cast<void**>(&g_orig_ext_udp_send))
+                : 0u;
+            maskUdpRecv = mUdpRecv
+                ? patch_method_info_slots(mUdpRecv, reinterpret_cast<void*>(&hooked_ext_udp_recv),
+                                          reinterpret_cast<void**>(&g_orig_ext_udp_recv))
+                : 0u;
 
-            if (maskCall || maskInit || maskTcp) {
+            if (maskCall || maskResult || maskInit || maskTcp || maskUdpConn || maskUdpSend || maskUdpRecv) {
                 g_il2cpp_hook_done.store(true, std::memory_order_release);
                 installedNow = true;
                 origCallCopy = reinterpret_cast<void*>(g_orig_ext_rpc_call);
@@ -1025,6 +1320,14 @@ void check_il2cpp_hooks() {
 
     if (installedNow) {
         int savedErrno = errno;
+        if (!g_uf_socket_rebind_done.exchange(true, std::memory_order_acq_rel)) {
+            apply_socket_rebinds();
+            bob_log::logf("[NET-TRACE] [SOCK-REBIND] deferred check after UnityFramework ready (send=%p sendto=%p write=%p)",
+                          reinterpret_cast<const void*>(g_orig_send),
+                          reinterpret_cast<const void*>(g_orig_sendto),
+                          reinterpret_cast<const void*>(g_orig_write));
+        }
+
         unsigned long long callRva = 0;
         if (origCallCopy) {
             Dl_info di{};
@@ -1033,11 +1336,15 @@ void check_il2cpp_hooks() {
                     reinterpret_cast<uintptr_t>(origCallCopy) - reinterpret_cast<uintptr_t>(di.dli_fbase));
             }
         }
-        bob_log::logf("[NET-TRACE] [IL2CPP-HOOK] ExternDllManager cls=%p RpcCall=%p(slots=0x%x orig=%p uf+0x%llx) RpcInit=%p(slots=0x%x) TcpSend=%p(slots=0x%x) walkApi=%d",
+        bob_log::logf("[NET-TRACE] [IL2CPP-HOOK] ExternDllManager cls=%p RpcCall=%p(slots=0x%x orig=%p uf+0x%llx) RpcResult=%p(slots=0x%x) RpcInit=%p(slots=0x%x) TcpSend=%p(slots=0x%x) UdpConn=%p(slots=0x%x) UdpSend=%p(slots=0x%x) UdpRecv=%p(slots=0x%x) walkApi=%d",
                       extCls,
                       mRpcCall, maskCall, origCallCopy, callRva,
+                      mRpcResult, maskResult,
                       mRpcInit, maskInit,
                       mTcpSend, maskTcp,
+                      mUdpConn, maskUdpConn,
+                      mUdpSend, maskUdpSend,
+                      mUdpRecv, maskUdpRecv,
                       walkApi);
         errno = savedErrno;
     }

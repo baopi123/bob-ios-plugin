@@ -333,6 +333,17 @@ class SymbolResolver:
 # ---------------------------------------------------------------------------
 
 @dataclass
+class SessionInfo:
+    session_id: int
+    start_line: int
+    end_line: int
+    start_wall: str = ""
+    end_wall: str = ""
+    pid: str = ""
+    markers: List[str] = field(default_factory=list)
+
+
+@dataclass
 class TraceEvent:
     seq: int
     rel_s: Optional[float]
@@ -347,6 +358,7 @@ class TraceEvent:
     head64: str
     line_no: int
     frames: List[str] = field(default_factory=list)
+    session_id: int = 1
 
 
 @dataclass
@@ -356,11 +368,12 @@ class CorrelatedEvent:
     sec_of_day: Optional[float]
     kind: str
     text: str
+    session_id: int = 1
 
 
 @dataclass
 class EnqueueEvent:
-    kind: str  # "RPC-ENQ" or "TCP-ENQ"
+    kind: str  # "RPC-ENQ", "TCP-ENQ", or "UDP-ENQ"
     seq: int
     rel_s: Optional[float]
     wall_time: str
@@ -376,6 +389,35 @@ class EnqueueEvent:
     line_no: int
     cs_frames: List[str] = field(default_factory=list)
     bt_frames: List[str] = field(default_factory=list)
+    session_id: int = 1
+
+
+@dataclass
+class ResponseEvent:
+    kind: str  # "RPC-RESP" or "UDP-RESP"
+    seq: int
+    rel_s: Optional[float]
+    wall_time: str
+    target_id: str   # seqId (hex) for RPC-RESP, inst (hex) for UDP-RESP
+    meta: str        # flag=0x.. for RPC-RESP, skipShort=.. for UDP-RESP
+    length: int
+    ret: int
+    plain64: str
+    ascii_preview: str
+    line_no: int
+    session_id: int = 1
+
+
+@dataclass
+class UdpConnEvent:
+    seq: int
+    rel_s: Optional[float]
+    wall_time: str
+    addr: str
+    port: int
+    inst: str
+    line_no: int
+    session_id: int = 1
 
 
 RE_TRACE_HDR = re.compile(
@@ -389,14 +431,40 @@ RE_RPC_ENQ = re.compile(
 )
 RE_RPC_CS = re.compile(r"\[NET-TRACE\]\s*\[RPC-CS\]\s*#(\d+)\s+cs\([^)]*\):\s*(.+)$")
 RE_RPC_BT = re.compile(r"\[NET-TRACE\]\s*\[RPC-BT\]\s*#(\d+)\s+bt\([^)]*\):\s*(.+)$")
+RE_RPC_TEL = re.compile(
+    r"\[NET-TRACE\]\s*\[RPC-TEL\]\s*#(\d+)\s+\+([0-9.]+)s\s+\(([^)]+)\)\s+"
+    r"telCount=(\d+)\s+main=(\S+)\s+sub=(\S+)\s+seq=(\S+)\s+rawLen=(\d+)\s+wireEst=(\d+)\s+ret=(-?\d+)"
+)
+RE_RPC_RESP = re.compile(
+    r"\[NET-TRACE\]\s*\[RPC-RESP\]\s*#(\d+)\s+\+([0-9.]+)s\s+\(([^)]+)\)\s+"
+    r"seqId=(\S+)\s+flag=(\S+)\s+iLen=(\d+)\s+ret=(-?\d+)\s+plain64=(\S+)\s+ascii=\"(.*)\"$"
+)
 RE_TCP_ENQ = re.compile(
     r"\[NET-TRACE\]\s*\[TCP-ENQ\]\s*#(\d+)\s+\+([0-9.]+)s\s+\(([^)]+)\)\s+"
     r"inst=(\S+)\s+len=(\d+)\s+flag=(\S+)\s+ret=(-?\d+)\s+plain64=(\S+)\s+ascii=\"(.*)\"$"
 )
 RE_TCP_CS = re.compile(r"\[NET-TRACE\]\s*\[TCP-CS\]\s*#(\d+)\s+cs\([^)]*\):\s*(.+)$")
+RE_UDP_CONN = re.compile(
+    r"\[NET-TRACE\]\s*\[UDP-CONN\]\s*#(\d+)\s+\+([0-9.]+)s\s+\(([^)]+)\)\s+"
+    r"addr=(\S+)\s+port=(\d+)\s+inst=(\S+)"
+)
+RE_UDP_ENQ = re.compile(
+    r"\[NET-TRACE\]\s*\[UDP-ENQ\]\s*#(\d+)\s+\+([0-9.]+)s\s+\(([^)]+)\)\s+"
+    r"inst=(\S+)\s+msg=(\S+)\s+len=(\d+)\s+rel=(\d+)\s+ret=(-?\d+)\s+plain64=(\S+)\s+ascii=\"(.*)\"$"
+)
+RE_UDP_CS = re.compile(r"\[NET-TRACE\]\s*\[UDP-CS\]\s*#(\d+)\s+cs\([^)]*\):\s*(.+)$")
+RE_UDP_RESP = re.compile(
+    r"\[NET-TRACE\]\s*\[UDP-RESP\]\s*#(\d+)\s+\+([0-9.]+)s\s+\(([^)]+)\)\s+"
+    r"inst=(\S+)\s+len=(\d+)\s+ret=(-?\d+)\s+skipShort=(\d+)\s+plain64=(\S+)\s+ascii=\"(.*)\"$"
+)
 RE_NET_EVENT = re.compile(r"\[NET-TRACE\]\s*\[EVENT\]\s*(#\d+\s+\+[0-9.]+s\s+\(([^)]+)\)\s+.*)$")
 RE_STDERR_LINE = re.compile(r"^(?:(\d{2}:\d{2}:\d{2})\s+\[BOB-LOG\]\s*)?(?:\[STDERR\]\s*)?(?:\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2}\.\d+)\s+balls\[[^\]]+\]\s*)?(.*)$")
 RE_FRAME = re.compile(r"^([^+(\s]+)\+0x([0-9A-Fa-f]+)(?:\(([^)]*)\))?$")
+RE_BALLS_PID = re.compile(r"(?:balls\[(\d+):\d+\]|^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(\d+)\s+\d+\s+[A-Z]\s)")
+RE_LINE_WALL = re.compile(r"^(?:(\d{2}:\d{2}:\d{2})\s+\[BOB-LOG\]|\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2}\.\d+)|\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2}\.\d+)\s+\d+\s+\d+)")
+RE_BOOT_BANNER = re.compile(
+    r"(?:L1 env guards active|bob_plugin\s+[^\n]*loaded|\[NET-TRACE\]\s*socket hooks active|---------\s*beginning of)"
+)
 
 
 def parse_wall_seconds(ts: str) -> Optional[float]:
@@ -408,24 +476,132 @@ def parse_wall_seconds(ts: str) -> Optional[float]:
     return h * 3600.0 + mn * 60.0 + s + frac
 
 
-def parse_log_ex(log_path: str) -> Tuple[List[TraceEvent], List[EnqueueEvent], List[CorrelatedEvent]]:
-    traces_by_seq: Dict[int, TraceEvent] = {}
+def _is_non_midnight_backwards(prev_sec: Optional[float], cur_sec: Optional[float]) -> bool:
+    if prev_sec is None or cur_sec is None:
+        return False
+    if cur_sec + 60.0 < prev_sec and (prev_sec - cur_sec) < 80000.0:
+        return True
+    return False
+
+
+def parse_log_full(
+    log_path: str,
+) -> Tuple[List[TraceEvent], List[EnqueueEvent], List[ResponseEvent], List[UdpConnEvent], List[CorrelatedEvent], List[SessionInfo]]:
+    traces_by_key: Dict[Tuple[int, int], TraceEvent] = {}
     traces_order: List[TraceEvent] = []
-    rpc_by_seq: Dict[int, EnqueueEvent] = {}
-    tcp_by_seq: Dict[int, EnqueueEvent] = {}
+    rpc_by_key: Dict[Tuple[int, int], EnqueueEvent] = {}
+    tcp_by_key: Dict[Tuple[int, int], EnqueueEvent] = {}
+    udp_by_key: Dict[Tuple[int, int], EnqueueEvent] = {}
     enqueues_order: List[EnqueueEvent] = []
+    responses_order: List[ResponseEvent] = []
+    udp_conns_order: List[UdpConnEvent] = []
     events: List[CorrelatedEvent] = []
+    sessions: List[SessionInfo] = []
+
+    cur_sess = SessionInfo(session_id=1, start_line=1, end_line=1)
+    sessions.append(cur_sess)
+    prev_line_sec: Optional[float] = None
+    prev_rel_s: Optional[float] = None
+    saw_any_content = False
+    cur_sess_banner_keys = set()
+
+    def open_new_session(line_no: int, wall: str, marker: str, new_pid: str = "") -> None:
+        nonlocal cur_sess, prev_rel_s
+        if not saw_any_content:
+            if wall and not cur_sess.start_wall:
+                cur_sess.start_wall = wall
+            if new_pid and not cur_sess.pid:
+                cur_sess.pid = new_pid
+            if marker and marker not in cur_sess.markers:
+                cur_sess.markers.append(marker)
+            return
+        cur_sess = SessionInfo(
+            session_id=len(sessions) + 1,
+            start_line=line_no,
+            end_line=line_no,
+            start_wall=wall,
+            end_wall=wall,
+            pid=new_pid,
+            markers=[marker] if marker else [],
+        )
+        sessions.append(cur_sess)
+        prev_rel_s = None
+        cur_sess_banner_keys.clear()
 
     with open(log_path, "r", encoding="utf-8", errors="replace") as f:
         for line_no, raw in enumerate(f, 1):
             line = raw.rstrip("\r\n")
+            if not line.strip():
+                cur_sess.end_line = line_no
+                continue
+
+            line_wall = ""
+            mw = RE_LINE_WALL.match(line)
+            if mw:
+                line_wall = mw.group(3) or mw.group(2) or mw.group(1) or ""
+            line_sec = parse_wall_seconds(line_wall) if line_wall else None
+
+            mpid = RE_BALLS_PID.search(line)
+            line_pid = (mpid.group(1) or mpid.group(2) or "") if mpid else ""
+
+            m_boot = RE_BOOT_BANNER.search(line)
+            if m_boot:
+                banner_txt = m_boot.group(0)
+                if "L1 env" in banner_txt:
+                    banner_key = "L1_ENV"
+                elif "socket hooks active" in banner_txt:
+                    banner_key = "SOCK_HOOKS"
+                elif "loaded" in banner_txt:
+                    banner_key = "PLUGIN_LOADED"
+                else:
+                    banner_key = "LOGCAT_BEGIN"
+                cur_start_sec = parse_wall_seconds(cur_sess.start_wall) if cur_sess.start_wall else None
+                time_far = (
+                    line_sec is not None
+                    and cur_start_sec is not None
+                    and abs(line_sec - cur_start_sec) > 15.0
+                )
+                if saw_any_content and (
+                    banner_key in cur_sess_banner_keys
+                    or time_far
+                    or (line_no - cur_sess.start_line) > 40
+                    or (line_pid and cur_sess.pid and line_pid != cur_sess.pid)
+                    or _is_non_midnight_backwards(prev_line_sec, line_sec)
+                ):
+                    open_new_session(line_no, line_wall, banner_txt, line_pid)
+                else:
+                    if banner_txt not in cur_sess.markers:
+                        cur_sess.markers.append(banner_txt)
+                cur_sess_banner_keys.add(banner_key)
+            elif line_pid and cur_sess.pid and line_pid != cur_sess.pid:
+                open_new_session(line_no, line_wall, f"pid_change:{cur_sess.pid}->{line_pid}", line_pid)
+            elif _is_non_midnight_backwards(prev_line_sec, line_sec) and (line_no - cur_sess.start_line) > 5:
+                open_new_session(line_no, line_wall, "wall_clock_rewind", line_pid)
+
+            saw_any_content = True
+            cur_sess.end_line = line_no
+            if line_wall:
+                if not cur_sess.start_wall:
+                    cur_sess.start_wall = line_wall
+                cur_sess.end_wall = line_wall
+            if line_pid and not cur_sess.pid:
+                cur_sess.pid = line_pid
+            if line_sec is not None:
+                prev_line_sec = line_sec
+
+            sid = cur_sess.session_id
 
             m_hdr = RE_TRACE_HDR.search(line)
             if m_hdr:
                 seq = int(m_hdr.group(1))
+                rel_s = float(m_hdr.group(2))
+                if prev_rel_s is not None and (rel_s + 5.0) < prev_rel_s and (line_no - cur_sess.start_line) > 5:
+                    open_new_session(line_no, m_hdr.group(3), "rel_clock_reset", line_pid)
+                    sid = cur_sess.session_id
+                prev_rel_s = rel_s
                 ev = TraceEvent(
                     seq=seq,
-                    rel_s=float(m_hdr.group(2)),
+                    rel_s=rel_s,
                     wall_time=m_hdr.group(3),
                     tag=m_hdr.group(4),
                     api=m_hdr.group(5),
@@ -436,15 +612,16 @@ def parse_log_ex(log_path: str) -> Tuple[List[TraceEvent], List[EnqueueEvent], L
                     err=int(m_hdr.group(10)),
                     head64=m_hdr.group(11),
                     line_no=line_no,
+                    session_id=sid,
                 )
-                traces_by_seq[seq] = ev
+                traces_by_key[(sid, seq)] = ev
                 traces_order.append(ev)
                 continue
 
             m_bt = RE_TRACE_BT.search(line)
             if m_bt:
                 seq = int(m_bt.group(1))
-                ev = traces_by_seq.get(seq)
+                ev = traces_by_key.get((sid, seq))
                 if ev is not None:
                     parts = [p.strip() for p in m_bt.group(2).split(" <- ") if p.strip()]
                     ev.frames.extend(parts)
@@ -453,10 +630,11 @@ def parse_log_ex(log_path: str) -> Tuple[List[TraceEvent], List[EnqueueEvent], L
             m_rpc = RE_RPC_ENQ.search(line)
             if m_rpc:
                 seq = int(m_rpc.group(1))
+                rel_s = float(m_rpc.group(2))
                 enq = EnqueueEvent(
                     kind="RPC-ENQ",
                     seq=seq,
-                    rel_s=float(m_rpc.group(2)),
+                    rel_s=rel_s,
                     wall_time=m_rpc.group(3),
                     tag=m_rpc.group(4),
                     main_cmd=m_rpc.group(5),
@@ -468,23 +646,68 @@ def parse_log_ex(log_path: str) -> Tuple[List[TraceEvent], List[EnqueueEvent], L
                     plain64=m_rpc.group(11),
                     ascii_preview=m_rpc.group(12),
                     line_no=line_no,
+                    session_id=sid,
                 )
-                rpc_by_seq[seq] = enq
+                rpc_by_key[(sid, seq)] = enq
                 enqueues_order.append(enq)
                 continue
 
             m_rcs = RE_RPC_CS.search(line)
             if m_rcs:
-                enq = rpc_by_seq.get(int(m_rcs.group(1)))
+                enq = rpc_by_key.get((sid, int(m_rcs.group(1))))
                 if enq is not None:
                     enq.cs_frames.extend([p.strip() for p in m_rcs.group(2).split(" <- ") if p.strip()])
                 continue
 
             m_rbt = RE_RPC_BT.search(line)
             if m_rbt:
-                enq = rpc_by_seq.get(int(m_rbt.group(1)))
+                enq = rpc_by_key.get((sid, int(m_rbt.group(1))))
                 if enq is not None:
                     enq.bt_frames.extend([p.strip() for p in m_rbt.group(2).split(" <- ") if p.strip()])
+                continue
+
+            m_rtel = RE_RPC_TEL.search(line)
+            if m_rtel:
+                wall = m_rtel.group(3)
+                events.append(
+                    CorrelatedEvent(
+                        line_no=line_no,
+                        wall_time=wall,
+                        sec_of_day=parse_wall_seconds(wall),
+                        kind="RPC_TEL",
+                        text=f"#{m_rtel.group(1)} telCount={m_rtel.group(4)} main={m_rtel.group(5)} sub={m_rtel.group(6)} seq={m_rtel.group(7)} rawLen={m_rtel.group(8)} wireEst={m_rtel.group(9)}",
+                        session_id=sid,
+                    )
+                )
+                continue
+
+            m_rresp = RE_RPC_RESP.search(line)
+            if m_rresp:
+                resp = ResponseEvent(
+                    kind="RPC-RESP",
+                    seq=int(m_rresp.group(1)),
+                    rel_s=float(m_rresp.group(2)),
+                    wall_time=m_rresp.group(3),
+                    target_id=m_rresp.group(4),
+                    meta=f"flag={m_rresp.group(5)}",
+                    length=int(m_rresp.group(6)),
+                    ret=int(m_rresp.group(7)),
+                    plain64=m_rresp.group(8),
+                    ascii_preview=m_rresp.group(9),
+                    line_no=line_no,
+                    session_id=sid,
+                )
+                responses_order.append(resp)
+                events.append(
+                    CorrelatedEvent(
+                        line_no=line_no,
+                        wall_time=resp.wall_time,
+                        sec_of_day=parse_wall_seconds(resp.wall_time),
+                        kind="RPC_RESP",
+                        text=f"#{resp.seq} seqId={resp.target_id} {resp.meta} len={resp.length} ret={resp.ret} ascii=\"{resp.ascii_preview[:60]}\"",
+                        session_id=sid,
+                    )
+                )
                 continue
 
             m_tcp = RE_TCP_ENQ.search(line)
@@ -505,16 +728,104 @@ def parse_log_ex(log_path: str) -> Tuple[List[TraceEvent], List[EnqueueEvent], L
                     plain64=m_tcp.group(8),
                     ascii_preview=m_tcp.group(9),
                     line_no=line_no,
+                    session_id=sid,
                 )
-                tcp_by_seq[seq] = enq
+                tcp_by_key[(sid, seq)] = enq
                 enqueues_order.append(enq)
                 continue
 
             m_tcs = RE_TCP_CS.search(line)
             if m_tcs:
-                enq = tcp_by_seq.get(int(m_tcs.group(1)))
+                enq = tcp_by_key.get((sid, int(m_tcs.group(1))))
                 if enq is not None:
                     enq.cs_frames.extend([p.strip() for p in m_tcs.group(2).split(" <- ") if p.strip()])
+                continue
+
+            m_uconn = RE_UDP_CONN.search(line)
+            if m_uconn:
+                uc = UdpConnEvent(
+                    seq=int(m_uconn.group(1)),
+                    rel_s=float(m_uconn.group(2)),
+                    wall_time=m_uconn.group(3),
+                    addr=m_uconn.group(4),
+                    port=int(m_uconn.group(5)),
+                    inst=m_uconn.group(6),
+                    line_no=line_no,
+                    session_id=sid,
+                )
+                udp_conns_order.append(uc)
+                events.append(
+                    CorrelatedEvent(
+                        line_no=line_no,
+                        wall_time=uc.wall_time,
+                        sec_of_day=parse_wall_seconds(uc.wall_time),
+                        kind="UDP_CONN",
+                        text=f"#{uc.seq} {uc.addr}:{uc.port} inst={uc.inst}",
+                        session_id=sid,
+                    )
+                )
+                continue
+
+            m_uenq = RE_UDP_ENQ.search(line)
+            if m_uenq:
+                seq = int(m_uenq.group(1))
+                rel_flag = m_uenq.group(7)
+                raw_len = int(m_uenq.group(6))
+                enq = EnqueueEvent(
+                    kind="UDP-ENQ",
+                    seq=seq,
+                    rel_s=float(m_uenq.group(2)),
+                    wall_time=m_uenq.group(3),
+                    tag="UDP_REL" if rel_flag == "1" else "UDP_UNREL",
+                    main_cmd=f"rel={rel_flag}",
+                    sub_cmd=m_uenq.group(5),   # msg=0x....
+                    ui_seq=m_uenq.group(4),    # inst=0x....
+                    raw_len=raw_len,
+                    wire_est=raw_len,
+                    ret=int(m_uenq.group(8)),
+                    plain64=m_uenq.group(9),
+                    ascii_preview=m_uenq.group(10),
+                    line_no=line_no,
+                    session_id=sid,
+                )
+                udp_by_key[(sid, seq)] = enq
+                enqueues_order.append(enq)
+                continue
+
+            m_ucs = RE_UDP_CS.search(line)
+            if m_ucs:
+                enq = udp_by_key.get((sid, int(m_ucs.group(1))))
+                if enq is not None:
+                    enq.cs_frames.extend([p.strip() for p in m_ucs.group(2).split(" <- ") if p.strip()])
+                continue
+
+            m_uresp = RE_UDP_RESP.search(line)
+            if m_uresp:
+                resp = ResponseEvent(
+                    kind="UDP-RESP",
+                    seq=int(m_uresp.group(1)),
+                    rel_s=float(m_uresp.group(2)),
+                    wall_time=m_uresp.group(3),
+                    target_id=m_uresp.group(4),
+                    meta=f"skipShort={m_uresp.group(7)}",
+                    length=int(m_uresp.group(5)),
+                    ret=int(m_uresp.group(6)),
+                    plain64=m_uresp.group(8),
+                    ascii_preview=m_uresp.group(9),
+                    line_no=line_no,
+                    session_id=sid,
+                )
+                responses_order.append(resp)
+                events.append(
+                    CorrelatedEvent(
+                        line_no=line_no,
+                        wall_time=resp.wall_time,
+                        sec_of_day=parse_wall_seconds(resp.wall_time),
+                        kind="UDP_RESP",
+                        text=f"#{resp.seq} inst={resp.target_id} len={resp.length} ret={resp.ret} {resp.meta} ascii=\"{resp.ascii_preview[:60]}\"",
+                        session_id=sid,
+                    )
+                )
                 continue
 
             m_nev = RE_NET_EVENT.search(line)
@@ -527,6 +838,7 @@ def parse_log_ex(log_path: str) -> Tuple[List[TraceEvent], List[EnqueueEvent], L
                         sec_of_day=parse_wall_seconds(wall),
                         kind="EVENT",
                         text=m_nev.group(1).strip(),
+                        session_id=sid,
                     )
                 )
                 continue
@@ -536,6 +848,7 @@ def parse_log_ex(log_path: str) -> Tuple[List[TraceEvent], List[EnqueueEvent], L
                 "OnErrorMsg:",
                 "[NET-TRACE] [EVENT-INIT]",
                 "[NET-TRACE] [IL2CPP-HOOK]",
+                "[NET-TRACE] [SOCK-REBIND]",
                 "[NET-TRACE] [RPC-INIT]",
                 "token code:",
                 "turingID.ticket",
@@ -553,6 +866,8 @@ def parse_log_ex(log_path: str) -> Tuple[List[TraceEvent], List[EnqueueEvent], L
                     kind = "EVENT_INIT"
                 elif "[IL2CPP-HOOK]" in line:
                     kind = "IL2CPP_HOOK"
+                elif "[SOCK-REBIND]" in line:
+                    kind = "SOCK_REBIND"
                 elif "[RPC-INIT]" in line:
                     kind = "RPC_INIT"
                 elif "token code:" in line or "turingID.ticket" in line:
@@ -568,9 +883,15 @@ def parse_log_ex(log_path: str) -> Tuple[List[TraceEvent], List[EnqueueEvent], L
                         sec_of_day=parse_wall_seconds(wall) if wall else None,
                         kind=kind,
                         text=body.strip(),
+                        session_id=sid,
                     )
                 )
 
+    return traces_order, enqueues_order, responses_order, udp_conns_order, events, sessions
+
+
+def parse_log_ex(log_path: str) -> Tuple[List[TraceEvent], List[EnqueueEvent], List[CorrelatedEvent]]:
+    traces_order, enqueues_order, _resps, _uconns, events, _sessions = parse_log_full(log_path)
     return traces_order, enqueues_order, events
 
 
@@ -623,6 +944,7 @@ def main() -> int:
     ap.add_argument("--min-len", type=int, default=0, help="Filter packets with len >= min-len (default: 0)")
     ap.add_argument("--context-sec", type=float, default=1.0, help="Seconds window around each packet to print nearby events (default: 1.0)")
     ap.add_argument("--unique-only", action="store_true", help="Print only deduplicated unique call stacks")
+    ap.add_argument("--latest-session", action="store_true", help="Analyze only the latest boot/process session when multiple sessions exist in the log")
     args = ap.parse_args()
 
     img_base = int(args.image_base, 16) if str(args.image_base).lower().startswith("0x") else int(args.image_base)
@@ -640,7 +962,32 @@ def main() -> int:
         n = resolver.load_macho_binary(args.binary)
         print(f"[INIT] Loaded {n} native/ObjC symbols ({len(resolver.sections)} sections) from Mach-O: {args.binary}")
 
-    traces, enqueues, corr_events = parse_log_ex(args.log)
+    traces, enqueues, responses, udp_conns, corr_events, sessions = parse_log_full(args.log)
+    sess_by_id: Dict[int, SessionInfo] = {s.session_id: s for s in sessions}
+    latest_sid = sessions[-1].session_id if sessions else 1
+
+    if len(sessions) > 1:
+        print(f"[INIT] Detected {len(sessions)} sessions in log:")
+        for s in sessions:
+            pid_s = f"pid={s.pid}" if s.pid else "pid=?"
+            mark_s = ", ".join(s.markers[:3]) if s.markers else "-"
+            print(f"  Session #{s.session_id}: lines L{s.start_line}..L{s.end_line} wall={s.start_wall or '?'}..{s.end_wall or '?'} {pid_s} markers=[{mark_s}]")
+        if args.latest_session:
+            print(f"[INIT] --latest-session enabled: isolating Session #{latest_sid}")
+            traces = [t for t in traces if t.session_id == latest_sid]
+            enqueues = [e for e in enqueues if e.session_id == latest_sid]
+            responses = [r for r in responses if r.session_id == latest_sid]
+            udp_conns = [u for u in udp_conns if u.session_id == latest_sid]
+            corr_events = [c for c in corr_events if c.session_id == latest_sid]
+
+    def sess_tag(sid: int) -> str:
+        if len(sessions) <= 1 or args.latest_session:
+            return ""
+        si = sess_by_id.get(sid)
+        if si and si.pid:
+            return f"[S{sid}/pid={si.pid}] "
+        return f"[S{sid}] "
+
     only_lens = parse_len_filter(args.only_len)
     filtered = [
         t for t in traces
@@ -648,26 +995,53 @@ def main() -> int:
     ]
     filtered_enq = [
         e for e in enqueues
-        if e.wire_est >= args.min_len and (only_lens is None or e.wire_est in only_lens or e.raw_len in only_lens)
+        if max(e.wire_est, e.raw_len) >= args.min_len
+        and (only_lens is None or e.wire_est in only_lens or e.raw_len in only_lens)
     ]
-    print(f"[INIT] Parsed {len(traces)} socket sends ({len(filtered)} matched), {len(enqueues)} enqueues ({len(filtered_enq)} matched), {len(corr_events)} correlated events\n")
+    filtered_resp = [
+        r for r in responses
+        if r.length >= args.min_len and (only_lens is None or r.length in only_lens)
+    ]
+    print(
+        f"[INIT] Parsed {len(traces)} socket sends ({len(filtered)} matched), "
+        f"{len(enqueues)} enqueues ({len(filtered_enq)} matched), "
+        f"{len(responses)} responses ({len(filtered_resp)} matched), "
+        f"{len(udp_conns)} udp conns, {len(corr_events)} correlated events\n"
+    )
+
+    if udp_conns:
+        print("=" * 88)
+        print("UDP CONNECT SUMMARY ([UDP-CONN])")
+        print("=" * 88)
+        for uc in udp_conns:
+            st = sess_tag(uc.session_id)
+            rel_s = f"+{uc.rel_s:.3f}s " if uc.rel_s is not None else ""
+            print(f"  {st}[#{uc.seq}] L{uc.line_no} {uc.wall_time} {rel_s}addr={uc.addr}:{uc.port} inst={uc.inst}")
+        print()
 
     if filtered_enq:
-        enq_groups: Dict[Tuple[str, int, str, str, Tuple[str, ...], Tuple[str, ...]], List[EnqueueEvent]] = defaultdict(list)
+        enq_groups: Dict[Tuple[int, str, int, str, str, Tuple[str, ...], Tuple[str, ...]], List[EnqueueEvent]] = defaultdict(list)
         for e in filtered_enq:
-            enq_groups[(e.kind, e.wire_est, e.main_cmd, e.sub_cmd, tuple(e.cs_frames), tuple(e.bt_frames))].append(e)
+            enq_groups[(e.session_id, e.kind, e.wire_est, e.main_cmd, e.sub_cmd, tuple(e.cs_frames), tuple(e.bt_frames))].append(e)
 
         def enq_sort_key(kv):
-            (kind, west, _m, _s, _cs, _bt), hits = kv
+            (sid, kind, west, _m, _s, _cs, _bt), hits = kv
             prio = 0 if west == 852 else (1 if west == 100 else 2)
-            return (prio, -len(hits), -west, kind)
+            return (-sid, prio, -len(hits), -west, kind)
 
         print("=" * 88)
-        print("ENQUEUE CALLER SUMMARY ([RPC-ENQ] / [TCP-ENQ] with C#/HybridCLR Stack & Plaintext)")
+        print("ENQUEUE CALLER SUMMARY ([RPC-ENQ] / [TCP-ENQ] / [UDP-ENQ] with C#/HybridCLR Stack & Plaintext)")
         print("=" * 88)
-        for gid, ((kind, west, mcmd, scmd, cs_frames, bt_frames), hits) in enumerate(sorted(enq_groups.items(), key=enq_sort_key), 1):
+        for gid, ((sid, kind, west, mcmd, scmd, cs_frames, bt_frames), hits) in enumerate(sorted(enq_groups.items(), key=enq_sort_key), 1):
             sample = hits[0]
-            print(f"\n[EnqChain #{gid}] {kind} [{sample.tag}] main={mcmd} sub={scmd} rawLen={sample.raw_len} wireEst={west} hits={len(hits)}")
+            st = sess_tag(sid)
+            if kind == "UDP-ENQ":
+                hdr_extra = f"msg={scmd} {mcmd} len={sample.raw_len} inst={sample.ui_seq}"
+            elif kind == "TCP-ENQ":
+                hdr_extra = f"flag={mcmd} inst={scmd} len={sample.raw_len}"
+            else:
+                hdr_extra = f"main={mcmd} sub={scmd} rawLen={sample.raw_len} wireEst={west}"
+            print(f"\n[EnqChain #{gid}] {st}{kind} [{sample.tag}] {hdr_extra} hits={len(hits)}")
             times_preview = ", ".join(f"#{h.seq}@{h.wall_time}" for h in hits[:8])
             if len(hits) > 8:
                 times_preview += f", ... (+{len(hits) - 8} more)"
@@ -690,30 +1064,53 @@ def main() -> int:
                     else:
                         print(f"    [BT {idx:02d}] {raw_s}")
 
-    if not filtered and not filtered_enq:
+    if filtered_resp:
+        resp_groups: Dict[Tuple[int, str, int, str, str], List[ResponseEvent]] = defaultdict(list)
+        for r in filtered_resp:
+            resp_groups[(r.session_id, r.kind, r.length, r.plain64[:16], r.ascii_preview[:40])].append(r)
+
+        print("\n" + "=" * 88)
+        print("RESPONSE SUMMARY ([RPC-RESP] / [UDP-RESP])")
+        print("=" * 88)
+        for gid, ((sid, kind, rlen, _p16, _apfx), hits) in enumerate(
+            sorted(resp_groups.items(), key=lambda kv: (-kv[0][0], kv[0][1], -len(kv[1]), -kv[0][2])),
+            1,
+        ):
+            sample = hits[0]
+            st = sess_tag(sid)
+            times_preview = ", ".join(f"#{h.seq}@{h.wall_time}" for h in hits[:8])
+            if len(hits) > 8:
+                times_preview += f", ... (+{len(hits) - 8} more)"
+            print(f"\n[RespGroup #{gid}] {st}{kind} len={rlen} ret={sample.ret} target={sample.target_id} {sample.meta} hits={len(hits)}")
+            print(f"  Occurrences: {times_preview}")
+            print(f"  Sample plain64: {sample.plain64}")
+            if sample.ascii_preview:
+                print(f"  Sample ascii:   \"{sample.ascii_preview}\"")
+
+    if not filtered and not filtered_enq and not filtered_resp and not udp_conns:
         print("No matching [NET-TRACE] records found in log.")
         return 0
 
     if filtered:
-        # Group identical call chains by (len, tuple(resolved target frames / raw frames))
-        groups: Dict[Tuple[int, Tuple[str, ...]], List[TraceEvent]] = defaultdict(list)
+        # Group identical call chains by (session_id, len, tuple(frames))
+        groups: Dict[Tuple[int, int, Tuple[str, ...]], List[TraceEvent]] = defaultdict(list)
         for t in filtered:
-            sig_key = tuple(t.frames)
-            groups[(t.length, sig_key)].append(t)
+            groups[(t.session_id, t.length, tuple(t.frames))].append(t)
 
-        # Sort priority lengths first (852, 100), then descending hit count
-        def group_sort_key(kv: Tuple[Tuple[int, Tuple[str, ...]], List[TraceEvent]]) -> Tuple[int, int, int]:
-            (plen, _), hits = kv
+        # Sort newest session first, then priority lengths (852, 100), then descending hit count
+        def group_sort_key(kv: Tuple[Tuple[int, int, Tuple[str, ...]], List[TraceEvent]]) -> Tuple[int, int, int, int]:
+            (sid, plen, _), hits = kv
             prio = 0 if plen == 852 else (1 if plen == 100 else 2)
-            return (prio, -len(hits), -plen)
+            return (-sid, prio, -len(hits), -plen)
 
         print("\n" + "=" * 88)
-        print("SOCKET SEND SUMMARY (Grouped by len + call chain)")
+        print("SOCKET SEND SUMMARY (Grouped by session + len + call chain)")
         print("=" * 88)
-        for gid, ((plen, frames), hits) in enumerate(sorted(groups.items(), key=group_sort_key), 1):
+        for gid, ((sid, plen, frames), hits) in enumerate(sorted(groups.items(), key=group_sort_key), 1):
             sample = hits[0]
+            st = sess_tag(sid)
             tag = f"LEN{plen}" if plen in (852, 100) else sample.tag
-            print(f"\n[Chain #{gid}] len={plen} [{tag}] hits={len(hits)} api={sample.api} peer={sample.peer}")
+            print(f"\n[Chain #{gid}] {st}len={plen} [{tag}] hits={len(hits)} api={sample.api} peer={sample.peer}")
             times_preview = ", ".join(f"#{h.seq}@{h.wall_time}" for h in hits[:8])
             if len(hits) > 8:
                 times_preview += f", ... (+{len(hits) - 8} more)"
@@ -734,7 +1131,14 @@ def main() -> int:
         print("\n" + "=" * 88)
         print("TIMELINE & NEARBY EVENT CORRELATION")
         print("=" * 88)
+        last_sid_printed = -1
         for t in filtered:
+            if t.session_id != last_sid_printed:
+                last_sid_printed = t.session_id
+                si = sess_by_id.get(t.session_id)
+                pid_s = f" pid={si.pid}" if si and si.pid else ""
+                span_s = f" L{si.start_line}..L{si.end_line}" if si else ""
+                print(f"\n--- SESSION #{t.session_id}{pid_s}{span_s} ---")
             t_sec = parse_wall_seconds(t.wall_time)
             print(
                 f"\n[#{t.seq}] L{t.line_no} {t.wall_time} (+{t.rel_s:.3f}s) [{t.tag}] "
@@ -750,7 +1154,7 @@ def main() -> int:
 
             if t_sec is not None:
                 for eq in enqueues:
-                    if eq.wire_est == t.length:
+                    if eq.session_id == t.session_id and eq.wire_est == t.length:
                         esec = parse_wall_seconds(eq.wall_time)
                         if esec is not None:
                             edt = esec - t_sec
@@ -764,6 +1168,8 @@ def main() -> int:
                 if corr_events:
                     nearby = []
                     for cev in corr_events:
+                        if cev.session_id != t.session_id:
+                            continue
                         if cev.sec_of_day is not None:
                             dt = cev.sec_of_day - t_sec
                             if dt > 43200.0:
@@ -776,6 +1182,44 @@ def main() -> int:
                             nearby.append((0.0, cev))
                     for dt, cev in nearby[:10]:
                         print(f"  {dt:+6.3f}s [{cev.kind}] {cev.text}")
+    sids_with_sock = {t.session_id for t in filtered}
+    enq_only_sids = {e.session_id for e in filtered_enq} | {r.session_id for r in filtered_resp} | {u.session_id for u in udp_conns}
+    rem_sids = enq_only_sids - sids_with_sock
+    if not args.unique_only and rem_sids:
+        print("\n" + "=" * 88)
+        print("ENQUEUE & RESPONSE TIMELINE (Sessions without socket sends)")
+        print("=" * 88)
+        timeline_items: List[Tuple[int, int, str]] = []
+        for uc in udp_conns:
+            if uc.session_id in rem_sids:
+                timeline_items.append((uc.session_id, uc.line_no, f"{uc.wall_time} [UDP-CONN] #{uc.seq} addr={uc.addr}:{uc.port} inst={uc.inst}"))
+        for e in filtered_enq:
+            if e.session_id not in rem_sids:
+                continue
+            cs_top = e.cs_frames[0] if e.cs_frames else "-"
+            if e.kind == "UDP-ENQ":
+                desc = f"{e.wall_time} [UDP-ENQ] #{e.seq} {e.main_cmd} msg={e.sub_cmd} len={e.raw_len} ret={e.ret} topCS={cs_top} ascii=\"{e.ascii_preview[:60]}\""
+            elif e.kind == "TCP-ENQ":
+                desc = f"{e.wall_time} [TCP-ENQ] #{e.seq} len={e.raw_len} flag={e.main_cmd} ret={e.ret} topCS={cs_top} ascii=\"{e.ascii_preview[:60]}\""
+            else:
+                desc = f"{e.wall_time} [RPC-ENQ] #{e.seq} [{e.tag}] main={e.main_cmd} sub={e.sub_cmd} seq={e.ui_seq} rawLen={e.raw_len} wireEst={e.wire_est} topCS={cs_top} ascii=\"{e.ascii_preview[:60]}\""
+            timeline_items.append((e.session_id, e.line_no, desc))
+        for r in filtered_resp:
+            if r.session_id in rem_sids:
+                timeline_items.append((r.session_id, r.line_no, f"{r.wall_time} [{r.kind}] #{r.seq} len={r.length} ret={r.ret} {r.meta} target={r.target_id} ascii=\"{r.ascii_preview[:60]}\""))
+        for cev in corr_events:
+            if cev.session_id in rem_sids and cev.kind in ("ERROR_MSG", "RPC_INIT", "IL2CPP_HOOK", "SOCK_REBIND", "RISK_TICKET", "RPC_TEL"):
+                timeline_items.append((cev.session_id, cev.line_no, f"{cev.wall_time or '?'} [{cev.kind}] {cev.text}"))
+
+        last_sid_printed = -1
+        for sid, lno, desc in sorted(timeline_items, key=lambda x: (x[0], x[1])):
+            if sid != last_sid_printed:
+                last_sid_printed = sid
+                si = sess_by_id.get(sid)
+                pid_s = f" pid={si.pid}" if si and si.pid else ""
+                span_s = f" L{si.start_line}..L{si.end_line}" if si else ""
+                print(f"\n--- SESSION #{sid}{pid_s}{span_s} ---")
+            print(f"  L{lno}: {desc}")
 
     return 0
 
