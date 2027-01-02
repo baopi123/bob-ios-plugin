@@ -2,6 +2,15 @@
 
 on:
   workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Build mode: release (diagnostics off) or debug (SDK_DIAG + FULL_LOG + NET_TRACE)'
+        required: false
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
   push:
     branches: [ main ]
     paths-ignore:
@@ -25,6 +34,26 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Resolve build configuration
+        id: cfg
+        run: |
+          MODE="${{ inputs.build_mode }}"
+          if [ -z "${MODE}" ]; then
+            MODE="release"
+          fi
+          if [ "${MODE}" = "debug" ]; then
+            DIAG_FLAGS="-DENABLE_SDK_DIAG=1 -DENABLE_FULL_LOG=1 -DENABLE_NET_TRACE=1"
+            TAG_SUFFIX="-dbg"
+          else
+            MODE="release"
+            DIAG_FLAGS="-DENABLE_SDK_DIAG=0 -DENABLE_FULL_LOG=0 -DENABLE_NET_TRACE=0"
+            TAG_SUFFIX=""
+          fi
+          echo "build_mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "diag_flags=${DIAG_FLAGS}" >> "$GITHUB_OUTPUT"
+          echo "tag_suffix=${TAG_SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "[BUILD-CFG] mode=${MODE} flags=${DIAG_FLAGS}"
+
       - name: Compile libbob_plugin.dylib (arm64)
         run: |
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -32,7 +61,7 @@ jobs:
           clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 -O2 \
             -c src/fishhook.c -o build/fishhook.o
           clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 \
-            -dynamiclib -fobjc-arc -O2 -std=c++17 -DENABLE_SDK_DIAG=1 \
+            -dynamiclib -fobjc-arc -O2 -std=c++17 ${{ steps.cfg.outputs.diag_flags }} \
             -install_name "@executable_path/Frameworks/libbob_plugin.dylib" \
             -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
             build/fishhook.o \
@@ -41,6 +70,12 @@ jobs:
             src/scene_controller.mm src/overlay_ui.mm src/lux_view_guard.mm src/lux_dual.mm src/lux_be_api.mm src/lux_aim.mm src/lux_macro.mm src/lux_touch.mm src/lux_hid.mm src/lux_feed.mm src/lux_feed_bind.mm src/lux_skin_off.mm src/lux_antidetect.mm src/lux_target.mm src/lux_rank.mm \
             -o build/libbob_plugin.dylib
           file build/libbob_plugin.dylib
+          DIAG_STR_CNT=$(strings build/libbob_plugin.dylib | grep -cE "\[(SDK-DIAG|NET-TRACE|POPUP-VC)\]" || true)
+          echo "[VERIFY] build_mode=${{ steps.cfg.outputs.build_mode }} diag_string_hits=${DIAG_STR_CNT}"
+          if [ "${{ steps.cfg.outputs.build_mode }}" = "release" ] && [ "${DIAG_STR_CNT}" -ne 0 ]; then
+            echo "[ERROR] Release binary still contains diagnostic log strings!"
+            exit 1
+          fi
 
       - name: Download base decrypted IPA from Release base-ipa
         env:
@@ -54,7 +89,7 @@ jobs:
         run: |
           SPOOF_VER=$(python3 -c "import json; print(json.load(open('cloud_manifest.example.json'))['spoof_version'])")
           BUILD_NUM="${{ github.run_number }}"
-          TAG="v${SPOOF_VER}-b${BUILD_NUM}"
+          TAG="v${SPOOF_VER}-b${BUILD_NUM}${{ steps.cfg.outputs.tag_suffix }}"
           IPA_NAME="balls_ultra_${TAG}.ipa"
           COMMIT_MSG=$(git log -1 --pretty=%s)
 
@@ -83,17 +118,20 @@ jobs:
           TAG="${{ steps.pack.outputs.tag }}"
           IPA_NAME="${{ steps.pack.outputs.ipa_name }}"
           MSG="${{ steps.pack.outputs.commit_msg }}"
+          MODE="${{ steps.cfg.outputs.build_mode }}"
+          NOTES="Automated ${MODE} build (${{ steps.cfg.outputs.diag_flags }}) from commit ${GITHUB_SHA::7}: ${MSG}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "build/${IPA_NAME}" "build/libbob_plugin.dylib" --clobber
           else
             gh release create "${TAG}" \
               "build/${IPA_NAME}" \
               "build/libbob_plugin.dylib" \
-              --title "Bob Ultra ${TAG}" \
-              --notes "Automated build from commit ${GITHUB_SHA::7}: ${MSG}"
+              --title "Bob Ultra ${TAG} (${MODE})" \
+              --notes "${NOTES}"
           fi
 
       - name: Update SideStore / AltStore / ESign apps.json
+        if: steps.cfg.outputs.build_mode == 'release'
         run: |
           TAG="${{ steps.pack.outputs.tag }}"
           IPA_NAME="${{ steps.pack.outputs.ipa_name }}"

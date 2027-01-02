@@ -107,9 +107,10 @@ static void ac_probe_log(const char* fmt, ...) {
 static inline void ac_probe_log(const char*, ...) {}
 #endif
 
-// 安全版开关：ENABLE_EXPORT_PATCH / ENABLE_IMP_HOOK 保持 0（避免写代码页与全局 runtime 重绑崩溃）
+// 安全版开关：ENABLE_EXPORT_PATCH 保持 0（避免写代码页崩溃）
 #define ENABLE_EXPORT_PATCH   0   // _IsJailBroken/_IsPirated inline patch (vm_protect+写 __TEXT)
-#define ENABLE_IMP_HOOK       0   // class_getMethodImplementation 全局 rebind
+#define ENABLE_IMP_HOOK       1   // class_getMethodImplementation 全局 rebind（先调 orig 并仅对插件 IMP 还原）
+#define ENABLE_METH_IMP_HOOK  1   // method_getImplementation 全局 rebind（隐藏 UIKit/SDK SWIZZLE IMP）
 #define ENABLE_IFADDRS_HOOK   1   // getifaddrs utun -> lo0 原地改名
 
 // ---- 二分定位用分组开关（bisect）----
@@ -377,6 +378,15 @@ static void hooked_openURLOptions(id self, SEL _cmd, NSURL* url, NSDictionary* o
 namespace compat_guard {
 static bool caller_is_self_plugin(const void* retAddr);
 #if ENABLE_SDK_DIAG
+static std::atomic<uint64_t> g_diag_sysctl_total{0};
+static std::atomic<uint64_t> g_diag_sysctl_ptraced{0};
+static std::atomic<uint64_t> g_diag_sysctlbyname_total{0};
+static std::atomic<uint64_t> g_diag_sysctlbyname_ptraced{0};
+static std::atomic<uint64_t> g_diag_readdir_total{0};
+static std::atomic<uint64_t> g_diag_readdir_hidden{0};
+static std::atomic<uint64_t> g_diag_sm_exec_hits{0};
+static std::atomic<uint64_t> g_diag_nc_post_total{0};
+static std::atomic<uint64_t> g_diag_nc_post_logged{0};
 static void sdk_diag_logf(const char* tag, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 static inline bool sdk_diag_should_sample(std::atomic<uint32_t>& ctr, uint32_t* outHit = nullptr) {
     uint32_t n = ctr.fetch_add(1, std::memory_order_relaxed) + 1u;
@@ -599,6 +609,7 @@ namespace compat_guard {
 
 static void rebuild_sanitized_info_plist_cache(void);
 static void rebuild_sanitized_code_resources_cache(void);
+static void ensure_openurl_swizzled(void);
 
 void set_block_update(bool enabled) {
     BOOL next = enabled ? YES : NO;
@@ -609,6 +620,9 @@ void set_block_update(bool enabled) {
         changed = true;
     }
     os_unfair_lock_unlock(&g_info_cache_lock);
+    if (enabled) {
+        ensure_openurl_swizzled();
+    }
     if (changed) {
         rebuild_sanitized_info_plist_cache();
     }
@@ -650,6 +664,8 @@ static uintptr_t g_real_main_img_end = 0;
 static const struct mach_header* g_orig_balls_mh = nullptr;
 static intptr_t g_orig_balls_slide = 0;
 static size_t g_orig_balls_map_len = 0;
+static uint8_t g_orig_balls_uuid[16] = {};
+static bool g_has_orig_balls_uuid = false;
 static std::atomic<uintptr_t> g_uf_img_base{0};
 
 static uintptr_t cached_uf_base(void) {
@@ -676,6 +692,13 @@ static inline bool is_uf_dir_walk_caller(const void* retAddr) {
     if (!base || !retAddr) return false;
     uintptr_t ra = reinterpret_cast<uintptr_t>(retAddr);
     return (ra >= base + 0x26a4e8u && ra < base + 0x26a6acu);
+}
+
+static inline bool is_uf_vm_probe_caller(const void* retAddr) {
+    uintptr_t base = g_uf_img_base.load(std::memory_order_acquire);
+    if (!base || !retAddr) return false;
+    uintptr_t ra = reinterpret_cast<uintptr_t>(retAddr);
+    return (ra >= base + 0x1a66e78u && ra < base + 0x1a66f08u);
 }
 
 struct SelfVmSeg {
@@ -752,6 +775,16 @@ static bool range_overlaps_self_vm(uint64_t addr, uint64_t size, uint64_t* outNe
         *outNextAddr = (regEnd > maxEnd) ? regEnd : maxEnd;
     }
     return hit;
+}
+
+static inline bool addr_in_self_vm(uint64_t addr) {
+    if (g_self_vm_seg_count <= 0) return false;
+    for (int i = 0; i < g_self_vm_seg_count; i++) {
+        if (addr >= g_self_vm_segs[i].start && addr < g_self_vm_segs[i].end) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool caller_is_self_plugin(const void* retAddr) {
@@ -837,25 +870,48 @@ void record_swz_hook(const char* clsName, SEL sel, IMP origImp, IMP newImp) {
     ac_swz_record(clsName, sel, origImp, newImp);
 }
 
-static const void* lookup_orig_imp_for_hook(const void* addr) {
+static const void* lookup_orig_swz_for_hook(const void* addr,
+                                            const char** outCls = nullptr,
+                                            const char** outSel = nullptr) {
+    if (!addr) return nullptr;
+    if (g_self_vm_seg_count > 0 && !caller_is_self_plugin(addr)) {
+        return nullptr;
+    }
+    const void* res = nullptr;
+    const char* clsN = nullptr;
+    const char* selN = nullptr;
+    os_unfair_lock_lock(&g_swz_rec_lock);
+    for (int i = 0; i < g_swz_rec_n; i++) {
+        if (reinterpret_cast<const void*>(g_swz_recs[i].newImp) == addr && g_swz_recs[i].imp) {
+            res = reinterpret_cast<const void*>(g_swz_recs[i].imp);
+            clsN = g_swz_recs[i].clsname;
+            selN = g_swz_recs[i].sel ? sel_getName(g_swz_recs[i].sel) : nullptr;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_swz_rec_lock);
+    if (outCls) *outCls = clsN;
+    if (outSel) *outSel = selN;
+    return res;
+}
+
+static const void* lookup_orig_imp_for_hook(const void* addr,
+                                            const char** outCls = nullptr,
+                                            const char** outSel = nullptr) {
+    if (outCls) *outCls = nullptr;
+    if (outSel) *outSel = nullptr;
     if (!addr) return nullptr;
     // 所有 C hook 与 ObjC swizzle 目标实现均位于本插件镜像内；非本插件地址直接 O(1) 无锁返回
     if (g_self_vm_seg_count > 0 && !caller_is_self_plugin(addr)) {
         return nullptr;
     }
-    if (const void* cOrig = lookup_orig_c_for_hook(addr)) {
+    const char* cName = nullptr;
+    if (const void* cOrig = lookup_orig_c_for_hook(addr, &cName)) {
+        if (outCls) *outCls = "C";
+        if (outSel) *outSel = cName;
         return cOrig;
     }
-    const void* res = nullptr;
-    os_unfair_lock_lock(&g_swz_rec_lock);
-    for (int i = 0; i < g_swz_rec_n; i++) {
-        if (reinterpret_cast<const void*>(g_swz_recs[i].newImp) == addr && g_swz_recs[i].imp) {
-            res = reinterpret_cast<const void*>(g_swz_recs[i].imp);
-            break;
-        }
-    }
-    os_unfair_lock_unlock(&g_swz_rec_lock);
-    return res;
+    return lookup_orig_swz_for_hook(addr, outCls, outSel);
 }
 
 static bool is_plugin_mh(const struct mach_header* mh) {
@@ -1095,6 +1151,8 @@ static os_unfair_lock g_shadow_dyld_lock = OS_UNFAIR_LOCK_INIT;
 static struct dyld_all_image_infos g_shadow_all_infos = {};
 static struct dyld_image_info* g_shadow_info_arr = nullptr;
 static uint32_t g_shadow_info_cap = 0;
+static struct dyld_uuid_info* g_shadow_uuid_arr = nullptr;
+static uintptr_t g_shadow_uuid_cap = 0;
 
 static kern_return_t hooked_task_info(task_name_t target_task, task_flavor_t flavor,
                                       task_info_t task_info_out, mach_msg_type_number_t* task_info_outCnt) {
@@ -1112,8 +1170,14 @@ static kern_return_t hooked_task_info(task_name_t target_task, task_flavor_t fla
         return kr;
     }
 
-    os_unfair_lock_lock(&g_shadow_dyld_lock);
     uint32_t total = origInfos->infoArrayCount;
+    uint32_t outCount = 0;
+    uintptr_t uuidTotal = 0;
+    uintptr_t outUuidCount = 0;
+    bool didRewrite = false;
+    bool uuidMainRemapped = false;
+
+    os_unfair_lock_lock(&g_shadow_dyld_lock);
     if (total > g_shadow_info_cap) {
         uint32_t newCap = total + 128;
         if (newCap < 512) newCap = 512;
@@ -1131,11 +1195,17 @@ static kern_return_t hooked_task_info(task_name_t target_task, task_flavor_t fla
         }
         memset(&g_shadow_all_infos, 0, sizeof(g_shadow_all_infos));
         memcpy(&g_shadow_all_infos, origInfos, copySz);
-        uint32_t outCount = 0;
+
+        const struct mach_header* hiddenMhs[64] = {};
+        int hiddenMhCount = 0;
         for (uint32_t i = 0; i < total; i++) {
             struct dyld_image_info entry = origInfos->infoArray[i];
             if ((g_self_mh && entry.imageLoadAddress == g_self_mh) ||
+                caller_is_self_plugin(entry.imageLoadAddress) ||
                 (entry.imageFilePath && is_hidden_bundle_item(entry.imageFilePath))) {
+                if (entry.imageLoadAddress && hiddenMhCount < 64) {
+                    hiddenMhs[hiddenMhCount++] = entry.imageLoadAddress;
+                }
                 continue;
             }
 #if ENABLE_MAIN_HEADER_COMPAT
@@ -1147,17 +1217,88 @@ static kern_return_t hooked_task_info(task_name_t target_task, task_flavor_t fla
         }
         g_shadow_all_infos.infoArrayCount = outCount;
         g_shadow_all_infos.infoArray = g_shadow_info_arr;
+
+        // 同步过滤 dyld_all_image_infos +0x58 uuidArrayCount 与 +0x60 uuidArray（防止经由 uuidArray 泄露插件基址或重签主程序头）
+        constexpr size_t kUuidFieldsEnd = offsetof(struct dyld_all_image_infos, uuidArray) +
+                                          sizeof(origInfos->uuidArray);
+        if (copySz >= kUuidFieldsEnd && origInfos->uuidArray &&
+            origInfos->uuidArrayCount > 0 && origInfos->uuidArrayCount < 16384u) {
+            uuidTotal = origInfos->uuidArrayCount;
+            if (uuidTotal > g_shadow_uuid_cap) {
+                uintptr_t newUCap = uuidTotal + 128u;
+                if (newUCap < 512u) newUCap = 512u;
+                auto* newUArr = static_cast<struct dyld_uuid_info*>(
+                    calloc(static_cast<size_t>(newUCap), sizeof(struct dyld_uuid_info)));
+                if (newUArr) {
+                    g_shadow_uuid_arr = newUArr;
+                    g_shadow_uuid_cap = newUCap;
+                }
+            }
+            if (g_shadow_uuid_arr && g_shadow_uuid_cap >= uuidTotal) {
+                for (uintptr_t i = 0; i < uuidTotal; i++) {
+                    struct dyld_uuid_info uEntry = origInfos->uuidArray[i];
+                    bool isHidden = (g_self_mh && uEntry.imageLoadAddress == g_self_mh) ||
+                                    caller_is_self_plugin(uEntry.imageLoadAddress);
+                    if (!isHidden && uEntry.imageLoadAddress) {
+                        for (int h = 0; h < hiddenMhCount; h++) {
+                            if (hiddenMhs[h] == uEntry.imageLoadAddress) {
+                                isHidden = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (isHidden) {
+                        continue;
+                    }
+#if ENABLE_MAIN_HEADER_COMPAT
+                    if (g_orig_balls_mh && g_real_main_mh && uEntry.imageLoadAddress == g_real_main_mh) {
+                        uEntry.imageLoadAddress = g_orig_balls_mh;
+                        if (g_has_orig_balls_uuid) {
+                            memcpy(uEntry.imageUUID, g_orig_balls_uuid, sizeof(uEntry.imageUUID));
+                        }
+                        uuidMainRemapped = true;
+                    }
+#endif
+                    g_shadow_uuid_arr[outUuidCount++] = uEntry;
+                }
+                g_shadow_all_infos.uuidArrayCount = outUuidCount;
+                g_shadow_all_infos.uuidArray = g_shadow_uuid_arr;
+            }
+        }
+
         dyldInfo->all_image_info_addr = static_cast<mach_vm_address_t>(
             reinterpret_cast<uintptr_t>(&g_shadow_all_infos));
         dyldInfo->all_image_info_size = static_cast<mach_vm_size_t>(copySz);
-        ac_probe_log("task_info dyld %u->%u", total, outCount);
+        didRewrite = true;
     }
     os_unfair_lock_unlock(&g_shadow_dyld_lock);
+
+    if (didRewrite) {
+        ac_probe_log("task_info dyld info=%u->%u uuid=%lu->%lu",
+                     total, outCount, (unsigned long)uuidTotal, (unsigned long)outUuidCount);
+#if ENABLE_SDK_DIAG
+        int se = errno;
+        static std::atomic<uint32_t> s_task_dyld_hits{0};
+        uint32_t h = 0;
+        if (compat_guard::sdk_diag_should_sample(s_task_dyld_hits, &h)) {
+            compat_guard::sdk_diag_logf("hook_task_info",
+                                         "hit=%u info=%u->%u uuid=%lu->%lu uuid_main_remap=%d",
+                                         h, total, outCount,
+                                         (unsigned long)uuidTotal, (unsigned long)outUuidCount,
+                                         uuidMainRemapped ? 1 : 0);
+        }
+        errno = se;
+#else
+        (void)uuidMainRemapped;
+#endif
+    }
     return kr;
 }
 
 static int hooked_dladdr(const void* addr, Dl_info* info) {
-    const void* lookupAddr = lookup_orig_imp_for_hook(addr);
+    const char* remapCls = nullptr;
+    const char* remapSel = nullptr;
+    const void* lookupAddr = lookup_orig_imp_for_hook(addr, &remapCls, &remapSel);
     bool remappedImp = (lookupAddr != nullptr);
     if (!lookupAddr) lookupAddr = addr;
 #if ENABLE_MAIN_HEADER_COMPAT
@@ -1228,8 +1369,11 @@ static int hooked_dladdr(const void* addr, Dl_info* info) {
         uint32_t h = 0;
         if (compat_guard::sdk_diag_should_sample(s_dl_remap, &h)) {
             int se = errno;
-            compat_guard::sdk_diag_logf("hook_dladdr", "case=remap hit=%u ret=%d fname=%s",
-                                         h, r, (r && info && info->dli_fname) ? compat_guard::sdk_diag_basename(info->dli_fname) : "-");
+            compat_guard::sdk_diag_logf("hook_dladdr", "case=remap hit=%u ret=%d cls=%s sel=%s fname=%s",
+                                         h, r,
+                                         remapCls ? remapCls : "-",
+                                         remapSel ? remapSel : "-",
+                                         (r && info && info->dli_fname) ? compat_guard::sdk_diag_basename(info->dli_fname) : "-");
             errno = se;
         }
     } else {
@@ -1331,16 +1475,50 @@ static kern_return_t hooked_vm_region_64(vm_map_t target_task, vm_address_t* add
                                          vm_region_flavor_t flavor, vm_region_info_t info,
                                          mach_msg_type_number_t* infoCnt, mach_port_t* object_name) {
     if (!orig_vm_region_64) return KERN_FAILURE;
+    static thread_local uint64_t t_last_vm64_next = 0;
     mach_msg_type_number_t origCnt = infoCnt ? *infoCnt : 0;
-#if ENABLE_SDK_DIAG
     uint64_t inAddr = address ? static_cast<uint64_t>(*address) : 0;
     const void* retAddr = __builtin_return_address(0);
+    if (target_task == mach_task_self() && address && size && g_self_vm_seg_count > 0 &&
+        addr_in_self_vm(inAddr)) {
+        bool isSeqCont = (t_last_vm64_next != 0 && inAddr == t_last_vm64_next &&
+                          !is_uf_vm_probe_caller(retAddr));
+        if (!isSeqCont && (is_uf_vm_probe_caller(retAddr) || flavor == VM_REGION_BASIC_INFO_64)) {
+            *size = 0;
+            if (info && infoCnt && *infoCnt > 0) {
+                mach_msg_type_number_t zc = (*infoCnt < 64u) ? *infoCnt : 64u;
+                memset(info, 0, static_cast<size_t>(zc) * sizeof(int));
+            }
+            if (object_name) *object_name = MACH_PORT_NULL;
+            t_last_vm64_next = 0;
+#if ENABLE_SDK_DIAG
+            static std::atomic<uint32_t> s_vm64_deny{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_vm64_deny, &h)) {
+                int se = errno;
+                uintptr_t ufBase = cached_uf_base();
+                uintptr_t ra = reinterpret_cast<uintptr_t>(retAddr);
+                bool inUf = (ufBase != 0 && ra >= ufBase && (ra - ufBase) < 0x10000000ULL);
+                uint64_t callerOff = inUf ? static_cast<uint64_t>(ra - ufBase) : static_cast<uint64_t>(ra);
+                compat_guard::sdk_diag_logf("hook_vm64", "case=probe_deny hit=%u flavor=%d in=0x%llx caller=0x%llx uf=%d",
+                                             h, (int)flavor, (unsigned long long)inAddr,
+                                             (unsigned long long)callerOff, inUf ? 1 : 0);
+                errno = se;
+            }
 #endif
+            return KERN_INVALID_ADDRESS;
+        }
+    }
     int skipped = 0;
     for (int hop = 0; hop < 16; hop++) {
         if (infoCnt) *infoCnt = origCnt;
         kern_return_t kr = orig_vm_region_64(target_task, address, size, flavor, info, infoCnt, object_name);
         if (kr != KERN_SUCCESS || target_task != mach_task_self() || !address || !size || g_self_vm_seg_count <= 0) {
+            if (kr == KERN_SUCCESS && target_task == mach_task_self() && address && size) {
+                t_last_vm64_next = static_cast<uint64_t>(*address) + static_cast<uint64_t>(*size);
+            } else {
+                t_last_vm64_next = 0;
+            }
 #if ENABLE_SDK_DIAG
             static std::atomic<uint32_t> s_vm64_hits{0};
             static std::atomic<uint32_t> s_vm64_skip_hits{0};
@@ -1403,6 +1581,7 @@ static kern_return_t hooked_vm_region_64(vm_map_t target_task, vm_address_t* add
                 errno = se;
             }
 #endif
+            t_last_vm64_next = static_cast<uint64_t>(*address) + static_cast<uint64_t>(*size);
             return kr;
         }
         skipped++;
@@ -1414,7 +1593,10 @@ static kern_return_t hooked_vm_region_64(vm_map_t target_task, vm_address_t* add
         uint64_t curSize = static_cast<uint64_t>(*size);
         if (nextAddr <= curAddr) {
             uint64_t fallback = curAddr + curSize;
-            if (fallback <= curAddr) return KERN_INVALID_ADDRESS;
+            if (fallback <= curAddr) {
+                t_last_vm64_next = 0;
+                return KERN_INVALID_ADDRESS;
+            }
             nextAddr = fallback;
         }
         *address = static_cast<vm_address_t>(nextAddr);
@@ -1432,12 +1614,22 @@ static kern_return_t hooked_vm_region_64(vm_map_t target_task, vm_address_t* add
             uint64_t curSize = static_cast<uint64_t>(*size);
             if (nextAddr <= curAddr) {
                 uint64_t fallback = curAddr + curSize;
-                if (fallback <= curAddr) return KERN_INVALID_ADDRESS;
+                if (fallback <= curAddr) {
+                    t_last_vm64_next = 0;
+                    return KERN_INVALID_ADDRESS;
+                }
                 nextAddr = fallback;
             }
             *address = static_cast<vm_address_t>(nextAddr);
             *size = 0;
+            t_last_vm64_next = 0;
+            return KERN_INVALID_ADDRESS;
         }
+    }
+    if (kr == KERN_SUCCESS && target_task == mach_task_self() && address && size) {
+        t_last_vm64_next = static_cast<uint64_t>(*address) + static_cast<uint64_t>(*size);
+    } else {
+        t_last_vm64_next = 0;
     }
     return kr;
 }
@@ -2106,10 +2298,16 @@ static int hooked_csops_audittoken(pid_t pid, unsigned int ops, void* useraddr, 
 
 static int (*orig_sysctl)(int*, u_int, void*, size_t*, void*, size_t) = nullptr;
 static int hooked_sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
+#if ENABLE_SDK_DIAG
+    compat_guard::g_diag_sysctl_total.fetch_add(1, std::memory_order_relaxed);
+#endif
     int ret = orig_sysctl ? orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen) : -1;
     // 对齐 Apple ARM64 kinfo_proc.kp_proc.p_flag（oldp + 0x20）清 P_TRACED (0x800)
-    if (ret == 0 && namelen >= 3 && name[0] == CTL_KERN && name[1] == KERN_PROC &&
+    if (ret == 0 && name && namelen >= 3 && name[0] == CTL_KERN && name[1] == KERN_PROC &&
         oldp && oldlenp && *oldlenp >= 0x24) {
+#if ENABLE_SDK_DIAG
+        compat_guard::g_diag_sysctl_ptraced.fetch_add(1, std::memory_order_relaxed);
+#endif
         uint32_t* p_flag = (uint32_t*)((uint8_t*)oldp + 0x20);
         *p_flag &= ~0x800u;
     }
@@ -2932,9 +3130,15 @@ static DIR* hooked_opendir(const char* p) {
 // ---- v3.8 Pro 补：剩余 libc/系统口 ----
 static int (*orig_sysctlbyname)(const char*, void*, size_t*, void*, size_t) = nullptr;
 static int hooked_sysctlbyname(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
+#if ENABLE_SDK_DIAG
+    compat_guard::g_diag_sysctlbyname_total.fetch_add(1, std::memory_order_relaxed);
+#endif
     ac_probe_log("sysctlbyname(%s)", name ? name : "?");
     int r = orig_sysctlbyname ? orig_sysctlbyname(name, oldp, oldlenp, newp, newlen) : -1;
     if (r == 0 && oldp && name && strstr(name, "kern.proc") && oldlenp && *oldlenp >= 0x28) {
+#if ENABLE_SDK_DIAG
+        compat_guard::g_diag_sysctlbyname_ptraced.fetch_add(1, std::memory_order_relaxed);
+#endif
         uint32_t* pflag = (uint32_t*)((uint8_t*)oldp + 0x20);
         *pflag &= ~0x800u;
     }
@@ -2969,8 +3173,14 @@ static struct dirent* (*orig_readdir)(DIR*) = nullptr;
 static struct dirent* hooked_readdir(DIR* dirp) {
     struct dirent* e = nullptr;
     while ((e = orig_readdir ? orig_readdir(dirp) : nullptr)) {
+#if ENABLE_SDK_DIAG
+        compat_guard::g_diag_readdir_total.fetch_add(1, std::memory_order_relaxed);
+#endif
         const char* n = e->d_name;
         if (n && is_hidden_bundle_item(n)) {
+#if ENABLE_SDK_DIAG
+            compat_guard::g_diag_readdir_hidden.fetch_add(1, std::memory_order_relaxed);
+#endif
             continue;
         }
         return e;
@@ -3016,23 +3226,65 @@ static CFDictionaryRef hooked_copyProxySettings(void) {
 }
 
 static IMP (*orig_class_getMethodImplementation)(Class, SEL) = nullptr;
+static IMP (*orig_method_getImplementation)(Method) = nullptr;
+
+static inline IMP raw_method_get_imp(Method m) {
+    if (!m) return nullptr;
+    return orig_method_getImplementation ? orig_method_getImplementation(m) : method_getImplementation(m);
+}
+
 static IMP hooked_class_getMethodImplementation(Class cls, SEL sel) {
-    if (cls && sel) {
-        const char* cn = class_getName(cls);
-        if (cn) {
-            IMP orig = nullptr;
-            os_unfair_lock_lock(&g_swz_rec_lock);
-            for (int i = 0; i < g_swz_rec_n; i++) {
-                if (g_swz_recs[i].sel == sel && strcmp(cn, g_swz_recs[i].clsname) == 0) {
-                    orig = g_swz_recs[i].imp;
-                    break;
-                }
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    IMP cur = orig_class_getMethodImplementation ? orig_class_getMethodImplementation(cls, sel) : nullptr;
+    if (!guard.first || !cur || g_self_vm_seg_count <= 0) return cur;
+    const void* retAddr = __builtin_return_address(0);
+    if (caller_is_self_plugin(retAddr)) return cur;
+    if (caller_is_self_plugin(reinterpret_cast<const void*>(cur))) {
+        const char* clsN = nullptr;
+        const char* selN = nullptr;
+        if (const void* orig = lookup_orig_swz_for_hook(reinterpret_cast<const void*>(cur), &clsN, &selN)) {
+#if ENABLE_SDK_DIAG
+            static std::atomic<uint32_t> s_cls_imp_hits{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_cls_imp_hits, &h)) {
+                int se = errno;
+                compat_guard::sdk_diag_logf("hook_imp", "api=cls hit=%u cls=%s sel=%s",
+                                             h, clsN ? clsN : "?", selN ? selN : "?");
+                errno = se;
             }
-            os_unfair_lock_unlock(&g_swz_rec_lock);
-            if (orig) return orig;
+#endif
+            return reinterpret_cast<IMP>(const_cast<void*>(orig));
         }
     }
-    return orig_class_getMethodImplementation ? orig_class_getMethodImplementation(cls, sel) : nullptr;
+    return cur;
+}
+
+static IMP hooked_method_getImplementation(Method m) {
+    static thread_local int t_depth = 0;
+    ReentryGuard guard(t_depth);
+    IMP cur = orig_method_getImplementation ? orig_method_getImplementation(m) : nullptr;
+    if (!guard.first || !cur || g_self_vm_seg_count <= 0) return cur;
+    const void* retAddr = __builtin_return_address(0);
+    if (caller_is_self_plugin(retAddr)) return cur;
+    if (caller_is_self_plugin(reinterpret_cast<const void*>(cur))) {
+        const char* clsN = nullptr;
+        const char* selN = nullptr;
+        if (const void* orig = lookup_orig_swz_for_hook(reinterpret_cast<const void*>(cur), &clsN, &selN)) {
+#if ENABLE_SDK_DIAG
+            static std::atomic<uint32_t> s_meth_imp_hits{0};
+            uint32_t h = 0;
+            if (compat_guard::sdk_diag_should_sample(s_meth_imp_hits, &h)) {
+                int se = errno;
+                compat_guard::sdk_diag_logf("hook_imp", "api=meth hit=%u cls=%s sel=%s",
+                                             h, clsN ? clsN : "?", selN ? selN : "?");
+                errno = se;
+            }
+#endif
+            return reinterpret_cast<IMP>(const_cast<void*>(orig));
+        }
+    }
+    return cur;
 }
 
 // 通过 open / openat -> read / pread / lseek / fstat / fcntl(F_GETPATH) / mmap 读取
@@ -4132,6 +4384,10 @@ static void init_orig_balls_compat_image(void) {
                         uint64_t segEnd = seg->vmaddr + seg->vmsize;
                         if (segEnd > max_vm_end) max_vm_end = segEnd;
                     }
+                } else if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+                    auto* ucmd = reinterpret_cast<const struct uuid_command*>(kOrigBallsBin + cur);
+                    memcpy(g_orig_balls_uuid, ucmd->uuid, sizeof(g_orig_balls_uuid));
+                    g_has_orig_balls_uuid = true;
                 }
                 cur += lc->cmdsize;
             }
@@ -4273,6 +4529,9 @@ void install_l1_env_guards() {
 #if ENABLE_IMP_HOOK
         orig_class_getMethodImplementation = (IMP (*)(Class, SEL))dlsym(RTLD_DEFAULT, "class_getMethodImplementation");
 #endif
+#if ENABLE_METH_IMP_HOOK
+        orig_method_getImplementation = (IMP (*)(Method))dlsym(RTLD_DEFAULT, "method_getImplementation");
+#endif
 
         init_bundle_compat_assets();
 #if ENABLE_SIG_ENT_COMPAT
@@ -4375,7 +4634,14 @@ void install_l1_env_guards() {
         pushRebind("getifaddrs", (void*)hooked_getifaddrs, (void**)&orig_getifaddrs);
 #endif
 #if ENABLE_IMP_HOOK
-        pushRebind("class_getMethodImplementation", (void*)hooked_class_getMethodImplementation, (void**)&orig_class_getMethodImplementation);
+        if (orig_class_getMethodImplementation) {
+            pushRebind("class_getMethodImplementation", (void*)hooked_class_getMethodImplementation, (void**)&orig_class_getMethodImplementation);
+        }
+#endif
+#if ENABLE_METH_IMP_HOOK
+        if (orig_method_getImplementation) {
+            pushRebind("method_getImplementation", (void*)hooked_method_getImplementation, (void**)&orig_method_getImplementation);
+        }
 #endif
         for (size_t i = 0; i < nRebinds; i++) {
             void* origFn = rebinds[i].replaced ? *rebinds[i].replaced : nullptr;
@@ -4478,6 +4744,9 @@ static void patch_ret_zero_export(const char* name) {
 // 数美 SmAppCollector getExecuteFilePath → 返回真实 .app 内主程序路径（底层 open/fopen/stat/fcntl 已透明映射原版 balls）
 static IMP g_orig_sm_exec_path = nullptr;
 static NSString* hooked_sm_exec_path(id self, SEL _cmd) {
+#if ENABLE_SDK_DIAG
+    compat_guard::g_diag_sm_exec_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
     ac_probe_log("sm getExecuteFilePath");
     if (g_main_exec_path[0]) return [NSString stringWithUTF8String:g_main_exec_path];
     return g_orig_sm_exec_path ? ((id (*)(id, SEL))g_orig_sm_exec_path)(self, _cmd) : nil;
@@ -4549,7 +4818,7 @@ static void verify_ntes_methods_clean(void) {
             Method m = class_getInstanceMethod(c, sel_registerName(sname));
             if (!m) continue;
             checked++;
-            if (imp_in_plugin_image(method_getImplementation(m))) dirty++;
+            if (imp_in_plugin_image(raw_method_get_imp(m))) dirty++;
         }
     }
     static const char* kResSels[] = { "code", "codeStr", "token" };
@@ -4558,7 +4827,7 @@ static void verify_ntes_methods_clean(void) {
             Method m = class_getInstanceMethod(rc, sel_registerName(sname));
             if (!m) continue;
             checked++;
-            if (imp_in_plugin_image(method_getImplementation(m))) dirty++;
+            if (imp_in_plugin_image(raw_method_get_imp(m))) dirty++;
         }
     }
     bob_log::logf("[compat] NTES native IMP audit: checked=%d plugin_imp=%d (ENABLE_NTES_SWIZZLE=0)", checked, dirty);
@@ -4604,7 +4873,7 @@ static void swizzle_cls_method(const char* clsName, const char* selName, IMP new
     SEL s = sel_registerName(selName);
     Method m = class_getClassMethod(c, s);
     if (!m) return;
-    IMP prev = method_getImplementation(m);
+    IMP prev = raw_method_get_imp(m);
     if (prev == newImp) return;
     if (outOrig) *outOrig = prev;
     IMP old = method_setImplementation(m, newImp);
@@ -4618,7 +4887,7 @@ static void swizzle_inst_method(const char* clsName, const char* selName, IMP ne
     SEL s = sel_registerName(selName);
     Method m = class_getInstanceMethod(c, s);
     if (!m) return;
-    IMP prev = method_getImplementation(m);
+    IMP prev = raw_method_get_imp(m);
     if (prev == newImp) return;
     if (outOrig) *outOrig = prev;
     IMP old = method_setImplementation(m, newImp);
@@ -4632,7 +4901,7 @@ static void swizzle_own_inst_method(const char* clsName, const char* selName, IM
     SEL s = sel_registerName(selName);
     Method m = class_getInstanceMethod(c, s);
     if (!m) return;
-    IMP prev = method_getImplementation(m);
+    IMP prev = raw_method_get_imp(m);
     if (prev == newImp) return;
     const char* types = method_getTypeEncoding(m);
     if (class_addMethod(c, s, newImp, types)) {
@@ -4653,7 +4922,7 @@ static void swizzle_both(const char* clsName, const char* selName, IMP newImp) {
     SEL s = sel_registerName(selName);
     Method mc = class_getClassMethod(c, s);
     if (mc) {
-        IMP prev = method_getImplementation(mc);
+        IMP prev = raw_method_get_imp(mc);
         if (prev != newImp) {
             IMP old = method_setImplementation(mc, newImp);
             ac_swz_record(clsName, s, old ? old : prev, newImp);
@@ -4661,7 +4930,7 @@ static void swizzle_both(const char* clsName, const char* selName, IMP newImp) {
     }
     Method mi = class_getInstanceMethod(c, s);
     if (mi) {
-        IMP prev = method_getImplementation(mi);
+        IMP prev = raw_method_get_imp(mi);
         if (prev != newImp) {
             IMP old = method_setImplementation(mi, newImp);
             ac_swz_record(clsName, s, old ? old : prev, newImp);
@@ -5439,6 +5708,7 @@ static bool sdk_diag_is_interesting_notif(const char* name) {
 
 static void hooked_diag_nc_post(id self, SEL _cmd, NSNotificationName name, id obj, NSDictionary* userInfo) {
     int savedErrnoIn = errno;
+    g_diag_nc_post_total.fetch_add(1, std::memory_order_relaxed);
     bool shouldLog = false;
     char nameBuf[128] = {0};
     char objBuf[kSdkDiagFieldMax + 1] = {0};
@@ -5456,6 +5726,7 @@ static void hooked_diag_nc_post(id self, SEL _cmd, NSNotificationName name, id o
         }
     }
     if (shouldLog) {
+        g_diag_nc_post_logged.fetch_add(1, std::memory_order_relaxed);
         sdk_diag_logf("notif", "name=%s obj=%s userInfo=%s", nameBuf, objBuf, infoBuf);
     }
 
@@ -6260,6 +6531,25 @@ bool is_sdk_guards_installed() {
     return g_sdk_guards_done.load(std::memory_order_acquire);
 }
 
+void dump_diag_summary() {
+#if ENABLE_SDK_DIAG
+    char tbuf[96] = {0};
+    sdk_diag_thread_desc(tbuf, sizeof(tbuf));
+    bob_log::logf("[SDK-DIAG] +%llums [%s] hook_summary: sysctl=(tot=%llu ptraced=%llu) sysctlbyname=(tot=%llu ptraced=%llu) readdir=(tot=%llu hidden=%llu) smExecPath=%llu ncPost=(tot=%llu logged=%llu)",
+                  (unsigned long long)sdk_diag_elapsed_ms(),
+                  tbuf,
+                  static_cast<unsigned long long>(g_diag_sysctl_total.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_diag_sysctl_ptraced.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_diag_sysctlbyname_total.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_diag_sysctlbyname_ptraced.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_diag_readdir_total.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_diag_readdir_hidden.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_diag_sm_exec_hits.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_diag_nc_post_total.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_diag_nc_post_logged.load(std::memory_order_relaxed)));
+#endif
+}
+
 void install_sdk_guards() {
     install_l1_env_guards();
 #if ENABLE_NET_TRACE
@@ -6404,6 +6694,14 @@ void start_early_sdk_guard_poll() {
     });
 }
 
+static void ensure_openurl_swizzled(void) {
+    static dispatch_once_t openUrlOnce;
+    dispatch_once(&openUrlOnce, ^{
+        swizzle_inst_method("UIApplication", "openURL:options:completionHandler:",
+                            (IMP)hooked_openURLOptions, &g_orig_openURLOptions);
+    });
+}
+
 void install_guards(const char* orig_bundle_id) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -6427,7 +6725,9 @@ void install_guards(const char* orig_bundle_id) {
         swizzle_inst_method("NSBundle", "loadAndReturnError:", (IMP)hooked_bundle_loadAndReturnError, &g_orig_bundle_loadAndReturnError);
 
         swizzle_inst_method("UIApplication", "canOpenURL:", (IMP)hooked_canOpenURL, &g_orig_canOpenURL);
-        swizzle_inst_method("UIApplication", "openURL:options:completionHandler:", (IMP)hooked_openURLOptions, &g_orig_openURLOptions);
+        if (g_block_update) {
+            ensure_openurl_swizzled();
+        }
 
         swizzle_inst_method("NSFileManager", "fileExistsAtPath:", (IMP)hooked_fileExists, &g_orig_fileExists);
         swizzle_inst_method("NSFileManager", "fileExistsAtPath:isDirectory:", (IMP)hooked_fileExistsIsDir, &g_orig_fileExistsIsDir);

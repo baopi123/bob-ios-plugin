@@ -25,7 +25,7 @@ def add_lc_load_dylib(macho_path: str, dylib_install_name: str):
     open(macho_path, 'wb').write(data)
     print(f'[OK] Added LC_LOAD_DYLIB ({cmdsize} B) -> {dylib_install_name}')
 
-def pack_ipa(src_ipa: str, dylib_path: str, out_ipa: str, spoof_ver: str = '19.7.6', build_ver: str = '', strip_plugins: bool = False):
+def pack_ipa(src_ipa: str, dylib_path: str, out_ipa: str, spoof_ver: str = '19.7.6', build_ver: str = '', strip_plugins: bool = False, sync_binary_versions: bool = False):
     work = os.path.splitext(out_ipa)[0] + '_work'
     if os.path.exists(work):
         shutil.rmtree(work)
@@ -50,30 +50,35 @@ def pack_ipa(src_ipa: str, dylib_path: str, out_ipa: str, spoof_ver: str = '19.7
             shutil.rmtree(plugins_dir)
             print('[OK] Stripped PlugIns/ for SideStore/AltStore single-AppID signing')
 
-    # Sync equal-length 6-byte version strings in binary assets (19.6.4 -> spoof_ver)
-    old_v = b'19.6.4'
-    new_v = spoof_ver.encode('ascii')
-    if len(new_v) == len(old_v):
-        bin_targets = [
-            os.path.join(app_dir, 'PlugIns', 'notification.service.appex', 'Info.plist'),
-            os.path.join(app_dir, 'Data', 'globalgamemanagers'),
-            os.path.join(app_dir, 'Data', 'Managed', 'Metadata', 'global-metadata.dat'),
-        ]
-        for vp in bin_targets:
-            if os.path.exists(vp):
-                buf = bytearray(open(vp, 'rb').read())
-                cnt = 0
-                pos = 0
-                while True:
-                    idx = buf.find(old_v, pos)
-                    if idx == -1:
-                        break
-                    buf[idx:idx+len(old_v)] = new_v
-                    cnt += 1
-                    pos = idx + len(new_v)
-                if cnt > 0:
-                    open(vp, 'wb').write(buf)
-                    print(f'[OK] Synced version 19.6.4 -> {spoof_ver} ({cnt} hits) in {os.path.relpath(vp, app_dir)}')
+    # By default preserve Data/globalgamemanagers, Data/Managed/Metadata/global-metadata.dat, and
+    # PlugIns/notification.service.appex/Info.plist untouched so UnityFramework @ 0x26a4e8 (TraveDir raw svc #0x80)
+    # sees authentic App Store MD5 checksums. Only overwrite if --sync-binary-versions is explicitly requested.
+    if sync_binary_versions:
+        old_v = b'19.6.4'
+        new_v = spoof_ver.encode('ascii')
+        if len(new_v) == len(old_v):
+            bin_targets = [
+                os.path.join(app_dir, 'PlugIns', 'notification.service.appex', 'Info.plist'),
+                os.path.join(app_dir, 'Data', 'globalgamemanagers'),
+                os.path.join(app_dir, 'Data', 'Managed', 'Metadata', 'global-metadata.dat'),
+            ]
+            for vp in bin_targets:
+                if os.path.exists(vp):
+                    buf = bytearray(open(vp, 'rb').read())
+                    cnt = 0
+                    pos = 0
+                    while True:
+                        idx = buf.find(old_v, pos)
+                        if idx == -1:
+                            break
+                        buf[idx:idx+len(old_v)] = new_v
+                        cnt += 1
+                        pos = idx + len(new_v)
+                    if cnt > 0:
+                        open(vp, 'wb').write(buf)
+                        print(f'[OK] Synced version 19.6.4 -> {spoof_ver} ({cnt} hits) in {os.path.relpath(vp, app_dir)}')
+    else:
+        print('[KEEP] Preserving PlugIns Info.plist, Data/globalgamemanagers, Data/Managed/Metadata/global-metadata.dat for TraveDir MD5 integrity')
 
     # Update main Info.plist cleanly via plistlib (supports monotonic buildVersion for SideStore/AltStore updates)
     info_plist = os.path.join(app_dir, 'Info.plist')
@@ -103,5 +108,6 @@ if __name__ == '__main__':
     ap.add_argument('--version', default='19.7.6', help='Spoofed CFBundleShortVersionString (6 bytes for binary sync)')
     ap.add_argument('--build-version', default='', help='Monotonic CFBundleVersion for SideStore/AltStore updates')
     ap.add_argument('--strip-plugins', action='store_true', help='Remove PlugIns/ app extensions for SideStore free IDs')
+    ap.add_argument('--sync-binary-versions', action='store_true', help='Patch 19.6.4->version in PlugIns/Info.plist, globalgamemanagers, and global-metadata.dat')
     args = ap.parse_args()
-    pack_ipa(args.src_ipa, args.dylib_path, args.out_ipa, args.version, args.build_version, args.strip_plugins)
+    pack_ipa(args.src_ipa, args.dylib_path, args.out_ipa, args.version, args.build_version, args.strip_plugins, args.sync_binary_versions)

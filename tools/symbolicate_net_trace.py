@@ -457,6 +457,10 @@ RE_UDP_RESP = re.compile(
     r"\[NET-TRACE\]\s*\[UDP-RESP\]\s*#(\d+)\s+\+([0-9.]+)s\s+\(([^)]+)\)\s+"
     r"inst=(\S+)\s+len=(\d+)\s+ret=(-?\d+)\s+skipShort=(\d+)\s+plain64=(\S+)\s+ascii=\"(.*)\"$"
 )
+RE_UDP_OPT = re.compile(
+    r"\[NET-TRACE\]\s*\[UDP-OPT\]\s*#(\d+)\s+\+([0-9.]+)s\s+\(([^)]+)\)\s+(.+)$"
+)
+RE_UDP_OPT_CS = re.compile(r"\[NET-TRACE\]\s*\[UDP-OPT-CS\]\s*#(\d+)\s+cs\([^)]*\):\s*(.+)$")
 RE_NET_EVENT = re.compile(r"\[NET-TRACE\]\s*\[EVENT\]\s*(#\d+\s+\+[0-9.]+s\s+\(([^)]+)\)\s+.*)$")
 RE_STDERR_LINE = re.compile(r"^(?:(\d{2}:\d{2}:\d{2})\s+\[BOB-LOG\]\s*)?(?:\[STDERR\]\s*)?(?:\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2}\.\d+)\s+balls\[[^\]]+\]\s*)?(.*)$")
 RE_FRAME = re.compile(r"^([^+(\s]+)\+0x([0-9A-Fa-f]+)(?:\(([^)]*)\))?$")
@@ -828,6 +832,30 @@ def parse_log_full(
                 )
                 continue
 
+            m_uopt = RE_UDP_OPT.search(line)
+            if m_uopt:
+                wall = m_uopt.group(3)
+                events.append(
+                    CorrelatedEvent(
+                        line_no=line_no,
+                        wall_time=wall,
+                        sec_of_day=parse_wall_seconds(wall),
+                        kind="UDP_OPT",
+                        text=f"#{m_uopt.group(1)} +{m_uopt.group(2)}s {m_uopt.group(4).strip()}",
+                        session_id=sid,
+                    )
+                )
+                continue
+
+            m_uopt_cs = RE_UDP_OPT_CS.search(line)
+            if m_uopt_cs:
+                opt_tag = f"#{m_uopt_cs.group(1)} "
+                for idx in range(len(events) - 1, -1, -1):
+                    if events[idx].session_id == sid and events[idx].kind == "UDP_OPT" and events[idx].text.startswith(opt_tag):
+                        events[idx].text += f" cs=({m_uopt_cs.group(2).strip()})"
+                        break
+                continue
+
             m_nev = RE_NET_EVENT.search(line)
             if m_nev:
                 wall = m_nev.group(2)
@@ -1087,7 +1115,18 @@ def main() -> int:
             if sample.ascii_preview:
                 print(f"  Sample ascii:   \"{sample.ascii_preview}\"")
 
-    if not filtered and not filtered_enq and not filtered_resp and not udp_conns:
+    udp_opts = [c for c in corr_events if c.kind == "UDP_OPT"]
+    if udp_opts:
+        print("\n" + "=" * 88)
+        print("UDP OPT SUMMARY ([UDP-OPT] Burst Ops & 1s Telemetry)")
+        print("=" * 88)
+        for c in udp_opts[:40]:
+            st = sess_tag(c.session_id)
+            print(f"  {st}L{c.line_no} {c.wall_time} {c.text}")
+        if len(udp_opts) > 40:
+            print(f"  ... (+{len(udp_opts) - 40} more [UDP-OPT] lines)")
+
+    if not filtered and not filtered_enq and not filtered_resp and not udp_conns and not udp_opts:
         print("No matching [NET-TRACE] records found in log.")
         return 0
 
@@ -1208,7 +1247,7 @@ def main() -> int:
             if r.session_id in rem_sids:
                 timeline_items.append((r.session_id, r.line_no, f"{r.wall_time} [{r.kind}] #{r.seq} len={r.length} ret={r.ret} {r.meta} target={r.target_id} ascii=\"{r.ascii_preview[:60]}\""))
         for cev in corr_events:
-            if cev.session_id in rem_sids and cev.kind in ("ERROR_MSG", "RPC_INIT", "IL2CPP_HOOK", "SOCK_REBIND", "RISK_TICKET", "RPC_TEL"):
+            if cev.session_id in rem_sids and cev.kind in ("ERROR_MSG", "RPC_INIT", "IL2CPP_HOOK", "SOCK_REBIND", "RISK_TICKET", "RPC_TEL", "UDP_OPT"):
                 timeline_items.append((cev.session_id, cev.line_no, f"{cev.wall_time or '?'} [{cev.kind}] {cev.text}"))
 
         last_sid_printed = -1

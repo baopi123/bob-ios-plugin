@@ -660,9 +660,11 @@ using fn_ext_rpc_call_t   = int32_t   (*)(uint8_t, uint16_t, uint32_t, uintptr_t
 using fn_ext_rpc_result_t = int32_t   (*)(uint32_t*, uintptr_t, int32_t*, uint8_t*, const il2cpp::MethodInfo*);
 using fn_ext_rpc_init_t   = int32_t   (*)(void*, uint16_t, void*, void*, const il2cpp::MethodInfo*);
 using fn_ext_tcp_send_t   = int32_t   (*)(uintptr_t, void*, int32_t, int32_t, const il2cpp::MethodInfo*);
-using fn_ext_udp_conn_t   = uintptr_t (*)(void*, uint16_t, const il2cpp::MethodInfo*);
-using fn_ext_udp_send_t   = int32_t   (*)(uintptr_t, uint16_t, void*, int32_t, uint8_t, const il2cpp::MethodInfo*);
-using fn_ext_udp_recv_t   = int32_t   (*)(uintptr_t, uintptr_t, int32_t*, const il2cpp::MethodInfo*);
+using fn_ext_udp_conn_t     = uintptr_t (*)(void*, uint16_t, const il2cpp::MethodInfo*);
+using fn_ext_udp_send_t     = int32_t   (*)(uintptr_t, uint16_t, void*, int32_t, uint8_t, const il2cpp::MethodInfo*);
+using fn_ext_udp_recv_t     = int32_t   (*)(uintptr_t, uintptr_t, int32_t*, const il2cpp::MethodInfo*);
+using fn_ext_udp_send_opt_t = int32_t   (*)(uintptr_t, uint8_t, uint8_t, uint8_t, uint8_t,
+                                            uint16_t, uint16_t, const il2cpp::MethodInfo*);
 
 fn_il2cpp_walk_stack_t g_walk_stack = nullptr;
 fn_il2cpp_meth_name_t  g_meth_name  = nullptr;
@@ -670,18 +672,20 @@ fn_il2cpp_meth_cls_t   g_meth_cls   = nullptr;
 fn_il2cpp_cls_name_t   g_cls_name   = nullptr;
 fn_il2cpp_cls_ns_t     g_cls_ns     = nullptr;
 
-fn_ext_rpc_call_t   g_orig_ext_rpc_call    = nullptr;
-fn_ext_rpc_result_t g_orig_ext_rpc_result  = nullptr;
-fn_ext_rpc_init_t   g_orig_ext_rpc_init    = nullptr;
-fn_ext_tcp_send_t   g_orig_ext_tcp_send    = nullptr;
-fn_ext_udp_conn_t   g_orig_ext_udp_connect = nullptr;
-fn_ext_udp_send_t   g_orig_ext_udp_send    = nullptr;
-fn_ext_udp_recv_t   g_orig_ext_udp_recv    = nullptr;
+fn_ext_rpc_call_t     g_orig_ext_rpc_call     = nullptr;
+fn_ext_rpc_result_t   g_orig_ext_rpc_result   = nullptr;
+fn_ext_rpc_init_t     g_orig_ext_rpc_init     = nullptr;
+fn_ext_tcp_send_t     g_orig_ext_tcp_send     = nullptr;
+fn_ext_udp_conn_t     g_orig_ext_udp_connect  = nullptr;
+fn_ext_udp_send_t     g_orig_ext_udp_send     = nullptr;
+fn_ext_udp_recv_t     g_orig_ext_udp_recv     = nullptr;
+fn_ext_udp_send_opt_t g_orig_ext_udp_send_opt = nullptr;
 
 os_unfair_lock g_il2cpp_hook_lock = OS_UNFAIR_LOCK_INIT;
 std::atomic<bool> g_il2cpp_hook_done{false};
 detail::RpcFilterState g_rpc_filter;
 detail::UdpRecvLimiter g_udp_recv_limiter;
+detail::UdpOptTracker g_udp_opt_tracker;
 std::atomic<uint32_t> g_rpc_resp_seq{0};
 std::atomic<uint32_t> g_rpc_resp_emitted{0};
 std::atomic<uint32_t> g_tcp_enq_seq{0};
@@ -1241,6 +1245,99 @@ int32_t hooked_ext_udp_recv(uintptr_t udpInst, uintptr_t dataPtr, int32_t* lenPt
     return ret;
 }
 
+int32_t hooked_ext_udp_send_opt(uintptr_t udpInst, uint8_t hasMove, uint8_t hasFeed,
+                                  uint8_t hasBreak, uint8_t hasRelife,
+                                  uint16_t param1, uint16_t param2,
+                                  const il2cpp::MethodInfo* method) {
+    fn_ext_udp_send_opt_t orig = g_orig_ext_udp_send_opt;
+    if (t_net_trace_depth > 0) {
+        return orig ? orig(udpInst, hasMove, hasFeed, hasBreak, hasRelife, param1, param2, method) : -1;
+    }
+
+    int savedInErrno = errno;
+    errno = savedInErrno;
+    int32_t ret = orig ? orig(udpInst, hasMove, hasFeed, hasBreak, hasRelife, param1, param2, method) : -1;
+    int outErrno = errno;
+
+    uint64_t nowNs = monotonic_ns();
+    detail::UdpOptEmitInfo emitInfo{};
+    detail::UdpOptLogKind emitKind = g_udp_opt_tracker.observe(
+        hasMove, hasFeed, hasBreak, hasRelife, ret, nowNs, &emitInfo);
+    if (emitKind != detail::UdpOptLogKind::None) {
+        TraceDepthGuard guard;
+        uint64_t elapsedMs = elapsed_ms_since(nowNs);
+        char wall[20] = {0};
+        format_wall_time(wall, sizeof(wall));
+
+        uint32_t natTotal = 0, natPeak = 0, natCur = 0;
+        int natConn = -1;
+        if (udpInst != 0 &&
+            il2cpp::is_valid_ptr(reinterpret_cast<const void*>(udpInst)) &&
+            il2cpp::is_readable_mem(reinterpret_cast<const void*>(udpInst), 0x3e8u)) {
+            natTotal = *reinterpret_cast<const uint32_t*>(udpInst + 0x70u);
+            natPeak  = *reinterpret_cast<const uint32_t*>(udpInst + 0x78u);
+            natCur   = *reinterpret_cast<const uint32_t*>(udpInst + 0x7cu);
+            natConn  = static_cast<int>(
+                __atomic_load_n(reinterpret_cast<const uint8_t*>(udpInst + 0x3e2u), __ATOMIC_ACQUIRE) & 1u);
+        }
+
+        if (emitKind == detail::UdpOptLogKind::BurstOp) {
+            ManagedStackCapture csCap{};
+            if (emitInfo.capture_cs) {
+                capture_managed_stack(&csCap);
+            }
+            @autoreleasepool {
+                bob_log::logf(
+                    "[NET-TRACE] [UDP-OPT] #%u +%llu.%03llus (%s) mode=OP inst=0x%llx mv=%u fd=%u br=%u rl=%u p1=%u p2=%u ret=%d conn=%d nat=(tot=%u pk=%u cur=%u) seq=%llu",
+                    emitInfo.emit_idx,
+                    static_cast<unsigned long long>(elapsedMs / 1000ULL),
+                    static_cast<unsigned long long>(elapsedMs % 1000ULL),
+                    wall,
+                    static_cast<unsigned long long>(udpInst),
+                    static_cast<unsigned>(hasMove ? 1u : 0u),
+                    static_cast<unsigned>(hasFeed ? 1u : 0u),
+                    static_cast<unsigned>(hasBreak ? 1u : 0u),
+                    static_cast<unsigned>(hasRelife ? 1u : 0u),
+                    static_cast<unsigned>(param1),
+                    static_cast<unsigned>(param2),
+                    static_cast<int>(ret),
+                    natConn,
+                    natTotal, natPeak, natCur,
+                    static_cast<unsigned long long>(emitInfo.total_calls));
+                if (csCap.count > 0) {
+                    detail::chunk_and_emit_frames(csCap.ptrs, csCap.count, [&](int part, const char* text) {
+                        bob_log::logf("[NET-TRACE] [UDP-OPT-CS] #%u cs(n=%d p=%d): %s",
+                                      emitInfo.emit_idx, csCap.count, part, text);
+                    });
+                }
+            }
+        } else {
+            @autoreleasepool {
+                bob_log::logf(
+                    "[NET-TRACE] [UDP-OPT] #%u +%llu.%03llus (%s) mode=1S inst=0x%llx conn=%d wTot=%u wFd=%u wBr=%u wRl=%u wErr=%u pkTot=%u pkFd=%u minFdMs=%d tot=%llu fd=%llu br=%llu rl=%llu err=%llu nat=(tot=%u pk=%u cur=%u)",
+                    emitInfo.emit_idx,
+                    static_cast<unsigned long long>(elapsedMs / 1000ULL),
+                    static_cast<unsigned long long>(elapsedMs % 1000ULL),
+                    wall,
+                    static_cast<unsigned long long>(udpInst),
+                    natConn,
+                    emitInfo.win_total, emitInfo.win_feed, emitInfo.win_break,
+                    emitInfo.win_relife, emitInfo.win_err,
+                    emitInfo.peak_total_sec, emitInfo.peak_feed_sec,
+                    static_cast<int>(emitInfo.min_feed_dt_ms),
+                    static_cast<unsigned long long>(emitInfo.total_calls),
+                    static_cast<unsigned long long>(emitInfo.feed_calls),
+                    static_cast<unsigned long long>(emitInfo.break_calls),
+                    static_cast<unsigned long long>(emitInfo.relife_calls),
+                    static_cast<unsigned long long>(emitInfo.err_calls),
+                    natTotal, natPeak, natCur);
+            }
+        }
+    }
+    errno = outErrno;
+    return ret;
+}
+
 } // namespace
 
 void check_il2cpp_hooks() {
@@ -1258,11 +1355,12 @@ void check_il2cpp_hooks() {
     const il2cpp::MethodInfo* mRpcResult = nullptr;
     const il2cpp::MethodInfo* mRpcInit   = nullptr;
     const il2cpp::MethodInfo* mTcpSend   = nullptr;
-    const il2cpp::MethodInfo* mUdpConn   = nullptr;
-    const il2cpp::MethodInfo* mUdpSend   = nullptr;
-    const il2cpp::MethodInfo* mUdpRecv   = nullptr;
+    const il2cpp::MethodInfo* mUdpConn    = nullptr;
+    const il2cpp::MethodInfo* mUdpSend    = nullptr;
+    const il2cpp::MethodInfo* mUdpRecv    = nullptr;
+    const il2cpp::MethodInfo* mUdpSendOpt = nullptr;
     unsigned maskCall = 0u, maskResult = 0u, maskInit = 0u, maskTcp = 0u;
-    unsigned maskUdpConn = 0u, maskUdpSend = 0u, maskUdpRecv = 0u;
+    unsigned maskUdpConn = 0u, maskUdpSend = 0u, maskUdpRecv = 0u, maskUdpSendOpt = 0u;
     void* origCallCopy = nullptr;
     int walkApi = 0;
 
@@ -1271,13 +1369,14 @@ void check_il2cpp_hooks() {
         init_managed_stack_apis();
         extCls = il2cpp::find_class("", "ExternDllManager");
         if (extCls) {
-            mRpcCall   = il2cpp::find_method(extCls, "RpcCall", 5);
-            mRpcResult = il2cpp::find_method(extCls, "RpcResult", 4);
-            mRpcInit   = il2cpp::find_method(extCls, "RpcInit", 4);
-            mTcpSend   = il2cpp::find_method(extCls, "TcpSend", 4);
-            mUdpConn   = il2cpp::find_method(extCls, "UdpConnect", 2);
-            mUdpSend   = il2cpp::find_method(extCls, "UdpSend", 5);
-            mUdpRecv   = il2cpp::find_method(extCls, "UdpRecv", 3);
+            mRpcCall    = il2cpp::find_method(extCls, "RpcCall", 5);
+            mRpcResult  = il2cpp::find_method(extCls, "RpcResult", 4);
+            mRpcInit    = il2cpp::find_method(extCls, "RpcInit", 4);
+            mTcpSend    = il2cpp::find_method(extCls, "TcpSend", 4);
+            mUdpConn    = il2cpp::find_method(extCls, "UdpConnect", 2);
+            mUdpSend    = il2cpp::find_method(extCls, "UdpSend", 5);
+            mUdpRecv    = il2cpp::find_method(extCls, "UdpRecv", 3);
+            mUdpSendOpt = il2cpp::find_method(extCls, "UdpSendOpt", 7);
 
             maskCall = mRpcCall
                 ? patch_method_info_slots(mRpcCall, reinterpret_cast<void*>(&hooked_ext_rpc_call),
@@ -1307,8 +1406,12 @@ void check_il2cpp_hooks() {
                 ? patch_method_info_slots(mUdpRecv, reinterpret_cast<void*>(&hooked_ext_udp_recv),
                                           reinterpret_cast<void**>(&g_orig_ext_udp_recv))
                 : 0u;
+            maskUdpSendOpt = mUdpSendOpt
+                ? patch_method_info_slots(mUdpSendOpt, reinterpret_cast<void*>(&hooked_ext_udp_send_opt),
+                                          reinterpret_cast<void**>(&g_orig_ext_udp_send_opt))
+                : 0u;
 
-            if (maskCall || maskResult || maskInit || maskTcp || maskUdpConn || maskUdpSend || maskUdpRecv) {
+            if (maskCall || maskResult || maskInit || maskTcp || maskUdpConn || maskUdpSend || maskUdpRecv || maskUdpSendOpt) {
                 g_il2cpp_hook_done.store(true, std::memory_order_release);
                 installedNow = true;
                 origCallCopy = reinterpret_cast<void*>(g_orig_ext_rpc_call);
@@ -1336,7 +1439,7 @@ void check_il2cpp_hooks() {
                     reinterpret_cast<uintptr_t>(origCallCopy) - reinterpret_cast<uintptr_t>(di.dli_fbase));
             }
         }
-        bob_log::logf("[NET-TRACE] [IL2CPP-HOOK] ExternDllManager cls=%p RpcCall=%p(slots=0x%x orig=%p uf+0x%llx) RpcResult=%p(slots=0x%x) RpcInit=%p(slots=0x%x) TcpSend=%p(slots=0x%x) UdpConn=%p(slots=0x%x) UdpSend=%p(slots=0x%x) UdpRecv=%p(slots=0x%x) walkApi=%d",
+        bob_log::logf("[NET-TRACE] [IL2CPP-HOOK] ExternDllManager cls=%p RpcCall=%p(slots=0x%x orig=%p uf+0x%llx) RpcResult=%p(slots=0x%x) RpcInit=%p(slots=0x%x) TcpSend=%p(slots=0x%x) UdpConn=%p(slots=0x%x) UdpSend=%p(slots=0x%x) UdpRecv=%p(slots=0x%x) UdpSendOpt=%p(slots=0x%x) walkApi=%d",
                       extCls,
                       mRpcCall, maskCall, origCallCopy, callRva,
                       mRpcResult, maskResult,
@@ -1345,6 +1448,7 @@ void check_il2cpp_hooks() {
                       mUdpConn, maskUdpConn,
                       mUdpSend, maskUdpSend,
                       mUdpRecv, maskUdpRecv,
+                      mUdpSendOpt, maskUdpSendOpt,
                       walkApi);
         errno = savedErrno;
     }

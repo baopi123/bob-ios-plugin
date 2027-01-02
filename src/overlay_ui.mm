@@ -75,9 +75,14 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
 
 @interface BobPassThroughWindow : UIWindow
 @property (nonatomic, weak) BobAntiRecordField *antiRecordField;
+@property (nonatomic, assign) BOOL allowKeyWindow;
 @end
 
 @implementation BobPassThroughWindow
+- (BOOL)_canBecomeKeyWindow {
+    return self.allowKeyWindow || (self.rootViewController.presentedViewController != nil);
+}
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     // 若已弹出系统输入框弹窗（如皮肤 ID 输入框），正常响应弹窗交互
     if (self.rootViewController.presentedViewController) {
@@ -297,6 +302,7 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     }
     self.overlayWindow.windowLevel = UIWindowLevelAlert + 200;
     self.overlayWindow.backgroundColor = [UIColor clearColor];
+    self.overlayWindow.allowKeyWindow = NO;
     compat_guard::register_hidden_window(self.overlayWindow);
 
     BobOverlayVC *vc = [[BobOverlayVC alloc] init];
@@ -1247,6 +1253,9 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
                   cfg.spit_enabled ? 1 : 0, cfg.spit_ms, cfg.spit_jitter_ms, st.spit_sent,
                   st.spit_mode ? st.spit_mode : "-", st.spit_cd_cnt,
                   cfg.skinless ? 1 : 0, cfg.block_update ? 1 : 0, cfg.target_fps, cfg.time_scale);
+#if ENABLE_SDK_DIAG
+    compat_guard::dump_diag_summary();
+#endif
     bob_log::dump_image_table();
     bob_log::dump_open_fds();
     bob_log::dump_ui_snapshot();
@@ -1319,12 +1328,32 @@ static CGFloat clampf_ui(CGFloat v, CGFloat lo, CGFloat hi) {
     [self rebuildTabContent];
 }
 
+- (void)releaseKeyWindowToHostIfNeeded {
+    if (!self.overlayWindow) return;
+    self.overlayWindow.allowKeyWindow = NO;
+    if (!self.overlayWindow.isKeyWindow) return;
+    UIWindowScene *scene = self.overlayWindow.windowScene;
+    NSArray<UIWindow *> *wins = scene ? scene.windows : UIApplication.sharedApplication.windows;
+    UIWindow *bestHost = nil;
+    for (UIWindow *w in wins) {
+        if (!w || w == self.overlayWindow || w.hidden || compat_guard::is_hidden_window(w)) continue;
+        if (!bestHost || w.windowLevel < bestHost.windowLevel) {
+            bestHost = w;
+        }
+    }
+    if (bestHost) {
+        [bestHost makeKeyWindow];
+    }
+}
+
 - (void)togglePanel {
     if (!self.panelView.hidden) {
         [self.skinSearchField resignFirstResponder];
         self.panelView.hidden = YES;
+        [self releaseKeyWindowToHostIfNeeded];
         return;
     }
+    self.overlayWindow.allowKeyWindow = YES;
     // 每次打开弹窗时按当前可见安全区重新居中夹取，避免被灵动岛/边缘裁切导致关不掉
     UIView *sup = self.panelView.superview;
     if (sup && sup.bounds.size.width > 100 && sup.bounds.size.height > 100) {

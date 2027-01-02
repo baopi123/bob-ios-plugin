@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #include "plugin_log.h"
+#include "compat_guard.h"
 #include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -334,7 +335,12 @@ static void bob_swizzled_present_vc(id self, SEL _cmd, UIViewController* vc, BOO
             bob_log_ns(@"[POPUP-ALERT] presenter=%@ style=%ld title=%@ msg=%@ actions=[%@] off_bt=%s",
                        presenterCls, (long)ac.preferredStyle, ac.title ?: @"", ac.message ?: @"",
                        [acts componentsJoinedByString:@","], bt.c_str());
-        } else if (vc && ![vcCls isEqualToString:@"UIActivityViewController"]) {
+        } else if (vc &&
+                   ![vcCls isEqualToString:@"UIActivityViewController"] &&
+                   ![vcCls isEqualToString:@"SHSheetRemoteSceneViewController"] &&
+                   ![vcCls isEqualToString:@"SLComposeViewController"] &&
+                   ![presenterCls isEqualToString:@"UIActivityViewController"] &&
+                   ![presenterCls isEqualToString:@"SHSheetRemoteSceneViewController"]) {
             NSMutableArray<NSString*>* texts = [NSMutableArray array];
             if (vc.isViewLoaded) collect_visible_texts(vc.view, texts, 0);
             std::string bt = format_offset_backtrace(12, 1);
@@ -547,13 +553,54 @@ void install_full_capture() {
         if (m) {
             g_orig_present_vc = reinterpret_cast<void (*)(id, SEL, UIViewController*, BOOL, void (^)(void))>(
                 method_setImplementation(m, reinterpret_cast<IMP>(bob_swizzled_present_vc)));
+            compat_guard::record_swz_hook("UIViewController",
+                                          @selector(presentViewController:animated:completion:),
+                                          reinterpret_cast<IMP>(g_orig_present_vc),
+                                          reinterpret_cast<IMP>(bob_swizzled_present_vc));
         }
+
+        struct SeenKeyWin {
+            uintptr_t winPtr;
+            char      rvcCls[64];
+            uint32_t  count;
+        };
+        static SeenKeyWin s_seenKeyWins[16] = {};
+        static uint32_t s_seenKeyWinNext = 0;
 
         void (^logWinNote)(NSNotification*) = ^(NSNotification* note) {
             UIWindow* w = [note.object isKindOfClass:[UIWindow class]] ? (UIWindow*)note.object : nil;
             if (!w) return;
             NSString* wcls = NSStringFromClass([w class]) ?: @"?";
             if ([wcls isEqualToString:@"BobPassThroughWindow"]) return;
+
+            UIViewController* rvcNow = w.rootViewController;
+            NSString* rvcNameNow = rvcNow ? (NSStringFromClass([rvcNow class]) ?: @"?") : @"nil";
+            if ([note.name isEqualToString:UIWindowDidBecomeKeyNotification]) {
+                uintptr_t wp = reinterpret_cast<uintptr_t>(w);
+                const char* rvcUtf8 = rvcNameNow.UTF8String ?: "nil";
+                int matchIdx = -1;
+                uint32_t used = (s_seenKeyWinNext < 16u) ? s_seenKeyWinNext : 16u;
+                for (uint32_t i = 0; i < used; ++i) {
+                    if (s_seenKeyWins[i].winPtr == wp &&
+                        strncmp(s_seenKeyWins[i].rvcCls, rvcUtf8, sizeof(s_seenKeyWins[i].rvcCls) - 1) == 0) {
+                        matchIdx = static_cast<int>(i);
+                        break;
+                    }
+                }
+                if (matchIdx >= 0) {
+                    uint32_t c = ++s_seenKeyWins[matchIdx].count;
+                    if (c == 2u || (c % 20u) == 0u) {
+                        bob_log_ns(@"[POPUP-WIN] note=%@ win=%@ lvl=%.1f rootVC=%@ repeat=%u off_bt=(dedup-omitted)",
+                                   note.name, wcls, (double)w.windowLevel, rvcNameNow, c);
+                    }
+                    return;
+                }
+                uint32_t slot = (s_seenKeyWinNext++) % 16u;
+                s_seenKeyWins[slot].winPtr = wp;
+                strlcpy(s_seenKeyWins[slot].rvcCls, rvcUtf8, sizeof(s_seenKeyWins[slot].rvcCls));
+                s_seenKeyWins[slot].count = 1u;
+            }
+
             std::string bt = format_offset_backtrace(12, 1);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 @try {

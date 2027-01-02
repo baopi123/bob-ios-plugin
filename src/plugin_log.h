@@ -1,8 +1,8 @@
 #pragma once
 
-// 诊断期临时开启 full-log（保留 STDERR tee 与完整启动/对局采集）；确认无 892 后正式打包前改回 0
+// 默认 0（Release 态关闭 STDERR tee 与 UIViewController/UIWindow 诊断监听）；调试包通过 -DENABLE_FULL_LOG=1 开启
 #ifndef ENABLE_FULL_LOG
-#define ENABLE_FULL_LOG 1
+#define ENABLE_FULL_LOG 0
 #endif
 
 // 只读 SDK 生命周期与错误回调诊断开关（默认 0，排查时通过 -DENABLE_SDK_DIAG=1 开启）

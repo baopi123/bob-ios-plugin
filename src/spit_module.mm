@@ -10,10 +10,13 @@ namespace spit_mod {
 
 namespace {
 using fn_transport_send_t = int (*)(void*, uint32_t, const uint8_t*, uint32_t, uint32_t);
+using fn_udp_send_opt_t   = int32_t (*)(uintptr_t, uint8_t, uint8_t, uint8_t, uint8_t,
+                                        uint16_t, uint16_t, const il2cpp::MethodInfo*);
 
 il2cpp::Class*            g_cls_core = nullptr;
 il2cpp::Class*            g_cls_local_data = nullptr;
 il2cpp::Class*            g_cls_net_udp = nullptr;
+il2cpp::Class*            g_cls_ext_dll = nullptr;
 il2cpp::FieldInfo*        g_f_udp_ptr = nullptr;      // UnityNetwork.NetUdpClient.UdpPtr (static)
 
 const il2cpp::MethodInfo* g_m_btn_feeding = nullptr;  // LocalDataManager.set_BtnIsFeeding(bool)
@@ -24,6 +27,7 @@ const il2cpp::MethodInfo* g_m_skill_press = nullptr;  // GameCoreCenter.set_skil
 int                       g_skill_press_pt = -1;
 
 const il2cpp::MethodInfo* g_m_send_spit = nullptr;    // GameCoreCenter.SendSpit()
+const il2cpp::MethodInfo* g_m_udp_send_opt = nullptr; // ExternDllManager.UdpSendOpt(udp,mv,fd,br,rl,p1,p2)
 const il2cpp::MethodInfo* g_m_free_press = nullptr;   // GameCoreCenter.FreeTypePress(bool/int)
 int                       g_free_press_ptype = -1;
 const il2cpp::MethodInfo* g_m_free_click = nullptr;   // GameCoreCenter.FreeTypeClick(bool/int)
@@ -130,7 +134,52 @@ bool call_send_spit(void* core_inst) {
     return true;
 }
 
-// Direct UnityNetwork.NetUdpClient.UdpPtr -> transport -> vtable[+0x48](transport, 0x2f, {0x08, 0x02}, 2, 0)
+// Native UdpSendOpt @ UnityFramework+0x1c3d414 checks atomic [udp_ptr + 0x3e2] & 1 and *(void**)udp_ptr
+bool is_udp_connected(void* udp_ptr, void** out_transport) {
+    if (out_transport) *out_transport = nullptr;
+    if (!il2cpp::is_valid_ptr(udp_ptr) || !il2cpp::is_readable_mem(udp_ptr, 0x3e8u)) return false;
+
+    uint8_t connected = __atomic_load_n(reinterpret_cast<const uint8_t*>(udp_ptr) + 0x3e2u, __ATOMIC_ACQUIRE);
+    if ((connected & 1u) == 0u) return false;
+
+    void* transport = nullptr;
+    memcpy(&transport, udp_ptr, sizeof(void*));
+    if (out_transport) *out_transport = transport;
+    if (!il2cpp::is_valid_ptr(transport) || !il2cpp::is_readable_mem(transport, sizeof(void*))) return false;
+    return true;
+}
+
+// Primary online path: ExternDllManager.UdpSendOpt(udpPtr, move=0, feed=1, break=0, relife=0, 0, 0)
+// Preserves native [udp_ptr + 0x70..0xd0] rate/interval stats and routes through NetUdpClient / net_trace_probe.
+bool send_via_udp_opt(void** out_udp, void** out_transport, int32_t* out_ret) {
+    if (out_udp) *out_udp = nullptr;
+    if (out_transport) *out_transport = nullptr;
+    if (out_ret) *out_ret = 0;
+    if (!g_m_udp_send_opt || !g_f_udp_ptr) return false;
+
+    void* udp_ptr = nullptr;
+    if (!il2cpp::get_static_field_value(g_f_udp_ptr, &udp_ptr)) return false;
+    if (out_udp) *out_udp = udp_ptr;
+
+    void* transport = nullptr;
+    if (!is_udp_connected(udp_ptr, &transport)) return false;
+    if (out_transport) *out_transport = transport;
+
+    if (!il2cpp::is_readable_mem(g_m_udp_send_opt, sizeof(void*))) return false;
+    uintptr_t fn_addr = 0;
+    memcpy(&fn_addr, g_m_udp_send_opt, sizeof(void*));
+    if (!il2cpp::is_valid_ptr(reinterpret_cast<const void*>(fn_addr))) return false;
+
+    int32_t ret = reinterpret_cast<fn_udp_send_opt_t>(fn_addr)(
+        reinterpret_cast<uintptr_t>(udp_ptr),
+        0u, 1u, 0u, 0u,
+        0u, 0u,
+        g_m_udp_send_opt);
+    if (out_ret) *out_ret = ret;
+    return (ret >= 0);
+}
+
+// Fallback UnityNetwork.NetUdpClient.UdpPtr -> transport -> vtable[+0x48](transport, 0x2f, {0x08, 0x02}, 2, 0)
 bool send_via_udp_ptr(void** out_udp, void** out_transport) {
     if (out_udp) *out_udp = nullptr;
     if (out_transport) *out_transport = nullptr;
@@ -138,12 +187,10 @@ bool send_via_udp_ptr(void** out_udp, void** out_transport) {
     void* udp_ptr = nullptr;
     if (!il2cpp::get_static_field_value(g_f_udp_ptr, &udp_ptr)) return false;
     if (out_udp) *out_udp = udp_ptr;
-    if (!il2cpp::is_valid_ptr(udp_ptr) || !il2cpp::is_readable_mem(udp_ptr, sizeof(void*))) return false;
 
     void* transport = nullptr;
-    memcpy(&transport, udp_ptr, sizeof(void*));
+    if (!is_udp_connected(udp_ptr, &transport)) return false;
     if (out_transport) *out_transport = transport;
-    if (!il2cpp::is_valid_ptr(transport) || !il2cpp::is_readable_mem(transport, sizeof(void*))) return false;
 
     void* vtable = nullptr;
     memcpy(&vtable, transport, sizeof(void*));
@@ -179,6 +226,19 @@ void init_symbols() {
         il2cpp::FieldInfo* fu = il2cpp::find_field(g_cls_net_udp, "UdpPtr");
         if (fu && il2cpp::field_is_static(fu)) {
             g_f_udp_ptr = fu;
+        }
+    }
+    g_cls_ext_dll = il2cpp::find_class("", "ExternDllManager");
+    if (g_cls_ext_dll) {
+        if (const il2cpp::MethodInfo* mo = il2cpp::find_method(g_cls_ext_dll, "UdpSendOpt", 7)) {
+            if (il2cpp::method_is_static(mo) &&
+                il2cpp::method_return_type(mo) == 0x08 &&
+                il2cpp::method_param_type(mo, 1) == 0x02 &&
+                il2cpp::method_param_type(mo, 2) == 0x02 &&
+                il2cpp::method_param_type(mo, 3) == 0x02 &&
+                il2cpp::method_param_type(mo, 4) == 0x02) {
+                g_m_udp_send_opt = mo;
+            }
         }
     }
 
@@ -239,16 +299,17 @@ void init_symbols() {
         }
     }
 
-    if (g_f_udp_ptr)         g_mode_name = "UdpPtr";
+    if (g_m_udp_send_opt && g_f_udp_ptr)         g_mode_name = "UdpSendOpt";
+    else if (g_f_udp_ptr)                        g_mode_name = "UdpPtr";
     else if (g_m_skill_press || g_m_btn_feeding) g_mode_name = "CSharpFeed";
-    else if (g_m_send_spit)  g_mode_name = "SendSpit";
-    else if (g_m_free_click) g_mode_name = "FreeClick";
-    else if (g_m_free_press) g_mode_name = "FreeHold";
+    else if (g_m_send_spit)                      g_mode_name = "SendSpit";
+    else if (g_m_free_click)                     g_mode_name = "FreeClick";
+    else if (g_m_free_press)                     g_mode_name = "FreeHold";
 
     if (!g_logged_init) {
         g_logged_init = true;
-        bob_log::logf("[spit-init] mode=%s udpPtr=%p btnFeed=%p skillPress=%p feedUp=%p sendSpit=%p cd0=0x%llx",
-                      g_mode_name, (const void*)g_f_udp_ptr,
+        bob_log::logf("[spit-init] mode=%s udpPtr=%p udpSendOpt=%p btnFeed=%p skillPress=%p feedUp=%p sendSpit=%p cd0=0x%llx",
+                      g_mode_name, (const void*)g_f_udp_ptr, (const void*)g_m_udp_send_opt,
                       (const void*)g_m_btn_feeding, (const void*)g_m_skill_press,
                       (const void*)g_m_feed_btn_up, (const void*)g_m_send_spit,
                       (unsigned long long)g_off_last_spit);
@@ -256,7 +317,8 @@ void init_symbols() {
 }
 
 bool is_ready() {
-    return g_f_udp_ptr != nullptr || g_m_skill_press != nullptr ||
+    return (g_m_udp_send_opt != nullptr && g_f_udp_ptr != nullptr) ||
+           g_f_udp_ptr != nullptr || g_m_skill_press != nullptr ||
            g_m_btn_feeding != nullptr || g_m_send_spit != nullptr ||
            g_m_free_click != nullptr || g_m_free_press != nullptr;
 }
@@ -274,10 +336,19 @@ bool fire_once(void* core_inst, uint32_t self_pid) {
 
     void* dbg_udp = nullptr;
     void* dbg_tr = nullptr;
+    int32_t dbg_opt_ret = 0;
     bool fired = false;
 
-    // 1. Primary: direct NetUdpClient.UdpPtr -> transport -> vtable[+0x48](0x2f, {0x08, 0x02}, 2, 0)
-    if (send_via_udp_ptr(&dbg_udp, &dbg_tr)) {
+    // 1. Primary: ExternDllManager.UdpSendOpt(udpPtr, move=0, feed=1, break=0, relife=0, 0, 0)
+    if (send_via_udp_opt(&dbg_udp, &dbg_tr, &dbg_opt_ret)) {
+        g_mode_name = "UdpSendOpt";
+        if (g_csharp_feed_held && valid_core(core_inst)) {
+            set_csharp_feed_state(core_inst, false);
+            g_csharp_feed_held = false;
+        }
+        fired = true;
+    } else if (!g_m_udp_send_opt && send_via_udp_ptr(&dbg_udp, &dbg_tr)) {
+        // Legacy fallback only when UdpSendOpt symbol is absent
         g_mode_name = "UdpPtr";
         if (g_csharp_feed_held && valid_core(core_inst)) {
             set_csharp_feed_state(core_inst, false);
@@ -286,7 +357,7 @@ bool fire_once(void* core_inst, uint32_t self_pid) {
         fired = true;
     }
 
-    // 2. Fallback (offline/tutorial or when UdpPtr is null): full C# feed state + SendSpit
+    // 2. Fallback (offline/tutorial or when UdpPtr is null/disconnected): full C# feed state + SendSpit
     if (!fired && valid_core(core_inst) && il2cpp::is_readable_mem(core_inst, 0x200)) {
         if (g_off_last_spit >= 0x20) {
             if (g_type_last_spit == 0x0d) il2cpp::write_field<double>(core_inst, g_off_last_spit, 0.0);
@@ -318,8 +389,8 @@ bool fire_once(void* core_inst, uint32_t self_pid) {
     if (fired) {
         uint32_t cnt = g_sent_count.fetch_add(1) + 1;
         if (cnt == 1 || (cnt % 50) == 0) {
-            bob_log::logf("[spit] cnt=%u mode=%s udp=%p tr=%p csHeld=%d",
-                          cnt, g_mode_name, dbg_udp, dbg_tr, g_csharp_feed_held ? 1 : 0);
+            bob_log::logf("[spit] cnt=%u mode=%s udp=%p tr=%p ret=%d csHeld=%d",
+                          cnt, g_mode_name, dbg_udp, dbg_tr, (int)dbg_opt_ret, g_csharp_feed_held ? 1 : 0);
         }
     }
     return fired;

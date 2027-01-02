@@ -18,6 +18,7 @@ bool is_sdk_guards_installed();
 void set_block_update(bool enabled);
 void set_spoof_version(const char* version_str);
 void record_c_rebind(const char* name, const void* hookPtr, const void* origPtr);
+void dump_diag_summary();
 #ifdef __OBJC__
 void register_hidden_window(id window);
 bool is_hidden_window(id window);
